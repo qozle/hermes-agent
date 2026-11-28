@@ -648,18 +648,30 @@ def _prefer_refreshable_claude_code_token(env_token: str, creds: Optional[dict[s
     return None
 
 
-def _resolve_anthropic_pool_token(*, skip_borrowed: bool = False) -> Optional[str]:
+def _resolve_anthropic_pool_token(
+    *, skip_borrowed: bool = False, borrowed_creds: Optional[dict[str, Any]] = None, model: Optional[str] = None,
+) -> Optional[str]:
     """First available Anthropic OAuth token from credential_pool, read-only: enumerates with ``clear_expired=False,
     refresh=False`` (never ``select()``) so diagnostic call sites (account_usage, ``hermes models``) never mutate
-    auth.json or hit the network; refresh-on-expiry belongs to the API call path's pool recovery."""
+    auth.json or hit the network; refresh-on-expiry belongs to the API call path's pool recovery.
+
+    Local commit #45: with *skip_borrowed*, the borrowed ``claude_code`` row keeps its pool rank (``hermes auth
+    priority``) when *borrowed_creds* hold a still-valid token — read from the Claude Code file, never refreshed
+    here (rotating that grant can invalidate its owner's refresh token, upstream bdf45abd); an expired or spent one
+    is skipped for the next seat. With *model*, a seat the pool benched for that model is skipped too, so the
+    first un-benched seat in rank order wins instead of the walk stopping on a benched one."""
     try:
         from agent.credential_pool import AUTH_TYPE_OAUTH, load_pool
-        entries, _pending = load_pool("anthropic")._available_entries(clear_expired=False, refresh=False)
+        scope = {"model": model} if model else {}  # a bare resolve stays the exact read-only enumeration
+        entries, _pending = load_pool("anthropic")._available_entries(clear_expired=False, refresh=False, **scope)
     except Exception:
         logger.debug("Failed to read Anthropic credential_pool", exc_info=True)
         return None
     for entry in entries:
         if skip_borrowed and entry.source == "claude_code":
+            token = _live_borrowed_claude_code_token(borrowed_creds)
+            if token and _available_anthropic_token(token, model):
+                return token
             continue
         # access_token may be an explicit null on a persisted entry; None.strip() would crash the resolver.
         token = (getattr(entry, "access_token", None) or "").strip()
@@ -674,8 +686,20 @@ def _resolve_anthropic_pool_token(*, skip_borrowed: bool = False) -> Optional[st
         ):
             logger.debug("Skipping Anthropic pool entry %s: rotated-but-uncommitted credential", getattr(entry, "id", "?"))
             continue
+        if model and not _available_anthropic_token(token, model):
+            continue
         return token
     return None
+
+
+def _live_borrowed_claude_code_token(creds: Optional[dict[str, Any]]) -> Optional[str]:
+    """The Claude Code file's access token when it is still valid and not a spent rotation; never refreshes."""
+    if not creds or not is_claude_code_token_valid(creds):
+        return None
+    token = (creds.get("accessToken") or "").strip()
+    if not token or is_rotation_consumed_uncommitted(token, source_path=claude_code_credentials_path()):
+        return None
+    return token
 
 
 def _available_anthropic_token(token: Optional[str], model: Optional[str]) -> Optional[str]:
@@ -711,9 +735,11 @@ def resolve_anthropic_token(*, model: Optional[str] = None) -> Optional[str]:
     api_key = _first_env("ANTHROPIC_API_KEY")  # an explicit API key must not be shadowed by discovered OAuth creds
     if api_key:
         return _available_anthropic_token(api_key, model)
-    # The pool's claude_code row mirrors the same externally owned refresh grant.
+    # The pool's claude_code row mirrors the same externally owned refresh grant: it is read from the file at
+    # its pool rank (local #45), and refreshed only as the last resort below when no other seat is available.
     return _available_anthropic_token(
-        _resolve_anthropic_pool_token(skip_borrowed=True) or _resolve_claude_code_token_from_credentials(_read_creds()),
+        _resolve_anthropic_pool_token(skip_borrowed=True, borrowed_creds=_read_creds(), model=model)
+        or _resolve_claude_code_token_from_credentials(_read_creds()),
         model,
     )
 
