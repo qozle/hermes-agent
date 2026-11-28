@@ -164,6 +164,7 @@ _OPUS = ("5.00", "25.00", "0.50", "6.25")
 _SONNET = ("3.00", "15.00", "0.30", "3.75")
 _OPUS_5_5 = ("4.00", "20.00", "0.20", "5.00")
 _FABLE_5_2 = ("8.00", "40.00", "0.20", "10.00")
+_FABLE_5_1 = ("10.00", "50.00", "0.25", "12.50")  # local #46: was priced from the models API, off the docs page
 _SNAPSHOTS: tuple[tuple[str, Optional[str], str, dict], ...] = (
     # OpenAI GPT-5.6 (Sol/Terra/Luna). Cache write = 1.25x input, cache read =
     # 0.10x input. "-pro" high-effort modes bill at the same per-token rates
@@ -187,8 +188,8 @@ _SNAPSHOTS: tuple[tuple[str, Optional[str], str, dict], ...] = (
     ("anthropic", "https://openrouter.ai/anthropic/claude-opus-4.8-fast", "anthropic-pricing-2026-05", {
         "claude-opus-4-8-fast": ("10.00", "50.00", "1.00", "12.50"),
     }),
-    # Claude Sonnet 5: introductory $2/$10 through 2026-08-31, then $3/$15
-    # (matching Sonnet 4.6). Update this entry when the intro window closes.
+    # Claude Sonnet 5: the $2/$10 launch price is now the standard price (the docs page: the
+    # scheduled 2026-09-01 move to $3/$15 "will not occur").
     ("anthropic", _ANTHROPIC_URL, "anthropic-pricing-2026-06-intro", {
         "claude-sonnet-5": ("2.00", "10.00", "0.20", "2.50"),
     }),
@@ -197,9 +198,10 @@ _SNAPSHOTS: tuple[tuple[str, Optional[str], str, dict], ...] = (
         "claude-opus-5": _OPUS,
         "claude-opus-5-5": _OPUS_5_5,
     }),
-    # Fable 5.2: cache hits are 0.025x input.
+    # Fable 5.2: cache hits are 0.025x input. Fable 5.1 likewise (0.025x of $10).
     ("anthropic", _ANTHROPIC_URL, "anthropic-pricing-2026-11", {
         "claude-fable-5-2": _FABLE_5_2,
+        "claude-fable-5-1": _FABLE_5_1,
     }),
     ("openai", "https://openai.com/api/pricing/", "openai-pricing-2026-03-16", {
         "gpt-4o": ("2.50", "10.00", "1.25"), "gpt-4o-mini": ("0.15", "0.60", "0.075"),
