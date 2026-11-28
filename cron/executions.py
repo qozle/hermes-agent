@@ -56,7 +56,15 @@ def _connect() -> sqlite3.Connection:
 
     path = EXECUTIONS_FILE or (get_hermes_home().resolve() / "cron" / "executions.db")
     _ensure_cron_dir(path.parent)
-    return open_db(path, db_label="cron/executions.db", synchronous_full=True, initialize=_initialize_schema)
+    return open_db(path, db_label="cron/executions.db", synchronous_full=True,
+                   busy_timeout_ms=EXECUTIONS_BUSY_TIMEOUT_MS, initialize=_initialize_schema)
+
+
+# How long a writer waits for the ledger's lock before ``database is locked``. Every cron fire
+# writes here (claim, hand-over adoption, finish) with synchronous=FULL, so on a busy drive one
+# commit's fsync can hold the lock past the 5 s default and fail whichever worker is adopting its
+# claim at that moment (exit 1 before its ownership acknowledgement). 30 s rides out a busy drive.
+EXECUTIONS_BUSY_TIMEOUT_MS = 30_000
 
 
 def _initialize_schema(conn: sqlite3.Connection) -> None:
