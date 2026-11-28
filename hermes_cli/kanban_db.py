@@ -3398,11 +3398,13 @@ def request_review(
                 return _ret(
                     False, "task is not in running/ready (or expected_run_id did not match the current run)",
                 )
-            # A clean handoff is a successful run: wipe the stale failure note, or a
-            # "quota wall" stamped by an earlier run parks the card in review forever
-            # (the respawn guard reads it as blocker_auth and never spawns the reviewer).
+            # Wipe the stale failure note on a clean handoff, or a "quota wall"
+            # stamped by an earlier run parks the card in review forever (the
+            # respawn guard reads it as blocker_auth and never spawns the reviewer).
+            # consecutive_failures is deliberately PRESERVED, as in every other
+            # review transition: only complete_task's success path resets the breaker.
             conn.execute(
-                "UPDATE tasks SET consecutive_failures = 0, last_failure_error = NULL WHERE id = ?",
+                "UPDATE tasks SET last_failure_error = NULL WHERE id = ?",
                 (task_id,),
             )
             if isinstance(metadata, dict):

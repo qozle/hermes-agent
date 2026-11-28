@@ -105,4 +105,5 @@ def test_request_review_clears_a_stale_failure_note(conn):
         "SELECT last_failure_error, consecutive_failures FROM tasks WHERE id = ?", (tid,),
     ).fetchone()
     assert row["last_failure_error"] is None
-    assert row["consecutive_failures"] == 0
+    # The breaker counter survives a review handoff (only complete_task resets it).
+    assert row["consecutive_failures"] == 1
