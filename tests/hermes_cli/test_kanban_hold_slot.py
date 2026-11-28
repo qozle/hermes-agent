@@ -126,6 +126,35 @@ def test_two_new_cards_start_when_nothing_is_held(home):
     assert len(res.spawned) == 2
 
 
+def test_a_parked_and_released_queued_card_holds_no_slot(home):
+    """2026-11-28: parking a never-claimed card (``block``) writes a zero-length
+    run; such a card waiting in a chain is in line, not holding a slot, so a
+    new card on another chain still starts beside the running one."""
+    kb = home
+    from hermes_cli import kanban_db_connect as kbc
+    with kbc.connect_closing() as conn:
+        kb.create_board(slug="default", name="Test")
+        a = kb.create_task(conn, title="A building", assignee="alpha")
+    with kbc.connect_closing() as conn:
+        assert [s[0] for s in _tick(conn).spawned] == [a]
+        queued = []
+        for i in range(3):
+            q = kb.create_task(conn, title=f"Q{i} queued behind A", assignee="beta")
+            assert kb.block_task(conn, q, reason="held for the usage reset")
+            assert kb.unblock_task(conn, q)
+            kb.link_tasks(conn, a if i == 0 else queued[-1], q)
+            queued.append(q)
+        assert conn.execute(
+            "SELECT COUNT(*) FROM task_runs WHERE task_id IN (?, ?, ?) AND started_at = ended_at",
+            queued,
+        ).fetchone()[0] >= 3
+        new = kb.create_task(conn, title="N new chain", assignee="gamma")
+    with kbc.connect_closing() as conn:
+        res = _tick(conn)
+    assert [s[0] for s in res.spawned] == [new]
+    assert res.skipped_slot_held == []
+
+
 def test_setting_parses(home, monkeypatch):
     from hermes_cli import kanban_db_dispatch as kbd
     import hermes_cli.config as cfg
