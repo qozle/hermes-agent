@@ -2013,10 +2013,19 @@ def held_slots(conn: sqlite3.Connection) -> tuple[set[str], set[str]]:
     held ``todo`` cards — Round-N fix cards — which spawn into that slot."""
     held: set[str] = set()
     fix_parents: set[str] = set()
+    # A run counts as a start only if a worker could have held it: one still
+    # open, or one that lasted. ``_synthesize_ended_run`` writes zero-length
+    # runs (started_at == ended_at) for transitions on a never-claimed card —
+    # parking a queued card with ``block`` does it — and those cards are
+    # waiting in line, not holding a slot. Counted, every parked-then-released
+    # card of a long chain held a slot, and no new card on the board could
+    # start until that chain drained (2026-11-28: 19 queued dashboard cards
+    # carried such runs from the 11-23 and 11-27 holds).
     rows = conn.execute(
         "SELECT t.id, t.status FROM tasks t WHERE t.status = 'review' "
         "OR (t.status IN ('todo', 'ready') AND EXISTS "
-        "(SELECT 1 FROM task_runs r WHERE r.task_id = t.id))"
+        "(SELECT 1 FROM task_runs r WHERE r.task_id = t.id "
+        "AND (r.ended_at IS NULL OR r.ended_at > r.started_at)))"
     ).fetchall()
     for row in rows:
         tid, status = row[0], row[1]
