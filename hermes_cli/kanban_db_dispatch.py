@@ -147,6 +147,10 @@ class DispatchResult:
     """LOCAL COMMIT (desktop): new cards not started because every slot of
     ``max_in_progress`` is running or held by a started card still in review or
     in fix rounds (``kanban.hold_slot_through_review``)."""
+    skipped_dispatch_hold: list[str] = field(default_factory=list)
+    """LOCAL COMMIT (desktop): ready and review cards not started because
+    ``kanban.dispatch_hold`` is on (a graceful gateway cycle is waiting for the
+    running cards to finish)."""
     crashed: list[str] = field(default_factory=list)
     """Task ids reclaimed because their worker PID disappeared."""
     auto_blocked: list[str] = field(default_factory=list)
@@ -2002,6 +2006,19 @@ def configured_hold_slot_through_review() -> bool:
     return raw is True or str(raw).strip().lower() in ("true", "1", "yes", "on")
 
 
+def configured_dispatch_hold() -> bool:
+    """LOCAL COMMIT (desktop): ``kanban.dispatch_hold`` (bool, read every
+    tick). True = the dispatcher spawns nothing new; running cards carry on."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        raw = (load_config_readonly() or {}).get("kanban", {}).get("dispatch_hold")
+    except Exception:
+        return False
+    if isinstance(raw, str):
+        return raw.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(raw)
+
+
 def held_slots(conn: sqlite3.Connection) -> tuple[set[str], set[str]]:
     """``(held, fix_parents)`` for :func:`configured_hold_slot_through_review`.
 
@@ -2216,6 +2233,7 @@ def dispatch_once(
     max_in_progress_per_lane: Optional[Mapping[str, Any]] = None,
     max_in_progress_per_origin: Optional[int] = None,
     hold_slots: Optional[bool] = None,
+    dispatch_hold: Optional[bool] = None,
 ) -> DispatchResult:
     """Run one dispatcher tick under the board's single-writer lock.
 
@@ -2242,6 +2260,7 @@ def dispatch_once(
             max_in_progress_per_lane=max_in_progress_per_lane,
             max_in_progress_per_origin=max_in_progress_per_origin,
             hold_slots=hold_slots,
+            dispatch_hold=dispatch_hold,
         )
 
     try:
@@ -2623,6 +2642,7 @@ def _dispatch_once_locked(
     max_in_progress_per_lane: Optional[Mapping[str, Any]] = None,
     max_in_progress_per_origin: Optional[int] = None,
     hold_slots: Optional[bool] = None,
+    dispatch_hold: Optional[bool] = None,
 ) -> DispatchResult:
     """One dispatcher tick: reclaim stale/crashed running tasks, promote
     todo -> ready, then atomically claim each spawnable ready/review row and
@@ -2695,6 +2715,16 @@ def _dispatch_once_locked(
                 for row in rows:
                     result.skipped_per_lane_capped.append(
                         (row["id"], lane, running_by_lane.get(lane, 0)))
+    # LOCAL COMMIT (desktop): ``kanban.dispatch_hold`` — start nothing new
+    # (no build, no review) while a graceful gateway cycle waits for the running
+    # cards to finish; reclaim and promotion still run. the owner, 2026-11-28: cycles
+    # "always be done gracefully so that working cards are not interrupted".
+    if dispatch_hold is None:
+        dispatch_hold = configured_dispatch_hold()
+    if dispatch_hold:
+        for lane in LANES:
+            lane_budget[lane] = 0
+        result.skipped_dispatch_hold.extend(row["id"] for row in list(ready_rows) + list(review_rows))
     lane_spawned: dict[str, int] = {lane: 0 for lane in LANES}
     lane_kwargs: dict[str, Any] = dict(
         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
