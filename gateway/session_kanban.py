@@ -198,8 +198,38 @@ def bind_worker_context(frame):
     if isinstance(expires, int) and claimed[1]:
         env['HERMES_KANBAN_CLAIM_TTL_SECONDS'] = str(max(1, expires - int(claimed[1])))
     _watch_submitter(Path(context['db']), context['run_id'])
+    env.update(card_temp_env(context['task_id']))
     os.environ.update(env)
+    import tempfile
+    tempfile.tempdir = None  # tempfile caches its default: follow the card's own TMPDIR
     os.chdir(context['workspace'])
+
+
+def card_temp_env(task_id) -> dict:
+    """LOCAL COMMIT (frankentrait, 2026-11-28, register #48): the card's own temp folder.
+
+    With ``HERMES_KANBAN_CARD_TMP_ROOT`` set (a directory), the bound card process and every
+    command it runs get ``TMPDIR``/``TMP``/``TEMP`` = ``<root>/<task id>`` (created, owner-only),
+    so two cards on one profile, or on one repo, never share a temp folder, and the folder can be
+    deleted once its card is done. Hermes leaves a TMPDIR it did not export alone
+    (``apply_scratch_tmp_env``), so children keep it. Unset, missing root, an odd task id or a
+    folder that cannot be made: ``{}`` and the profile's scratch dir stays the temp dir.
+    """
+    import os
+    import re
+    root = os.environ.get('HERMES_KANBAN_CARD_TMP_ROOT', '').strip()
+    if not root or not isinstance(task_id, str) or not re.fullmatch(r't_[0-9a-f]+', task_id):
+        return {}
+    base = Path(root)
+    if not base.is_dir():
+        return {}
+    path = base / task_id
+    try:
+        path.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(path, 0o700)
+    except OSError:
+        return {}
+    return {'TMPDIR': str(path), 'TMP': str(path), 'TEMP': str(path)}
 
 
 _TURNS_DONE = threading.Event()
