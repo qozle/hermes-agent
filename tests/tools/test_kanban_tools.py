@@ -932,19 +932,24 @@ def test_worker_lifecycle_through_tools(worker_env):
 
 
 def test_kanban_guidance_one_card_one_session():
-    """A `ctx:` comment (the spend guard's worker context watch, 200K input
-    tokens) must route a worker to child-card the remainder instead of grinding
-    on in a thread every turn re-reads in full. The contract, not the wording:
-    the rule names the comment prefix, the child card with this card as parent,
-    and completion of what IS done."""
+    """A `ctx:` comment (the spend guard's worker context watch, 350K input
+    tokens, once per session) routes a worker by one checkable fact, never an
+    estimate of the work left (Max, 2026-12-01): code changes not yet committed
+    and pushed -> child-card the remainder; everything pushed, or a card that
+    changes no code (a review, a research run) -> finish on this card, no child.
+    The contract, not the wording."""
     from agent.prompt_builder import KANBAN_GUIDANCE
 
     assert "One card = one session" in KANBAN_GUIDANCE
     assert "`ctx:` comment" in KANBAN_GUIDANCE
     assert "parents=[your id]" in KANBAN_GUIDANCE
-    assert "Never grind past the nudge" in KANBAN_GUIDANCE
-    # The instruction is to SPLIT, never to stop: completing with the work done
-    # is what releases the child.
+    # The split test is a fact about the tree, not a guess about what is left.
+    assert "not committed and pushed" in KANBAN_GUIDANCE
+    assert "open no child card" in KANBAN_GUIDANCE
+    assert "changes no code" in KANBAN_GUIDANCE
+    # The old unconditional split is gone: it split off a one-command tail.
+    assert "Never grind past the nudge" not in KANBAN_GUIDANCE
+    # When it does split, completing with the work done is what releases the child.
     assert "`kanban_complete` with what IS done" in KANBAN_GUIDANCE
 
 
