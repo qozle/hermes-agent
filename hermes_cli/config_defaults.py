@@ -180,6 +180,12 @@ DEFAULT_CONFIG = {
         "environment_probe": True,
         # Bot Mode teammate-messaging protocol section (silent unless desktop Bot Mode manages it).
         "bot_mode_protocol": True,
+        # Move the cwd line and the workspace snapshot out of the system prompt into the session's
+        # first user message. A kanban card's system prompt is then byte-identical whatever its
+        # workspace (an interactive session in a code folder still adds the coding brief). For a
+        # local model server that restores a saved prompt prefix (llama.cpp slot save/restore):
+        # every card then reuses one saved prefix. Off by default.
+        "workspace_in_first_message": False,
         # Embedder-supplied text appended to the system prompt's environment-hints block, so a host
         # wrapping Hermes (sandbox runner, managed platform) can describe proxy/credential/ mount
         # layout without editing SOUL.md. Env HERMES_ENVIRONMENT_HINT overrides it.

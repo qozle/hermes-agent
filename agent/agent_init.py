@@ -1281,6 +1281,11 @@ def _apply_agent_section(agent, _agent_cfg):
             from tools.env_probe import warm_environment_probe_async
             warm_environment_probe_async()
 
+    # Default-off: the cwd line and workspace snapshot ride the first user message instead of the
+    # system prompt (agent/system_prompt.py), for a local model whose saved prompt prefix must be
+    # the same whatever folder a session (a kanban card) starts in.
+    agent._workspace_in_first_message = bool(_agent_section.get("workspace_in_first_message", False))
+
     # "Bot Chat" gate hint for hosts that defer the DB title write past the first prompt build.
     agent._session_title_hint = None
 

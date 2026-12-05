@@ -183,6 +183,12 @@ def consume_skills_index_note(agent: Any) -> str:
     return _pop_turn_note(agent, "_skills_index_note")
 
 
+def consume_first_message_workspace_note(agent: Any) -> str:
+    """Pop the cwd/workspace block agent.workspace_in_first_message moved out of the system
+    prompt (staged by system_prompt.build_system_prompt); same channel as above."""
+    return _pop_turn_note(agent, "_first_message_workspace_note")
+
+
 def _stamp_typed_ask_once(agent: Any, turn_user_msg: dict) -> None:
     """Record the ask of a multimodal turn before injected context is appended to its parts: the
     persisted row flattens parts into one string, so ``previous_message`` reads the ask from here.
@@ -976,7 +982,8 @@ def _merge_gateway_notes(
     string sidecar — append a durable text part instead."""
     forward_lsp_verdicts(agent)  # late LSP verdicts on last turn's edits ride the plugin-notice queue
     _turn_notes = "\n\n".join(
-        part for part in (consume_gateway_turn_context_notes(agent), pop_plugin_notices(agent),
+        part for part in (consume_first_message_workspace_note(agent),
+                          consume_gateway_turn_context_notes(agent), pop_plugin_notices(agent),
                           consume_surface_switch_note(agent),
                           consume_skills_index_note(agent)) if part
     )
