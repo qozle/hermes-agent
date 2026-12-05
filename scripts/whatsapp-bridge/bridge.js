@@ -19,7 +19,7 @@
  *   node bridge.js --port 3000 --session ~/.hermes/whatsapp/session
  */
 
-import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage, getAggregateVotesInPollMessage, decryptPollVote, getKeyAuthor, jidNormalizedUser } from '@whiskeysockets/baileys';
+import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion, downloadMediaMessage, getAggregateVotesInPollMessage, decryptPollVote, getKeyAuthor, jidNormalizedUser } from '@whiskeysockets/baileys';
 import express from 'express';
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
@@ -39,6 +39,7 @@ import {
   addMentions,
   buildPollPayload,
   createReconnectScheduler,
+  createLatestVersionFetcher,
   createVersionResolver,
   installConsoleStamps,
   buildLocationPayload,
@@ -423,7 +424,12 @@ function emitPairEvent(event) {
 }
 
 const scheduleReconnect = createReconnectScheduler(() => startSocket());
-const getWAVersion = createVersionResolver(fetchLatestBaileysVersion);
+// WhatsApp's own web app first (the number it is serving right now); the Baileys
+// repo file is a fallback that only counts when it answers isLatest:true.
+const getWAVersion = createVersionResolver(createLatestVersionFetcher([
+  ['web.whatsapp.com', () => fetchLatestWaWebVersion({ signal: AbortSignal.timeout(10000) })],
+  ['Baileys repo', () => fetchLatestBaileysVersion()],
+]));
 
 async function confirmPasskeyCode(code, signal) {
   const terminal = createInterface({ input: process.stdin, output: process.stdout });
