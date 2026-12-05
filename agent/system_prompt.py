@@ -795,8 +795,14 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     # Coding posture: the operating brief stays in the stable prefix. The
     # environment block contains the current cwd/backend and belongs after
     # project context, not ahead of a large shared AGENTS.md block.
-    environment_hints = _pb.build_environment_hints()
+    # agent.workspace_in_first_message: the cwd line and the workspace snapshot leave the
+    # prompt for the first user message (build_system_prompt stages them), so a session in any
+    # folder sends the same system prompt — one saved prefix serves every card on a local model.
+    workspace_first = getattr(agent, "_workspace_in_first_message", False) is True
+    environment_hints = _pb.build_environment_hints(include_cwd=False) if workspace_first else _pb.build_environment_hints()
     coding_prefix_parts, coding_workspace_parts, coding_trailing_parts = _coding_parts(agent)
+    if workspace_first:
+        coding_workspace_parts = []
     stable_parts.extend(coding_prefix_parts)
     post_workspace_parts = _post_workspace_parts(agent)
     # ── Context tier (project/worktree-dependent, may change between sessions) ──
@@ -831,12 +837,29 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     return {"stable": _join_tier(stable_parts), "context": _join_tier(context_parts), "volatile": _join_tier(volatile_parts)}
 
 
+def first_message_workspace_note(agent: Any) -> str:
+    """What agent.workspace_in_first_message keeps out of the system prompt — the cwd line
+    (local backends only, as in the prompt) and the session-start workspace snapshot
+    ``_coding_parts`` pinned — for the session's first user message; "" when the key is off."""
+    # ``is True``: a MagicMock agent's auto-attribute must not switch the key on.
+    if getattr(agent, "_workspace_in_first_message", False) is not True:
+        return ""
+    lines = [_pb.local_cwd_line() if _pb.local_terminal_backend() else ""]
+    pinned = getattr(agent, "_frozen_workspace_snapshot", None)
+    if isinstance(pinned, tuple) and len(pinned) == 2 and pinned[1]:
+        lines.append(pinned[1])
+    body = "\n\n".join(line for line in lines if line)
+    return f"# Session workspace\n\n{body}" if body else ""
+
+
 def build_system_prompt(agent: Any, system_message: Optional[str] = None) -> str:
     """Assemble the full prompt; cached on ``agent._cached_system_prompt`` and
     only rebuilt after compression.  Tiers are ordered stable -> context ->
     volatile so implicit longest-prefix caches keep the unchanged scaffold."""
     parts = build_system_prompt_parts(agent, system_message=system_message)
     agent._cached_system_prompt_static = parts["stable"]
+    # One-shot: the next user turn carries it (turn_context._merge_gateway_notes), once per build.
+    agent._first_message_workspace_note = first_message_workspace_note(agent)
     # Surface context-file truncation warnings in chat, not only in logs.
     for warning in drain_truncation_warnings():
         agent._emit_diagnostic_status(warning)
