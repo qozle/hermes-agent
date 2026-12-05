@@ -40,7 +40,8 @@ class _DispatcherSettings:
     stale_timeout_seconds: int
     reconcile_orphans: bool
     default_assignee: Optional[str]
-    max_in_progress_per_profile: Optional[int]
+    # An int caps every profile; a {profile: cap} mapping caps only those named.
+    max_in_progress_per_profile: Any
 
 
 def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettings:
@@ -113,7 +114,9 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
         default_assignee=default_assignee,
         # Per-profile concurrency cap: no single profile's local model / API
         # quota / browser pool gets overwhelmed by a fan-out.
-        max_in_progress_per_profile=_positive_int_setting(kanban_cfg, "max_in_progress_per_profile"),
+        # LOCAL COMMIT (frankentrait): also a {profile: cap} mapping.
+        max_in_progress_per_profile=_kbd().parse_max_in_progress_per_profile(
+            kanban_cfg.get("max_in_progress_per_profile")),
     )
 
 

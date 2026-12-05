@@ -25,6 +25,7 @@ from typing import Iterator
 from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
+from typing import Union
 
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 
@@ -1937,6 +1938,40 @@ def resolve_max_in_progress(configured: Optional[int]) -> Optional[int]:
     return derive_default_max_in_progress()
 
 
+# LOCAL COMMIT (frankentrait): ``kanban.max_in_progress_per_profile`` is an int
+# (every profile) or a {profile: cap} mapping (only the named profiles). Max,
+# 2026-12-04: one deepseek worker at a time, since the HPE's model server
+# answers one conversation at a time.
+def parse_max_in_progress_per_profile(raw: Any) -> Union[int, dict[str, int], None]:
+    """Positive int, a mapping of profile name to positive int, or None (no cap).
+    Invalid entries are dropped; a mapping with none left is None."""
+    if isinstance(raw, dict):
+        caps: dict[str, int] = {}
+        for name, value in raw.items():
+            try:
+                cap = int(value)
+            except (TypeError, ValueError):
+                continue
+            if cap >= 1 and str(name).strip():
+                caps[str(name).strip()] = cap
+        return caps or None
+    if raw is None:
+        return None
+    try:
+        cap = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return cap if cap >= 1 else None
+
+
+def profile_cap_for(per_profile_cap: Union[int, dict[str, int], None],
+                    assignee: Optional[str]) -> Optional[int]:
+    """The cap that applies to ``assignee`` (None = uncapped)."""
+    if isinstance(per_profile_cap, dict):
+        return per_profile_cap.get(assignee or "")
+    return per_profile_cap
+
+
 # LOCAL COMMIT (frankentrait): per-lane concurrency caps. Max's rule: at most
 # one implementation worker (ready lane) and one reviewer (review lane) live at
 # a time — never two of the same. ``max_in_progress`` alone cannot express
@@ -2228,7 +2263,7 @@ def dispatch_once(
     stale_timeout_seconds: int = 0,
     board: Optional[str] = None,
     default_assignee: Optional[str] = None,
-    max_in_progress_per_profile: Optional[int] = None,
+    max_in_progress_per_profile: Union[int, Mapping[str, int], None] = None,
     reconcile_orphans: bool = True,
     max_in_progress_per_lane: Optional[Mapping[str, Any]] = None,
     max_in_progress_per_origin: Optional[int] = None,
@@ -2308,7 +2343,7 @@ def _dispatch_lane_task(
     board: Optional[str],
     failure_limit: int,
     spawn_fn,
-    per_profile_cap: Optional[int],
+    per_profile_cap: Union[int, dict[str, int], None],
     per_profile_running: dict[str, int],
     per_origin_cap: Optional[int] = None,
     per_origin_running: Optional[dict[str, int]] = None,
@@ -2341,9 +2376,10 @@ def _dispatch_lane_task(
         return False
     # Per-profile cap: one profile's local model / API quota / browser pool
     # must not be overwhelmed by a fan-out even with global headroom.
-    if per_profile_cap is not None:
+    cap = profile_cap_for(per_profile_cap, assignee)
+    if cap is not None:
         current = per_profile_running.get(assignee, 0)
-        if current >= per_profile_cap:
+        if current >= cap:
             result.skipped_per_profile_capped.append((task_id, assignee, current))
             return False
     # LOCAL COMMIT (frankentrait): per-origin cap — the conversation that
@@ -2574,7 +2610,7 @@ def _any_spawnable_review(
     conn: sqlite3.Connection,
     review_rows: list[sqlite3.Row],
     *,
-    per_profile_cap: Optional[int] = None,
+    per_profile_cap: Union[int, dict[str, int], None] = None,
     per_profile_running: Optional[dict[str, int]] = None,
     per_origin_cap: Optional[int] = None,
     per_origin_running: Optional[dict[str, int]] = None,
@@ -2598,7 +2634,8 @@ def _any_spawnable_review(
             continue
         if profile_exists is not None and not profile_exists(assignee):
             continue
-        if per_profile_cap is not None and running.get(assignee, 0) >= per_profile_cap:
+        cap = profile_cap_for(per_profile_cap, assignee)
+        if cap is not None and running.get(assignee, 0) >= cap:
             continue
         if _origin_capped(conn, row["id"], per_origin_cap, per_origin_running) is not None:
             continue
@@ -2637,7 +2674,7 @@ def _dispatch_once_locked(
     stale_timeout_seconds: int = 0,
     board: Optional[str] = None,
     default_assignee: Optional[str] = None,
-    max_in_progress_per_profile: Optional[int] = None,
+    max_in_progress_per_profile: Union[int, Mapping[str, int], None] = None,
     reconcile_orphans: bool = True,
     max_in_progress_per_lane: Optional[Mapping[str, Any]] = None,
     max_in_progress_per_origin: Optional[int] = None,
@@ -2668,14 +2705,11 @@ def _dispatch_once_locked(
     # skipped_unassigned — "busy, retry later" differs from "needs routing".
     # Resolved BEFORE the review reservation so the reservation can see which
     # review rows the lane loop would refuse this tick.
-    per_profile_cap = max_in_progress_per_profile if (
-        # Per-profile concurrency cap (#21582): when set, track how many workers each assignee already has
-        # in flight, and refuse to spawn when this would push that assignee past the cap. Prevents fan-out
-        # workloads from melting a single profile's local model / API quota / browser pool while leaving
-        # other profiles idle.
-        isinstance(max_in_progress_per_profile, int)
-        and max_in_progress_per_profile > 0
-    ) else None
+    # Per-profile concurrency cap (#21582): when set, track how many workers each assignee already has
+    # in flight, and refuse to spawn when this would push that assignee past the cap. Prevents fan-out
+    # workloads from melting a single profile's local model / API quota / browser pool while leaving
+    # other profiles idle. LOCAL COMMIT (frankentrait): a {profile: cap} mapping caps only those named.
+    per_profile_cap = parse_max_in_progress_per_profile(max_in_progress_per_profile)
     per_profile_running: dict[str, int] = {}
     if per_profile_cap is not None:
         for prow in conn.execute(
