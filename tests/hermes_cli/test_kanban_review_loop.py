@@ -240,3 +240,33 @@ def test_fix_card_body_is_unchanged_when_the_reviewer_left_no_note(kanban_home, 
         ok, child = kb.request_changes(conn, tid, reason="fix it", expected_run_id=review.current_run_id)
         assert ok and child
         assert "notes from this round" not in kb.get_task(conn, child).body
+
+
+def test_reviewer_hands_card_to_second_reviewer_keeps_the_builder(kanban_home, monkeypatch):
+    """Code review -> security review on ONE card: the second review's change
+    request still routes the fix to the builder, not the code reviewer."""
+    _cfg(monkeypatch, review_fix_cards=True, review_max_rounds=4)
+    with kbc.connect() as conn:
+        tid, review = _review_card_with_implementer(conn)
+        ok, why = kb.request_review(
+            conn, tid, summary="code review approved", reviewer="security",
+            expected_run_id=review.current_run_id, with_reason=True,
+        )
+        assert ok, why
+        t = kb.get_task(conn, tid)
+        assert t.status == "review" and t.assignee == "security"
+        ev = _events(conn, tid, "review_requested")
+        assert ev[-1]["implementer"] == "builder"
+        assert ev[-1]["reviewer"] == "security"
+        sec = kb.claim_review_task(conn, tid)
+        assert sec is not None
+        ok, child = kb.request_changes(
+            conn, tid, reason="secret in a log line", expected_run_id=sec.current_run_id,
+        )
+        assert ok
+        assert kb.get_task(conn, child).assignee == "builder"
+        fixer = kb.claim_task(conn, child)
+        assert kb.complete_task(conn, child, summary="fixed", expected_run_id=fixer.current_run_id)
+        kb.recompute_ready(conn)
+        t = kb.get_task(conn, tid)
+        assert t.status == "review" and t.assignee == "security"
