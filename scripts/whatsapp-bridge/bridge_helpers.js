@@ -768,6 +768,43 @@ export function createVersionResolver(fetchVersionFn, {
   };
 }
 
+/**
+ * Newest WhatsApp Web client version, tried source by source.
+ *
+ * fetchLatestBaileysVersion() reads src/Defaults/index.ts on the Baileys GitHub
+ * master branch. That path 404s since the repo became a monorepo (2026-07-22), and
+ * on any failure Baileys returns its BUNDLED number with isLatest:false instead of
+ * throwing, so the resolver above cached a frozen number as if it were current.
+ * WhatsApp retired that number on 2026-12-05 and closed every login with 405.
+ *
+ * Each source must answer isLatest:true; anything else falls through to the next
+ * source, and when none is current this throws so createVersionResolver keeps its
+ * last good version instead of adopting a stale one.
+ */
+export function createLatestVersionFetcher(sources, { log = console.log } = {}) {
+  let lastReported = null;
+  return async function fetchLatestVersion() {
+    const failures = [];
+    for (const [name, fetchFn] of sources) {
+      try {
+        const result = await fetchFn();
+        if (result?.isLatest === true && Array.isArray(result.version)) {
+          const shown = result.version.join('.');
+          if (shown !== lastReported) {
+            log(`ℹ️  WhatsApp client version ${shown} (from ${name}).`);
+            lastReported = shown;
+          }
+          return { version: result.version };
+        }
+        failures.push(`${name}: ${result?.error?.message || 'answer was not current'}`);
+      } catch (err) {
+        failures.push(`${name}: ${err?.message || err}`);
+      }
+    }
+    throw new Error(failures.join('; ') || 'no version sources');
+  };
+}
+
 const pad = (value, width = 2) => String(value).padStart(width, '0');
 
 /** `2026-09-28 13:18:46,062` in local time: the asctime shape every file in logs/ uses. */
