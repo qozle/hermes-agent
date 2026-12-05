@@ -3375,6 +3375,21 @@ def request_review(
                 implementer = arow["profile"] if arow else None
             if implementer is None and trow["assignee"] != reviewer:
                 implementer = trow["assignee"]
+            # LOCAL COMMIT (frankentrait): a reviewer handing the card on to the
+            # next reviewer (code review -> security review, one card) is not
+            # the implementer. Carry the builder forward from the hand-off that
+            # made this run's profile the reviewer, so a later change request
+            # still routes the fix to the builder.
+            if implementer is not None:
+                prev = conn.execute(
+                    "SELECT payload FROM task_events WHERE task_id = ? "
+                    "AND kind = 'review_requested' ORDER BY id DESC LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                prev_payload = _json_dict(_row_get(prev, "payload")) if prev else {}
+                prev_impl = _nonblank_str(prev_payload.get("implementer"))
+                if prev_impl and prev_payload.get("reviewer") == implementer:
+                    implementer = prev_impl
             assignee_sql = ", assignee = ?" if reviewer is not None else ""
             run_guard = "" if expected_run_id is None else " AND current_run_id = ?"
             params: tuple[Any, ...] = (
