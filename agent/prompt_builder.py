@@ -913,8 +913,18 @@ def _clear_backend_probe_cache() -> None:
     _BACKEND_PROBE_CACHE.clear()
 
 
-def _local_host_hints() -> list[str]:
-    """Host OS / home / cwd block for a local terminal backend (tools run on this host)."""
+def local_cwd_line() -> str:
+    """The prompt's ``Current working directory:`` line, or "" when it cannot be resolved."""
+    try:
+        return f"Current working directory: {resolve_agent_cwd()}"
+    except OSError:
+        return ""
+
+
+def _local_host_hints(include_cwd: bool = True) -> list[str]:
+    """Host OS / home / cwd block for a local terminal backend (tools run on this host).
+    ``include_cwd=False`` leaves the cwd line out (agent.workspace_in_first_message moves it to
+    the first user message so the system prompt is the same in every folder)."""
     import platform
 
     host = (
@@ -924,10 +934,8 @@ def _local_host_hints() -> list[str]:
         else f"{platform.system()} ({platform.release()})"
     )
     host_lines = [f"Host: {host}", f"User home directory: {os.path.expanduser('~')}"]
-    try:
-        host_lines.append(f"Current working directory: {resolve_agent_cwd()}")
-    except OSError:
-        pass
+    if include_cwd and (cwd_line := local_cwd_line()):
+        host_lines.append(cwd_line)
     # The model reaches for the system temp dir by reflex (tmpfs on most Linux hosts, fills RAM);
     # naming Hermes' scratch dir here is what makes the TMPDIR export a habit rather than a hidden default.
     try:
@@ -1022,13 +1030,20 @@ def _embedder_environment_hint() -> str:
         (_config_readonly("agent.environment_hint").get("agent", {}) or {}).get("environment_hint", "")).strip()
 
 
-def build_environment_hints() -> str:
+def local_terminal_backend() -> bool:
+    """Whether the agent's tools run on this host (the cwd line is shown only then)."""
+    backend = (_tenv_read("TERMINAL_ENV") or "local").strip().lower()
+    return not (backend in _REMOTE_TERMINAL_BACKENDS or _plugin_backend_is_remote(backend))
+
+
+def build_environment_hints(include_cwd: bool = True) -> str:
     """Execution-environment block: local backends get host OS/home/cwd; remote/sandbox
     backends get ONLY the backend's own state (the agent's tools cannot touch the host).
-    WSL and embedder hints are appended."""
+    WSL and embedder hints are appended. ``include_cwd=False``: no cwd line (see
+    ``_local_host_hints``)."""
     backend = (_tenv_read("TERMINAL_ENV") or "local").strip().lower()
-    is_remote_backend = backend in _REMOTE_TERMINAL_BACKENDS or _plugin_backend_is_remote(backend)
-    hints = [_remote_backend_hint(backend)] if is_remote_backend else _local_host_hints()
+    is_remote_backend = not local_terminal_backend()
+    hints = [_remote_backend_hint(backend)] if is_remote_backend else _local_host_hints(include_cwd)
     # A host-placed Bot Screen is only reachable from a local backend (a sandboxed terminal cannot
     # open windows on the gateway host), and a sandbox-placed one is the sandbox probe's business.
     if not is_remote_backend:
