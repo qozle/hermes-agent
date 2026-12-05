@@ -1972,6 +1972,130 @@ def profile_cap_for(per_profile_cap: Union[int, dict[str, int], None],
     return per_profile_cap
 
 
+# LOCAL COMMIT (desktop): own-lane profiles. the owner, 2026-12-04: the deepseek
+# worker (the local model on the HPE) gets its own lane, "up to three can run at
+# a time but the third must be deepseek"; the two-card limit on the Claude
+# models manages usage. An own-lane profile's cards neither count toward nor are
+# limited by max_in_progress, max_spawn, max_in_progress_per_lane or
+# max_in_progress_per_origin; max_in_progress_per_profile caps them (deepseek:
+# 1), and with hold_slot_through_review a started card holds a slot in its
+# builder's lane while it waits for review and fixes. Card links still decide
+# which cards may run at all; dispatch_hold and memory pressure still apply.
+def parse_own_lane_profiles(raw: Any) -> frozenset[str]:
+    """A list of profile names, or one comma/space separated string."""
+    if isinstance(raw, str):
+        items: Iterable[Any] = re.split(r"[,\s]+", raw)
+    elif isinstance(raw, (list, tuple, set, frozenset)):
+        items = raw
+    else:
+        return frozenset()
+    return frozenset(str(x).strip() for x in items if x is not None and str(x).strip())
+
+
+def configured_own_lane_profiles() -> frozenset[str]:
+    """``kanban.own_lane_profiles``, re-read every tick."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        raw = (load_config_readonly() or {}).get("kanban", {}).get("own_lane_profiles")
+    except Exception:
+        return frozenset()
+    return parse_own_lane_profiles(raw)
+
+
+def _exclude_assignees_sql(exclude: Iterable[str]) -> str:
+    """`` AND assignee not in (...)`` for the running-count queries ('' when empty)."""
+    n = len(tuple(exclude))
+    if not n:
+        return ""
+    return f" AND (assignee IS NULL OR assignee NOT IN ({', '.join('?' * n)}))"
+
+
+def task_lane_profile(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    """The profile whose lane a card's slot belongs to: the profile of its first
+    run that a worker held (the build; review and fix runs come later), else
+    its assignee. Zero-length runs written for a never-claimed card don't count."""
+    row = conn.execute(
+        "SELECT profile FROM task_runs WHERE task_id = ? AND profile IS NOT NULL "
+        "AND (ended_at IS NULL OR ended_at > started_at) ORDER BY id LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if row and row[0]:
+        return row[0]
+    row = conn.execute("SELECT assignee FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    return row[0] if row else None
+
+
+def _dispatch_own_lanes(
+    conn: sqlite3.Connection,
+    result: DispatchResult,
+    *,
+    own: frozenset[str],
+    spawned_before: int,
+    dry_run: bool,
+    ttl_seconds: Optional[int],
+    board: Optional[str],
+    failure_limit: int,
+    spawn_fn,
+    max_in_progress_per_profile: Any,
+    hold_slots: bool,
+    dispatch_hold: bool,
+) -> int:
+    """Spawn the own-lane profiles' ready/review cards; returns how many."""
+    rows = [(r, "ready") for r in _lane_rows(conn, "ready") if r["assignee"] in own]
+    if review_dispatch_enabled():
+        rows += [(r, "review") for r in _lane_rows(conn, "review") if r["assignee"] in own]
+    if not rows:
+        return 0
+    if dispatch_hold:
+        result.skipped_dispatch_hold.extend(r["id"] for r, _ in rows)
+        return 0
+    pressure = _memory_pressure_level()
+    if pressure == "critical" or (pressure == "elevated" and spawned_before > 0):
+        result.memory_pressure = pressure
+        return 0
+    per_profile_cap = parse_max_in_progress_per_profile(max_in_progress_per_profile)
+    running: dict[str, int] = {}
+    for prow in conn.execute(
+        "SELECT assignee, COUNT(*) AS n FROM tasks WHERE status = 'running' "
+        "AND assignee IS NOT NULL GROUP BY assignee"
+    ):
+        if prow["assignee"] in own:
+            running[prow["assignee"]] = int(prow["n"])
+    held: set[str] = set()
+    fix_parents: set[str] = set()
+    held_by: dict[str, int] = {}
+    if hold_slots:
+        held, fix_parents = held_slots(conn)
+        for tid in held:
+            lane_profile = task_lane_profile(conn, tid)
+            if lane_profile in own:
+                held_by[lane_profile] = held_by.get(lane_profile, 0) + 1
+        # A Claude reviewer running on an own-lane card holds that card's lane slot too.
+        for prow in conn.execute("SELECT id, assignee FROM tasks WHERE status = 'running'"):
+            if prow["assignee"] not in own:
+                lane_profile = task_lane_profile(conn, prow["id"])
+                if lane_profile in own:
+                    held_by[lane_profile] = held_by.get(lane_profile, 0) + 1
+    spawned = 0
+    for row, lane in rows:
+        assignee = row["assignee"]
+        cap = profile_cap_for(per_profile_cap, assignee)
+        is_new = row["id"] not in held and row["id"] not in fix_parents
+        if (hold_slots and is_new and cap is not None
+                and running.get(assignee, 0) + held_by.get(assignee, 0) >= cap):
+            result.skipped_slot_held.append(row["id"])
+            continue
+        if _dispatch_lane_task(
+            conn, row, assignee, result, lane=lane, dry_run=dry_run, ttl_seconds=ttl_seconds,
+            board=board, failure_limit=failure_limit, spawn_fn=spawn_fn,
+            per_profile_cap=per_profile_cap, per_profile_running=running,
+        ):
+            spawned += 1
+            if pressure == "elevated":
+                break
+    return spawned
+
+
 # LOCAL COMMIT (desktop): per-lane concurrency caps. the owner's rule: at most
 # one implementation worker (ready lane) and one reviewer (review lane) live at
 # a time — never two of the same. ``max_in_progress`` alone cannot express
@@ -2003,12 +2127,15 @@ def parse_max_in_progress_per_lane(raw: Any) -> dict[str, int]:
     return out
 
 
-def count_running_tasks_by_lane(conn: sqlite3.Connection) -> dict[str, int]:
+def count_running_tasks_by_lane(conn: sqlite3.Connection,
+                                exclude: Iterable[str] = ()) -> dict[str, int]:
     """``{lane: n}`` of ``running`` tasks on this board, lane = what the run
-    would retry as (``review`` when its claim came from the review column)."""
+    would retry as (``review`` when its claim came from the review column).
+    ``exclude``: assignees left out (own-lane profiles)."""
     counts = {lane: 0 for lane in LANES}
     try:
-        for row in conn.execute("SELECT id FROM tasks WHERE status = 'running'"):
+        for row in conn.execute("SELECT id FROM tasks WHERE status = 'running'"
+                                + _exclude_assignees_sql(exclude), tuple(exclude)):
             lane = _kb._retry_status_for_run(conn, row["id"])
             counts[lane if lane in counts else "ready"] += 1
     except Exception:
@@ -2127,12 +2254,15 @@ def task_origin_keys(conn: sqlite3.Connection, task_id: str) -> tuple[str, ...]:
     return keys or (NO_ORIGIN_KEY,)
 
 
-def count_running_tasks_by_origin(conn: sqlite3.Connection) -> dict[str, int]:
+def count_running_tasks_by_origin(conn: sqlite3.Connection,
+                                  exclude: Iterable[str] = ()) -> dict[str, int]:
     """``{origin_key: n}`` of ``running`` tasks on this board. A task
-    subscribed to two conversations counts once against each."""
+    subscribed to two conversations counts once against each. ``exclude``:
+    assignees left out (own-lane profiles)."""
     counts: dict[str, int] = {}
     try:
-        for row in conn.execute("SELECT id FROM tasks WHERE status = 'running'"):
+        for row in conn.execute("SELECT id FROM tasks WHERE status = 'running'"
+                                + _exclude_assignees_sql(exclude), tuple(exclude)):
             for key in task_origin_keys(conn, row["id"]):
                 counts[key] = counts.get(key, 0) + 1
     except Exception:
@@ -2178,24 +2308,28 @@ def configured_max_in_progress() -> Optional[int]:
     return ival if ival >= 1 else None
 
 
-def count_running_tasks(conn: sqlite3.Connection) -> int:
-    """Number of tasks in ``status='running'``.
+def count_running_tasks(conn: sqlite3.Connection, exclude: Iterable[str] = ()) -> int:
+    """Number of tasks in ``status='running'`` (``exclude``: assignees left
+    out, the own-lane profiles).
 
     Used by the multi-board sweep to count OTHER boards' workers against the
     host-level budget — the memory-derived cap bounds the machine, not the
     board. Fails open to 0 so a broken board doesn't brick dispatch on healthy ones.
     """
+    exclude = tuple(exclude)
     try:
         return int(
             conn.execute(
                 "SELECT COUNT(*) FROM tasks WHERE status = 'running'"
+                + _exclude_assignees_sql(exclude), exclude,
             ).fetchone()[0]
         )
     except Exception:
         return 0
 
 
-def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
+def count_running_tasks_other_boards(board: Optional[str] = None,
+                                     exclude: Iterable[str] = ()) -> int:
     """Total ``running`` tasks across every board EXCEPT ``board``.
 
     Caps bound the HOST, but each board's tick only sees its own DB; without
@@ -2223,7 +2357,7 @@ def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
                 continue
             other = _kbc.connect(board=slug)
             try:
-                total += count_running_tasks(other)
+                total += count_running_tasks(other, exclude)
             finally:
                 with contextlib.suppress(Exception):
                     other.close()
@@ -2269,6 +2403,7 @@ def dispatch_once(
     max_in_progress_per_origin: Optional[int] = None,
     hold_slots: Optional[bool] = None,
     dispatch_hold: Optional[bool] = None,
+    own_lane_profiles: Optional[Iterable[str]] = None,
 ) -> DispatchResult:
     """Run one dispatcher tick under the board's single-writer lock.
 
@@ -2296,6 +2431,7 @@ def dispatch_once(
             max_in_progress_per_origin=max_in_progress_per_origin,
             hold_slots=hold_slots,
             dispatch_hold=dispatch_hold,
+            own_lane_profiles=own_lane_profiles,
         )
 
     try:
@@ -2543,6 +2679,7 @@ def _tick_spawn_budget(
     max_spawn: Optional[int],
     max_in_progress: Optional[int],
     board: Optional[str],
+    exclude: Iterable[str] = (),
 ) -> tuple[bool, Optional[int]]:
     """``(may_spawn, spawn_budget)`` for this tick; ``budget None`` = uncapped.
 
@@ -2551,14 +2688,16 @@ def _tick_spawn_budget(
     by N every tick. ``max_in_progress`` is a HOST-level cap: running workers on
     every other board count against the same budget, else N boards multiply the
     cap by N — exactly the fan-out the memory-derived default exists to prevent.
+    ``exclude``: own-lane profiles, whose running cards count toward neither cap.
     """
     # Count already-running tasks so max_spawn enforces concurrency, not a
     # per-tick budget: "running" tasks stay running until the worker makes a terminal
     # board call (kanban_complete/kanban_block/kanban_request_review) or the TTL reclaims them.
+    exclude = tuple(exclude)
     running_count = 0
     spawn_budget: Optional[int] = None
     if max_spawn is not None or max_in_progress is not None:
-        running_count = count_running_tasks(conn)
+        running_count = count_running_tasks(conn, exclude)
 
     # Both ready and review loops consume from the same budget.
     if max_spawn is not None:
@@ -2567,7 +2706,7 @@ def _tick_spawn_budget(
         spawn_budget = max_spawn - running_count
 
     if max_in_progress is not None:
-        total_running = running_count + count_running_tasks_other_boards(board)
+        total_running = running_count + count_running_tasks_other_boards(board, exclude)
         if total_running >= max_in_progress:
             return False, None
         remaining = max_in_progress - total_running
@@ -2680,27 +2819,47 @@ def _dispatch_once_locked(
     max_in_progress_per_origin: Optional[int] = None,
     hold_slots: Optional[bool] = None,
     dispatch_hold: Optional[bool] = None,
+    own_lane_profiles: Optional[Iterable[str]] = None,
 ) -> DispatchResult:
     """One dispatcher tick: reclaim stale/crashed running tasks, promote
     todo -> ready, then atomically claim each spawnable ready/review row and
     call ``spawn_fn(task, workspace_path, board) -> Optional[int]``, recording
     the PID so later ticks catch crashes before the TTL. Cap semantics:
-    :func:`_tick_spawn_budget`."""
+    :func:`_tick_spawn_budget`; own-lane profiles: :func:`_dispatch_own_lanes`."""
     result = DispatchResult()
     _run_reclaim_phase(
         conn, result, stale_timeout_seconds=stale_timeout_seconds,
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
     )
-    may_spawn, spawn_budget = _tick_spawn_budget(
-        conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
-    )
-    if not may_spawn:
+    own = (configured_own_lane_profiles() if own_lane_profiles is None
+           else parse_own_lane_profiles(list(own_lane_profiles)))
+    if hold_slots is None:
+        hold_slots = configured_hold_slot_through_review()
+    if dispatch_hold is None:
+        dispatch_hold = configured_dispatch_hold()
+
+    def _own_lanes(spawned_before: int) -> DispatchResult:
+        if own:
+            _dispatch_own_lanes(
+                conn, result, own=own, spawned_before=spawned_before, dry_run=dry_run,
+                ttl_seconds=ttl_seconds, board=board, failure_limit=failure_limit,
+                spawn_fn=spawn_fn, max_in_progress_per_profile=max_in_progress_per_profile,
+                hold_slots=bool(hold_slots), dispatch_hold=bool(dispatch_hold),
+            )
         return result
 
-    ready_rows = _lane_rows(conn, "ready")
+    may_spawn, spawn_budget = _tick_spawn_budget(
+        conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
+        exclude=own,
+    )
+    if not may_spawn:
+        return _own_lanes(0)
+
+    ready_rows = [r for r in _lane_rows(conn, "ready") if r["assignee"] not in own]
     # Review rows are enumerated up front so the budget split can see whether
     # review work exists at all.
-    review_rows = _lane_rows(conn, "review") if review_dispatch_enabled() else []
+    review_rows = ([r for r in _lane_rows(conn, "review") if r["assignee"] not in own]
+                   if review_dispatch_enabled() else [])
     # Per-profile cap. Deferred tasks go to skipped_per_profile_capped, not
     # skipped_unassigned — "busy, retry later" differs from "needs routing".
     # Resolved BEFORE the review reservation so the reservation can see which
@@ -2726,7 +2885,7 @@ def _dispatch_once_locked(
     # incremented in-tick by _count_spawn like the per-profile map.
     per_origin_cap = parse_max_in_progress_per_origin(max_in_progress_per_origin)
     per_origin_running: dict[str, int] = (
-        count_running_tasks_by_origin(conn) if per_origin_cap is not None else {}
+        count_running_tasks_by_origin(conn, own) if per_origin_cap is not None else {}
     )
     ready_budget = spawn_budget
     if spawn_budget is not None and spawn_budget > 0 and _any_spawnable_review(
@@ -2741,7 +2900,7 @@ def _dispatch_once_locked(
     lane_caps = parse_max_in_progress_per_lane(max_in_progress_per_lane)
     lane_budget: dict[str, Optional[int]] = {lane: None for lane in LANES}
     if lane_caps:
-        running_by_lane = count_running_tasks_by_lane(conn)
+        running_by_lane = count_running_tasks_by_lane(conn, own)
         for lane, cap in lane_caps.items():
             lane_budget[lane] = max(cap - running_by_lane.get(lane, 0), 0)
             if lane_budget[lane] == 0:
@@ -2777,7 +2936,10 @@ def _dispatch_once_locked(
     fix_parents: set[str] = set()
     if hold_slots and max_in_progress is not None:
         held, fix_parents = held_slots(conn)
-        new_budget = max(int(max_in_progress) - count_running_tasks(conn) - len(held), 0)
+        # An own-lane card holds a slot in its own lane, not in the shared one.
+        if own:
+            held = {tid for tid in held if task_lane_profile(conn, tid) not in own}
+        new_budget = max(int(max_in_progress) - count_running_tasks(conn, own) - len(held), 0)
     new_spawned = 0
     spawned = 0
     for row in ready_rows:
@@ -2821,7 +2983,7 @@ def _dispatch_once_locked(
         if _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
             spawned += 1
             lane_spawned["review"] += 1
-    return result
+    return _own_lanes(spawned)
 
 
 def _positive_int(value: Any, default: int, *, minimum: int = 1) -> int:
