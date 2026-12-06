@@ -38,8 +38,9 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-#: Serve terminates TLS for the dashboard on the tailnet; :8081 is loopback-only.
-DEFAULT_URL = "https://server.example.ts.net:8443"
+#: No built-in destination: the dashboard's address is a deployment value, set as
+#: ``NOTIFY_URL`` in the environment or the notify env file.
+DEFAULT_URL = ""
 API_PATH = "/dashboard/api/notifications"
 TIMEOUT_S = 10
 SOURCE = "kanban"
@@ -96,10 +97,10 @@ def resolve_base_url() -> str:
 
 
 def enabled() -> bool:
-    """A token is the switch: no token means nothing was ever configured here."""
+    """A token AND a destination are the switch: without both nothing was configured here."""
     if (os.environ.get("KANBAN_NOTIFY_CENTRE") or "").strip().lower() in {"0", "off", "false"}:
         return False
-    return bool(resolve_token())
+    return bool(resolve_token()) and bool(resolve_base_url())
 
 
 def _clip(text: str, limit: int = BODY_CLIP) -> str:
