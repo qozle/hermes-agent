@@ -144,6 +144,23 @@ def test_the_token_can_come_from_the_env_file(monkeypatch, tmp_path):
     assert centre.enabled() is True
 
 
+def test_a_token_without_a_destination_stays_off(monkeypatch, tmp_path):
+    """No address is built in: a token alone must not post anywhere."""
+    monkeypatch.delenv("NOTIFY_URL", raising=False)
+    monkeypatch.setenv("NOTIFY_ENV", str(tmp_path / "absent.env"))
+    assert centre.resolve_base_url() == ""
+    assert centre.enabled() is False
+
+
+def test_the_destination_can_come_from_the_env_file(monkeypatch, tmp_path):
+    monkeypatch.delenv("NOTIFY_URL", raising=False)
+    f = tmp_path / "notify.env"
+    f.write_text("NOTIFY_URL=https://dash.example:8443/\n")
+    monkeypatch.setenv("NOTIFY_ENV", str(f))
+    assert centre.resolve_base_url() == "https://dash.example:8443"
+    assert centre.enabled() is True
+
+
 def test_an_explicit_off_switch_wins_over_a_present_token(monkeypatch):
     monkeypatch.setenv("KANBAN_NOTIFY_CENTRE", "off")
     assert centre.enabled() is False
