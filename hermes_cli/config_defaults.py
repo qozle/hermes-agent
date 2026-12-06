@@ -1927,6 +1927,17 @@ DEFAULT_CONFIG = {
         # opened them (the WhatsApp chat, each terminal session), keyed by the card's notify
         # subscription platform:chat_id. None = no per-origin cap.
         "max_in_progress_per_origin": None,
+        # LOCAL COMMIT (desktop): repo lanes sized in units (the owner, 2026-12-05: "each lane
+        # can have either 1 opus worker or 2 sonnet workers at a time"). repo_lanes = {lane:
+        # [worker skills]} (a card's lane = the worker skill it pins); lane_units = units per
+        # lane (board total = lane_units x lanes, cards with no lane draw on it); lane_unit_cost
+        # = {profile name or fnmatch pattern: units}, unmatched = a whole lane. A running worker
+        # costs its own profile's units (the Opus reviewer of a Sonnet card counts as Opus); a
+        # started card between runs keeps its builder's units against new cards only.
+        # Any of the three unset = off.
+        "repo_lanes": None,
+        "lane_units": None,
+        "lane_unit_cost": None,
         # LOCAL COMMIT (desktop): a reviewer's "changes requested" opens a "Round N fixes"
         # card and the review card waits in todo on it (back to review when it completes);
         # after review_max_rounds rounds the review card blocks needs_input for the owner.

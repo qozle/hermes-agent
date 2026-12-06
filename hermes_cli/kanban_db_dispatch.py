@@ -8,6 +8,8 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 from __future__ import annotations
 
 import contextlib
+import fnmatch
+import json
 import os
 import re
 import signal
@@ -152,6 +154,12 @@ class DispatchResult:
     """LOCAL COMMIT (desktop): ready and review cards not started because
     ``kanban.dispatch_hold`` is on (a graceful gateway cycle is waiting for the
     running cards to finish)."""
+    skipped_lane_full: list[tuple[str, str, int]] = field(default_factory=list)
+    """LOCAL COMMIT (desktop): ``(task_id, lane, units_in_use)`` not started
+    because the card's repo lane (``kanban.repo_lanes``), or the board total
+    when ``lane`` is ``"board"``, has no room for its worker's units
+    (``kanban.lane_units`` / ``kanban.lane_unit_cost``), or because a review
+    that fits in its lane this tick goes first."""
     crashed: list[str] = field(default_factory=list)
     """Task ids reclaimed because their worker PID disappeared."""
     auto_blocked: list[str] = field(default_factory=list)
@@ -2221,6 +2229,196 @@ def held_slots(conn: sqlite3.Connection) -> tuple[set[str], set[str]]:
     return held, fix_parents
 
 
+# LOCAL COMMIT (desktop): repo lanes sized in units. the owner, 2026-12-05: "each
+# lane can have either 1 opus worker or 2 sonnet workers at a time" — 1 Opus in
+# one lane and 2 Sonnet in the other, or 2 Sonnet in each (four in all). A card's
+# repo lane is the worker skill it pins (``kanban.repo_lanes``: lane name ->
+# worker skills; a fix card carries its card's skills). Each lane holds
+# ``kanban.lane_units`` units; a worker costs ``kanban.lane_unit_cost`` units by
+# profile name (exact names, then fnmatch patterns; unmatched = a whole lane).
+# A running worker costs what ITS profile costs, so the Opus reviewer on a
+# Sonnet-built card counts as Opus (the owner, same day: "a review waits until nothing
+# else in that lane is running"). A started card between runs (waiting for its
+# review or fixes, kanban.hold_slot_through_review) keeps its builder's units
+# against NEW cards only; its own review, retry or fix card needs only the
+# lane's running units to leave room, and goes ahead of new cards in its lane.
+# Cards with no repo lane draw on the board total (lane_units x lanes). Card
+# links still decide which cards may run at all; own-lane profiles stay outside.
+def parse_repo_lanes(raw: Any) -> dict[str, str]:
+    """``{worker_skill: lane}`` from ``{lane: [worker skills]}`` (a comma or
+    space separated string per lane works too). A skill listed twice keeps its
+    first lane."""
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, str] = {}
+    for lane, skills in raw.items():
+        name = str(lane).strip()
+        if not name:
+            continue
+        if isinstance(skills, str):
+            items: Iterable[Any] = re.split(r"[,\s]+", skills)
+        elif isinstance(skills, (list, tuple, set, frozenset)):
+            items = skills
+        else:
+            continue
+        for skill in items:
+            key = str(skill).strip() if skill is not None else ""
+            if key and key not in out:
+                out[key] = name
+    return out
+
+
+def parse_lane_units(raw: Any) -> Optional[int]:
+    """Positive int, else None (the units model is off)."""
+    if isinstance(raw, bool):
+        return None
+    units = _positive_int(raw, 0)
+    return units or None
+
+
+def parse_lane_unit_cost(raw: Any) -> list[tuple[str, int]]:
+    """``[(profile name or pattern, units)]``: exact names first, then the
+    fnmatch patterns in config order."""
+    if not isinstance(raw, Mapping):
+        return []
+    exact: list[tuple[str, int]] = []
+    patterns: list[tuple[str, int]] = []
+    for key, value in raw.items():
+        if isinstance(value, bool):
+            continue
+        units = _positive_int(value, 0)
+        name = str(key).strip()
+        if units and name:
+            (patterns if any(ch in name for ch in "*?[") else exact).append((name, units))
+    return exact + patterns
+
+
+def lane_unit_cost_for(costs: list[tuple[str, int]], profile: Optional[str], lane_units: int) -> int:
+    """Units a worker of ``profile`` takes; unmatched = a whole lane."""
+    name = profile or ""
+    for pattern, units in costs:
+        if name == pattern or fnmatch.fnmatchcase(name, pattern):
+            return min(units, lane_units)
+    return lane_units
+
+
+def _kanban_cfg_value(key: str) -> Any:
+    try:
+        from hermes_cli.config import load_config_readonly
+        return (load_config_readonly() or {}).get("kanban", {}).get(key)
+    except Exception:
+        return None
+
+
+def configured_repo_lanes() -> dict[str, str]:
+    """``kanban.repo_lanes`` as ``{worker_skill: lane}``, re-read every tick."""
+    return parse_repo_lanes(_kanban_cfg_value("repo_lanes"))
+
+
+def configured_lane_units() -> Optional[int]:
+    """``kanban.lane_units``, re-read every tick."""
+    return parse_lane_units(_kanban_cfg_value("lane_units"))
+
+
+def configured_lane_unit_cost() -> list[tuple[str, int]]:
+    """``kanban.lane_unit_cost``, re-read every tick."""
+    return parse_lane_unit_cost(_kanban_cfg_value("lane_unit_cost"))
+
+
+def repo_lane_of_skills(skills_json: Any, skill_lane: Mapping[str, str]) -> Optional[str]:
+    """The repo lane of the first pinned skill that has one, else None."""
+    try:
+        skills = json.loads(skills_json) if isinstance(skills_json, str) and skills_json else skills_json
+    except (TypeError, ValueError):
+        skills = None
+    if isinstance(skills, str):
+        skills = [skills]
+    for skill in skills or []:
+        if skill in skill_lane:
+            return skill_lane[skill]
+    return None
+
+
+class LaneUnits:
+    """One tick's unit accounting for :func:`parse_repo_lanes` lanes."""
+
+    BOARD = "board"
+
+    def __init__(self, conn: sqlite3.Connection, *, skill_lane: Mapping[str, str],
+                 lane_units: int, costs: list[tuple[str, int]], own: Iterable[str] = (),
+                 held: Iterable[str] = ()) -> None:
+        self.conn = conn
+        self.skill_lane = dict(skill_lane)
+        self.cap = int(lane_units)
+        self.board_cap = self.cap * max(len(set(self.skill_lane.values())), 1)
+        self.costs = list(costs)
+        own = frozenset(own)
+        self._lane_cache: dict[str, Optional[str]] = {}
+        self.running: dict[Optional[str], int] = {}
+        self.idle: dict[Optional[str], int] = {}
+        self.idle_of: dict[str, tuple[Optional[str], int]] = {}
+        self.fixes: dict[str, str] = {}
+        for row in conn.execute("SELECT id, assignee FROM tasks WHERE status = 'running'"):
+            if row["assignee"] in own:
+                continue
+            self._add(self.running, self.lane(row["id"]), self.cost(row["assignee"]))
+        for tid in held:
+            for prow in conn.execute(
+                "SELECT p.id FROM task_links l JOIN tasks p ON p.id = l.parent_id "
+                "WHERE l.child_id = ? AND p.status IN ('todo', 'ready')", (tid,),
+            ):
+                self.fixes.setdefault(prow[0], tid)
+        for tid in held:
+            lane = self.lane(tid)
+            units = self.cost(task_lane_profile(conn, tid))
+            self.idle_of[tid] = (lane, units)
+            self._add(self.idle, lane, units)
+
+    @staticmethod
+    def _add(bucket: dict[Optional[str], int], lane: Optional[str], units: int) -> None:
+        bucket[lane] = bucket.get(lane, 0) + units
+
+    def cost(self, profile: Optional[str]) -> int:
+        return lane_unit_cost_for(self.costs, profile, self.cap)
+
+    def lane(self, task_id: str) -> Optional[str]:
+        if task_id not in self._lane_cache:
+            row = self.conn.execute("SELECT skills FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            lane = repo_lane_of_skills(row[0] if row else None, self.skill_lane)
+            self._lane_cache[task_id] = lane
+            if lane is None and task_id in self.fixes:
+                self._lane_cache[task_id] = self.lane(self.fixes[task_id])
+        return self._lane_cache[task_id]
+
+    def in_use(self, lane: Optional[str], *, new: bool) -> int:
+        if lane is None:
+            return sum(self.running.values()) + (sum(self.idle.values()) if new else 0)
+        return self.running.get(lane, 0) + (self.idle.get(lane, 0) if new else 0)
+
+    def blocked(self, lane: Optional[str], units: int, *, new: bool) -> Optional[tuple[str, int]]:
+        """None when a worker of ``units`` may start in ``lane`` now, else
+        ``(lane or "board", units in use)``. ``new``: a card that has not
+        started, which must also leave room for the cards between runs."""
+        if lane is not None:
+            used = self.in_use(lane, new=new)
+            if used + units > self.cap:
+                return lane, used
+        used = self.in_use(None, new=new)
+        if used + units > self.board_cap:
+            return self.BOARD, used
+        return None
+
+    def take(self, task_id: str, lane: Optional[str], units: int) -> None:
+        """Book a spawn; a held card (or the card a fix card fixes) stops
+        counting as between runs."""
+        self._add(self.running, lane, units)
+        released = self.idle_of.pop(task_id, None)
+        if released is None and task_id in self.fixes:
+            released = self.idle_of.pop(self.fixes[task_id], None)
+        if released is not None:
+            self._add(self.idle, released[0], -released[1])
+
+
 def configured_max_in_progress_per_origin() -> Optional[int]:
     """``kanban.max_in_progress_per_origin`` as a positive int, or None
     (unset/invalid = no per-origin cap). Read per tick like the other caps."""
@@ -2404,6 +2602,9 @@ def dispatch_once(
     hold_slots: Optional[bool] = None,
     dispatch_hold: Optional[bool] = None,
     own_lane_profiles: Optional[Iterable[str]] = None,
+    repo_lanes: Optional[Mapping[str, Any]] = None,
+    lane_units: Optional[int] = None,
+    lane_unit_cost: Optional[Mapping[str, Any]] = None,
 ) -> DispatchResult:
     """Run one dispatcher tick under the board's single-writer lock.
 
@@ -2432,6 +2633,9 @@ def dispatch_once(
             hold_slots=hold_slots,
             dispatch_hold=dispatch_hold,
             own_lane_profiles=own_lane_profiles,
+            repo_lanes=repo_lanes,
+            lane_units=lane_units,
+            lane_unit_cost=lane_unit_cost,
         )
 
     try:
@@ -2753,6 +2957,7 @@ def _any_spawnable_review(
     per_profile_running: Optional[dict[str, int]] = None,
     per_origin_cap: Optional[int] = None,
     per_origin_running: Optional[dict[str, int]] = None,
+    fits: Optional[Callable[[sqlite3.Row], bool]] = None,
 ) -> bool:
     """Mirror review dispatch gates before reserving ready-lane capacity.
 
@@ -2777,6 +2982,8 @@ def _any_spawnable_review(
         if cap is not None and running.get(assignee, 0) >= cap:
             continue
         if _origin_capped(conn, row["id"], per_origin_cap, per_origin_running) is not None:
+            continue
+        if fits is not None and not fits(row):  # LOCAL COMMIT: its repo lane is full
             continue
         if check_respawn_guard(conn, row["id"], lane="review") is None:
             return True
@@ -2820,12 +3027,16 @@ def _dispatch_once_locked(
     hold_slots: Optional[bool] = None,
     dispatch_hold: Optional[bool] = None,
     own_lane_profiles: Optional[Iterable[str]] = None,
+    repo_lanes: Optional[Mapping[str, Any]] = None,
+    lane_units: Optional[int] = None,
+    lane_unit_cost: Optional[Mapping[str, Any]] = None,
 ) -> DispatchResult:
     """One dispatcher tick: reclaim stale/crashed running tasks, promote
     todo -> ready, then atomically claim each spawnable ready/review row and
     call ``spawn_fn(task, workspace_path, board) -> Optional[int]``, recording
     the PID so later ticks catch crashes before the TTL. Cap semantics:
-    :func:`_tick_spawn_budget`; own-lane profiles: :func:`_dispatch_own_lanes`."""
+    :func:`_tick_spawn_budget`; own-lane profiles: :func:`_dispatch_own_lanes`;
+    repo-lane units (``repo_lanes`` etc., None = live config): :class:`LaneUnits`."""
     result = DispatchResult()
     _run_reclaim_phase(
         conn, result, stale_timeout_seconds=stale_timeout_seconds,
@@ -2887,11 +3098,50 @@ def _dispatch_once_locked(
     per_origin_running: dict[str, int] = (
         count_running_tasks_by_origin(conn, own) if per_origin_cap is not None else {}
     )
+    # LOCAL COMMIT (desktop): a started card holds its slot through review
+    # and fix rounds. New cards may only use slots nobody runs or holds; a held
+    # card coming back (retry) or its fix card spawns into its own slot.
+    skill_lane = configured_repo_lanes() if repo_lanes is None else parse_repo_lanes(repo_lanes)
+    unit_cap = configured_lane_units() if lane_units is None else parse_lane_units(lane_units)
+    units_on = bool(skill_lane and unit_cap)
+    new_budget: Optional[int] = None
+    held: set[str] = set()
+    fix_parents: set[str] = set()
+    if hold_slots and (max_in_progress is not None or units_on):
+        held, fix_parents = held_slots(conn)
+        # An own-lane card holds a slot in its own lane, not in the shared one.
+        if own:
+            held = {tid for tid in held if task_lane_profile(conn, tid) not in own}
+        if max_in_progress is not None:
+            new_budget = max(int(max_in_progress) - count_running_tasks(conn, own) - len(held), 0)
+    # LOCAL COMMIT (desktop): repo-lane units (:class:`LaneUnits`). A lane
+    # where a review fits this tick takes no new card ahead of it.
+    units: Optional[LaneUnits] = None
+    review_first: set[str] = set()
+    if units_on and unit_cap:
+        units = LaneUnits(
+            conn, skill_lane=skill_lane, lane_units=unit_cap,
+            costs=(configured_lane_unit_cost() if lane_unit_cost is None
+                   else parse_lane_unit_cost(lane_unit_cost)),
+            own=own, held=held,
+        )
+        for row in review_rows:
+            lane_name = units.lane(row["id"])
+            if (lane_name is not None and row["assignee"]
+                    and units.blocked(lane_name, units.cost(row["assignee"]), new=False) is None
+                    and check_respawn_guard(conn, row["id"], lane="review") is None):
+                review_first.add(lane_name)
+
+    def _review_fits(row: sqlite3.Row) -> bool:
+        return units is None or units.blocked(
+            units.lane(row["id"]), units.cost(row["assignee"]), new=False) is None
+
     ready_budget = spawn_budget
     if spawn_budget is not None and spawn_budget > 0 and _any_spawnable_review(
         conn, review_rows,
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
         per_origin_cap=per_origin_cap, per_origin_running=per_origin_running,
+        fits=_review_fits,
     ):
         ready_budget = max(spawn_budget - 1, 0)
     # LOCAL COMMIT (desktop): hard per-lane caps. Each lane's budget is
@@ -2926,20 +3176,6 @@ def _dispatch_once_locked(
         per_origin_cap=per_origin_cap, per_origin_running=per_origin_running,
     )
     default_assignee = _resolve_default_assignee(default_assignee)
-    # LOCAL COMMIT (desktop): a started card holds its slot through review
-    # and fix rounds. New cards may only use slots nobody runs or holds; a held
-    # card coming back (retry) or its fix card spawns into its own slot.
-    if hold_slots is None:
-        hold_slots = configured_hold_slot_through_review()
-    new_budget: Optional[int] = None
-    held: set[str] = set()
-    fix_parents: set[str] = set()
-    if hold_slots and max_in_progress is not None:
-        held, fix_parents = held_slots(conn)
-        # An own-lane card holds a slot in its own lane, not in the shared one.
-        if own:
-            held = {tid for tid in held if task_lane_profile(conn, tid) not in own}
-        new_budget = max(int(max_in_progress) - count_running_tasks(conn, own) - len(held), 0)
     new_spawned = 0
     spawned = 0
     for row in ready_rows:
@@ -2962,11 +3198,24 @@ def _dispatch_once_locked(
         if new_budget is not None and is_new and new_spawned >= new_budget:
             result.skipped_slot_held.append(row["id"])
             continue
+        lane_name: Optional[str] = None
+        cost = 0
+        if units is not None:
+            lane_name = units.lane(row["id"])
+            cost = units.cost(row_assignee)
+            full = units.blocked(lane_name, cost, new=is_new)
+            if full is None and is_new and lane_name in review_first:
+                full = (lane_name, units.in_use(lane_name, new=True))
+            if full is not None:
+                result.skipped_lane_full.append((row["id"], full[0], full[1]))
+                continue
         if _dispatch_lane_task(conn, row, row_assignee, result, lane="ready", **lane_kwargs):
             spawned += 1
             lane_spawned["ready"] += 1
             if is_new:
                 new_spawned += 1
+            if units is not None:
+                units.take(row["id"], lane_name, cost)
 
     # A review agent (sdlc-review) approves (→ done) or requests changes
     # (→ ready/todo). Review spawns share max_spawn with ready tasks. The loop
@@ -2980,9 +3229,20 @@ def _dispatch_once_locked(
         if not row["assignee"]:
             result.skipped_unassigned.append(row["id"])
             continue
+        lane_name = None
+        cost = 0
+        if units is not None:
+            lane_name = units.lane(row["id"])
+            cost = units.cost(row["assignee"])
+            full = units.blocked(lane_name, cost, new=False)
+            if full is not None:
+                result.skipped_lane_full.append((row["id"], full[0], full[1]))
+                continue
         if _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
             spawned += 1
             lane_spawned["review"] += 1
+            if units is not None:
+                units.take(row["id"], lane_name, cost)
     return _own_lanes(spawned)
 
 
