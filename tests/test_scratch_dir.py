@@ -169,6 +169,61 @@ def test_prune_removes_idle_entries_and_keeps_trees_written_deep_inside(tmp_path
     assert not idle.exists() and live.exists() and fresh.exists()
 
 
+def test_uptime_cutoff_skips_the_hours_the_host_was_off():
+    """The idle window counts host uptime: a downtime gap inside it pushes the cutoff back by
+    the gap's length; a gap older than the window changes nothing."""
+    from hermes_constants_scratch import uptime_cutoff
+
+    now, hour = 1_000_000_000.0, 3600.0
+    assert uptime_cutoff(24, now, []) == now - 24 * hour
+    off = (now - 32.5 * hour, now - 1 * hour)  # off 31.5 h, back for the last hour
+    assert uptime_cutoff(24, now, [off]) == now - (24 + 31.5) * hour
+    old = (now - 100 * hour, now - 90 * hour)
+    assert uptime_cutoff(24, now, [old]) == now - 24 * hour
+    assert uptime_cutoff(24, now, [off, old]) == now - (24 + 31.5) * hour
+
+
+def test_prune_after_downtime_keeps_work_written_just_before_the_shutdown(tmp_path):
+    """A host that was off longer than the idle window must not come back and delete the work
+    trees written shortly before it went down: the first pass after the boot records the gap
+    since the previous pass, and only uptime ages an entry."""
+    import hermes_constants_scratch as rules
+
+    scratch = get_scratch_dir(tmp_path, prune=False)
+    now, hour = time.time(), 3600.0
+    paused, stale = scratch / "paused-card-clone", scratch / "stale"
+    for entry, age in ((paused, 33 * hour), (stale, 60 * hour)):
+        entry.mkdir()
+        (entry / "f").write_text("x", encoding="utf-8")
+        for path in (entry / "f", entry):
+            os.utime(path, (now - age, now - age))
+    # The previous pass ran 32 h ago, the host was off until it booted 1 h ago.
+    (scratch / rules.DOWNTIME_LEDGER_NAME).write_text(
+        '{"last_alive": %r, "gaps": []}' % (now - 32 * hour), encoding="utf-8")
+    with patch.object(rules, "_host_boot_time", return_value=now - 1 * hour):
+        assert prune_scratch_dir(scratch) == 1
+        assert paused.exists() and not stale.exists()
+        # The gap stays recorded: a later pass in the same boot still keeps the clone.
+        assert prune_scratch_dir(scratch) == 0
+    assert paused.exists() and (scratch / rules.DOWNTIME_LEDGER_NAME).exists()
+
+
+def test_prune_without_downtime_ages_by_wall_clock(tmp_path):
+    """No boot since the previous pass: no gap is recorded and a 30 h idle entry goes."""
+    import hermes_constants_scratch as rules
+
+    scratch = get_scratch_dir(tmp_path, prune=False)
+    now, hour = time.time(), 3600.0
+    idle = scratch / "idle"
+    idle.mkdir()
+    os.utime(idle, (now - 30 * hour, now - 30 * hour))
+    (scratch / rules.DOWNTIME_LEDGER_NAME).write_text(
+        '{"last_alive": %r, "gaps": []}' % (now - 1 * hour), encoding="utf-8")
+    with patch.object(rules, "_host_boot_time", return_value=now - 40 * hour):
+        assert prune_scratch_dir(scratch) == 1
+    assert not idle.exists()
+
+
 @pytest.mark.platforms("posix")  # DirEntry.stat() reports st_nlink only on POSIX
 def test_prune_ignores_freshened_hardlinks_shared_with_a_live_repo(tmp_path):
     """``git clone --local`` hardlinks packs into a scratch clone; when git freshens the source
