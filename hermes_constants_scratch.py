@@ -143,6 +143,96 @@ def _scan_subtree(path: Path, cutoff: float) -> tuple[str, str | None]:
     return _IDLE, None
 
 
+# Downtime ledger: time the host was off does not count toward an entry's idle age. Without it a
+# host powered off for a day came back and its first pass deleted every in-flight work tree whose
+# last write was shortly before the shutdown (a paused card's clone, a reviewer's evidence).
+DOWNTIME_LEDGER_NAME = ".prune-downtime.json"
+_DOWNTIME_LEDGER_TMP = DOWNTIME_LEDGER_NAME + ".tmp"
+# Gaps that ended this long ago are dropped from the ledger; no window reaches back that far.
+_DOWNTIME_KEEP_SECONDS = 60 * 86400
+
+
+def _host_boot_time() -> float | None:
+    try:
+        import psutil
+
+        return float(psutil.boot_time())
+    # health: allow BLE001 -- psutil missing or restricted host: no boot time means no new gap, wall clock as before
+    except Exception:
+        return None
+
+
+def _read_downtime_ledger(root: Path) -> dict:
+    try:
+        data = json.loads((root / DOWNTIME_LEDGER_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_downtime_ledger(root: Path, data: dict) -> None:
+    tmp = root / _DOWNTIME_LEDGER_TMP
+    try:
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(tmp, root / DOWNTIME_LEDGER_NAME)
+    except OSError as exc:
+        logger.debug("scratch prune: could not write the downtime ledger in %s: %s", root, exc)
+
+
+def _valid_gaps(raw) -> list[tuple[float, float]]:
+    gaps = []
+    for item in raw if isinstance(raw, list) else []:
+        try:
+            start, end = float(item[0]), float(item[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if end > start:
+            gaps.append((start, end))
+    return gaps
+
+
+def uptime_cutoff(max_idle_hours: float, now: float, gaps: list[tuple[float, float]]) -> float:
+    """The mtime before which an entry is idle: *max_idle_hours* of host UPTIME before *now*.
+    Walks back from *now*; every recorded downtime gap it meets pushes the cutoff back by
+    the gap's length, so hours the host was off never age an entry."""
+    remaining = max_idle_hours * 3600
+    t = now
+    for start, end in sorted(gaps, key=lambda g: g[1], reverse=True):
+        if start >= t:
+            continue
+        end = min(end, t)
+        if t - end >= remaining:
+            break
+        remaining -= t - end
+        t = start
+    return t - remaining
+
+
+def idle_cutoff(root: Path, max_idle_hours: float, now: float | None = None,
+                boot_time: float | None = None) -> float:
+    """The idle cutoff for *root*, recording this pass in its downtime ledger.
+
+    Each pass writes ``last_alive`` (its own time). A pass on a host that booted after the
+    recorded ``last_alive`` first records the gap ``[last_alive, boot]``: the host was off for
+    all of it except the stretch between the previous pass and the shutdown, so the error only
+    keeps entries a little longer, never removes one early. An unreadable ledger means no gaps
+    (plain wall clock, the old behaviour)."""
+    now = time.time() if now is None else now
+    boot = _host_boot_time() if boot_time is None else boot_time
+    data = _read_downtime_ledger(root)
+    gaps = _valid_gaps(data.get("gaps"))
+    raw_alive = data.get("last_alive")
+    try:
+        last_alive = float(raw_alive) if raw_alive is not None else None
+    except (TypeError, ValueError):
+        last_alive = None
+    if last_alive is not None and boot is not None and last_alive < boot <= now:
+        gaps.append((last_alive, boot))
+    gaps = [g for g in gaps if g[1] >= now - _DOWNTIME_KEEP_SECONDS and g[0] < now]
+    _write_downtime_ledger(root, {"last_alive": now, "gaps": [list(g) for g in gaps]})
+    return uptime_cutoff(max_idle_hours, now, gaps)
+
+
 def subtree_touched_since(path: Path, cutoff: float) -> bool:
     """True when *path* or anything beneath it has an mtime at or after *cutoff*.
 
@@ -433,10 +523,12 @@ def prune_idle_entries(
 def _prune_idle_entries(
     root: Path, max_idle_hours: float, skip_names: frozenset[str], audit: logging.Logger,
 ) -> int:
-    cutoff = time.time() - max_idle_hours * 3600
+    # Idle age counts host uptime only: hours the host was off are not idle hours.
+    cutoff = idle_cutoff(root, max_idle_hours)
     # Entries already known to hold files this user cannot read or delete are skipped before
     # any walk, until that is fixed (hermes_constants_scratch_stuck).
-    skip_names = skip_names | stuck.load_skips(root) | {stuck.STUCK_STATE_NAME, stuck.STUCK_LOCK_NAME}
+    skip_names = (skip_names | stuck.load_skips(root) | {stuck.STUCK_STATE_NAME, stuck.STUCK_LOCK_NAME}
+                  | {DOWNTIME_LEDGER_NAME, _DOWNTIME_LEDGER_TMP})
     try:
         entries = [e for e in root.iterdir() if e.name not in skip_names]
     except OSError:
