@@ -1934,8 +1934,12 @@ DEFAULT_CONFIG = {
         # = {profile name or fnmatch pattern: units}, unmatched = a whole lane. A running worker
         # costs its own profile's units (the Opus reviewer of a Sonnet card counts as Opus); a
         # started card between runs keeps its builder's units against new cards only.
-        # Any of the three unset = off.
+        # Any of the three unset = off. lane_count = N lanes that take any repo's card (the
+        # owner, 2026-12-08: every lane holds every repo): the board total is
+        # lane_units x lane_count, cards of one repo still wait on each other through their
+        # links, and a review that fits keeps its units ahead of new cards.
         "repo_lanes": None,
+        "lane_count": None,
         "lane_units": None,
         "lane_unit_cost": None,
         # LOCAL COMMIT (desktop): a reviewer's "changes requested" opens a "Round N fixes"
