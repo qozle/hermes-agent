@@ -70,6 +70,14 @@ _RESPAWN_BLOCKER_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Run outcomes that are not failures: a plain crash (its stamp is the worker's
+# last output, context rather than a diagnosis, #117097) and the clean ends of
+# a run. A quota/auth stamp is only believed when the latest ended run is none
+# of these, i.e. the run that wrote it is still the newest word on the card.
+_STAMP_SUPERSEDING_OUTCOMES = frozenset({
+    "crashed", "completed", "review_requested", "changes_requested",
+})
+
 # Within this window a completed run counts as "recent proof"; don't re-spawn.
 _RESPAWN_GUARD_SUCCESS_WINDOW = 3600  # 1 hour
 
@@ -1655,9 +1663,19 @@ def check_respawn_guard(
     # crash is different: its persisted error includes the worker's last
     # captured output, which is context rather than a diagnosis and may contain
     # benign commands such as ``claude auth status`` (#117097).
+    # A stamp left by an older run is stale once a later run ended cleanly (a
+    # review that requested changes, a hand-off, a completion): the provider
+    # answered that run, so the quota/auth wall is gone. Without this a review
+    # card whose earlier reviewer run hit a quota wall, then ran, requested
+    # changes and came back to review when its fix card finished, was skipped
+    # as blocker_auth on every tick, forever.
     err = _kb._lossy_text(row["last_failure_error"])
     latest_outcome = latest_run["outcome"] if latest_run is not None else None
-    if err and latest_outcome != "crashed" and _RESPAWN_BLOCKER_RE.search(err):
+    if (
+        err
+        and latest_outcome not in _STAMP_SUPERSEDING_OUTCOMES
+        and _RESPAWN_BLOCKER_RE.search(err)
+    ):
         return "blocker_auth"
 
     # Review-lane spawns stop here: a recent completed run and a fresh PR URL

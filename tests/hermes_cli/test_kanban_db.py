@@ -551,6 +551,65 @@ def test_respawn_guard_ignores_auth_words_in_crashed_worker_output(kanban_home):
         assert kbd.check_respawn_guard(conn, spawn_failed_id) == "blocker_auth"
 
 
+@pytest.mark.parametrize(
+    "later_outcome", ["changes_requested", "review_requested", "completed"],
+)
+def test_respawn_guard_ignores_quota_stamp_superseded_by_a_clean_run(
+    kanban_home, monkeypatch, later_outcome,
+):
+    """A quota wall stamped by an OLDER run is stale once a later run ends
+    cleanly. Live shape: a reviewer run hit the quota wall, the next reviewer
+    run went through and requested changes, the fix card finished and the card
+    went back to ``review`` with the old stamp still on it — and the guard
+    skipped it as ``blocker_auth`` on every tick, for hours, in both lanes.
+    A stamp whose run is still the newest (control) keeps guarding."""
+    import hermes_cli.kanban_db as _kb
+
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "300")
+    now = 5_000_000
+    stamp = "pid 1 exited rate-limited (quota wall) — requeued without counting a failure"
+
+    def _end_current_run(conn, tid, outcome, ended_at):
+        run_id = kb.get_task(conn, tid).current_run_id
+        conn.execute(
+            "UPDATE task_runs SET outcome=?, status=?, started_at=?, ended_at=? "
+            "WHERE id=?",
+            (outcome, outcome, ended_at - 60, ended_at, run_id),
+        )
+        conn.execute(
+            "UPDATE tasks SET status='review', current_run_id=NULL, "
+            "claim_lock=NULL, claim_expires=NULL, worker_pid=NULL WHERE id=?",
+            (tid,),
+        )
+
+    with kbc.connect() as conn:
+        stale = kb.create_task(conn, title="stale stamp", assignee="a")
+        kb.claim_task(conn, stale)
+        _end_current_run(conn, stale, "rate_limited", now)
+        conn.execute(
+            "UPDATE tasks SET last_failure_error=? WHERE id=?", (stamp, stale),
+        )
+        conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (stale,))
+        kb.claim_task(conn, stale)
+        _end_current_run(conn, stale, later_outcome, now + 600)
+
+        live = kb.create_task(conn, title="live stamp", assignee="a")
+        kb.claim_task(conn, live)
+        _end_current_run(conn, live, "blocked", now + 600)
+        conn.execute(
+            "UPDATE tasks SET last_failure_error=? WHERE id=?", (stamp, live),
+        )
+        conn.commit()
+
+        monkeypatch.setattr(_kb.time, "time", lambda: now + 4000)
+        for lane in ("review", "ready"):
+            assert kbd.check_respawn_guard(conn, stale, lane=lane) != "blocker_auth", (
+                f"a quota stamp older than a {later_outcome} run parked the card "
+                f"in the {lane} lane"
+            )
+        assert kbd.check_respawn_guard(conn, live, lane="review") == "blocker_auth"
+
+
 def test_infrastructure_spawn_refusal_never_charges_the_card(
     kanban_home, monkeypatch, all_assignees_spawnable,
 ):
