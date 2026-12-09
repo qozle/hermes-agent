@@ -2320,6 +2320,11 @@ def configured_lane_units() -> Optional[int]:
     return parse_lane_units(_kanban_cfg_value("lane_units"))
 
 
+def configured_lane_count() -> Optional[int]:
+    """``kanban.lane_count``: that many lanes that take any repo's card, re-read every tick."""
+    return parse_lane_units(_kanban_cfg_value("lane_count"))
+
+
 def configured_lane_unit_cost() -> list[tuple[str, int]]:
     """``kanban.lane_unit_cost``, re-read every tick."""
     return parse_lane_unit_cost(_kanban_cfg_value("lane_unit_cost"))
@@ -2346,11 +2351,15 @@ class LaneUnits:
 
     def __init__(self, conn: sqlite3.Connection, *, skill_lane: Mapping[str, str],
                  lane_units: int, costs: list[tuple[str, int]], own: Iterable[str] = (),
-                 held: Iterable[str] = ()) -> None:
+                 held: Iterable[str] = (), lane_count: Optional[int] = None) -> None:
         self.conn = conn
         self.skill_lane = dict(skill_lane)
         self.cap = int(lane_units)
-        self.board_cap = self.cap * max(len(set(self.skill_lane.values())), 1)
+        # ``lane_count`` lanes that take any repo's card: the board total is that many lanes.
+        lanes = lane_count or len(set(self.skill_lane.values()))
+        self.board_cap = self.cap * max(lanes, 1)
+        # Units kept for reviews that fit on the board this tick (a card with no repo lane).
+        self.reserved: dict[str, int] = {}
         self.costs = list(costs)
         own = frozenset(own)
         self._lane_cache: dict[str, Optional[str]] = {}
@@ -2398,20 +2407,31 @@ class LaneUnits:
     def blocked(self, lane: Optional[str], units: int, *, new: bool) -> Optional[tuple[str, int]]:
         """None when a worker of ``units`` may start in ``lane`` now, else
         ``(lane or "board", units in use)``. ``new``: a card that has not
-        started, which must also leave room for the cards between runs."""
+        started, which must also leave room for the cards between runs and
+        for the reviews :meth:`reserve` kept room for."""
         if lane is not None:
             used = self.in_use(lane, new=new)
             if used + units > self.cap:
                 return lane, used
-        used = self.in_use(None, new=new)
+        used = self.in_use(None, new=new) + (sum(self.reserved.values()) if new else 0)
         if used + units > self.board_cap:
             return self.BOARD, used
         return None
+
+    def reserve(self, task_id: str, units: int) -> bool:
+        """Keep ``units`` on the board for a review with no repo lane when it fits
+        beside what runs and what is already kept; new cards then start only in
+        the room left. Released when the review spawns (:meth:`take`)."""
+        if self.in_use(None, new=False) + sum(self.reserved.values()) + units > self.board_cap:
+            return False
+        self.reserved[task_id] = units
+        return True
 
     def take(self, task_id: str, lane: Optional[str], units: int) -> None:
         """Book a spawn; a held card (or the card a fix card fixes) stops
         counting as between runs."""
         self._add(self.running, lane, units)
+        self.reserved.pop(task_id, None)
         released = self.idle_of.pop(task_id, None)
         if released is None and task_id in self.fixes:
             released = self.idle_of.pop(self.fixes[task_id], None)
@@ -2605,6 +2625,7 @@ def dispatch_once(
     repo_lanes: Optional[Mapping[str, Any]] = None,
     lane_units: Optional[int] = None,
     lane_unit_cost: Optional[Mapping[str, Any]] = None,
+    lane_count: Optional[int] = None,
 ) -> DispatchResult:
     """Run one dispatcher tick under the board's single-writer lock.
 
@@ -2636,6 +2657,7 @@ def dispatch_once(
             repo_lanes=repo_lanes,
             lane_units=lane_units,
             lane_unit_cost=lane_unit_cost,
+            lane_count=lane_count,
         )
 
     try:
@@ -3030,6 +3052,7 @@ def _dispatch_once_locked(
     repo_lanes: Optional[Mapping[str, Any]] = None,
     lane_units: Optional[int] = None,
     lane_unit_cost: Optional[Mapping[str, Any]] = None,
+    lane_count: Optional[int] = None,
 ) -> DispatchResult:
     """One dispatcher tick: reclaim stale/crashed running tasks, promote
     todo -> ready, then atomically claim each spawnable ready/review row and
@@ -3103,7 +3126,8 @@ def _dispatch_once_locked(
     # card coming back (retry) or its fix card spawns into its own slot.
     skill_lane = configured_repo_lanes() if repo_lanes is None else parse_repo_lanes(repo_lanes)
     unit_cap = configured_lane_units() if lane_units is None else parse_lane_units(lane_units)
-    units_on = bool(skill_lane and unit_cap)
+    n_lanes = configured_lane_count() if lane_count is None else parse_lane_units(lane_count)
+    units_on = bool((skill_lane or n_lanes) and unit_cap)
     new_budget: Optional[int] = None
     held: set[str] = set()
     fix_parents: set[str] = set()
@@ -3123,13 +3147,17 @@ def _dispatch_once_locked(
             conn, skill_lane=skill_lane, lane_units=unit_cap,
             costs=(configured_lane_unit_cost() if lane_unit_cost is None
                    else parse_lane_unit_cost(lane_unit_cost)),
-            own=own, held=held,
+            own=own, held=held, lane_count=n_lanes,
         )
         for row in review_rows:
             lane_name = units.lane(row["id"])
-            if (lane_name is not None and row["assignee"]
-                    and units.blocked(lane_name, units.cost(row["assignee"]), new=False) is None
-                    and check_respawn_guard(conn, row["id"], lane="review") is None):
+            if not row["assignee"] or check_respawn_guard(conn, row["id"], lane="review") is not None:
+                continue
+            if lane_name is None:
+                # No repo lane (``kanban.lane_count`` lanes take any card): the review
+                # keeps its units on the board, so new cards cannot fill the room first.
+                units.reserve(row["id"], units.cost(row["assignee"]))
+            elif units.blocked(lane_name, units.cost(row["assignee"]), new=False) is None:
                 review_first.add(lane_name)
 
     def _review_fits(row: sqlite3.Row) -> bool:
