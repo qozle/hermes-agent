@@ -1115,6 +1115,18 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         the supervised gateway (own cgroup: an OOM kills only the worker, not the
         gateway and its messaging control plane)."""
         argv = [_find_shell(), "-lic", f"set +m; {safe_command}"]
+        # Jail the real command BEFORE any systemd-run scope wrapper: bwrap must be
+        # the innermost layer (systemd-run spawns bwrap spawns the shell), never the
+        # reverse — systemd-run itself needs its user bus socket, which stays simplest
+        # unjailed, and the scope then tracks exactly the same tree either way.
+        from tools.worker_jail import WorkerJailUnavailable, wrap_worker_subprocess_argv
+        try:
+            argv = wrap_worker_subprocess_argv(argv)
+        except WorkerJailUnavailable as exc:
+            raise RuntimeError(
+                f"command refused: the dispatcher worker sandbox is required but "
+                f"unavailable ({exc}); set kanban.sandbox_workers: false or "
+                f"HERMES_KANBAN_NO_SANDBOX=1 to run unjailed instead") from exc
         # This applies to both pipe mode and the PTY path above. See #70716.
         in_supervised_gateway = _IS_LINUX and _is_supervised_gateway_process()
         if in_supervised_gateway and _systemd_run_user_scope_available():
