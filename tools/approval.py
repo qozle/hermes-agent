@@ -18,6 +18,7 @@ import importlib
 import logging
 import os
 import threading
+import unicodedata
 from typing import Any, Iterable, Optional
 
 from utils import env_var_enabled, is_truthy_value
@@ -880,8 +881,8 @@ _ACTION_GATE = _GateSpec(
 )
 
 
-def _smart_gate(spec: _GateSpec, command: str, description: str, pattern_key: str,
-                pattern_keys: list[str], session_key: str, *,
+def _smart_gate(spec: _GateSpec, command: str, description: str, guardian_description: str,
+                pattern_key: str, pattern_keys: list[str], session_key: str, *,
                 human_present: bool) -> tuple[dict | None, bool]:
     """Guardian-LLM step -> ``(result, smart_denied_for_owner)``: a result ends the gate;
     ``smart_denied_for_owner`` means an interactive owner may still override the DENY for this
@@ -891,8 +892,14 @@ def _smart_gate(spec: _GateSpec, command: str, description: str, pattern_key: st
     command suppress review of later commands in the same broad detector category. A DENY
     counts toward the denial breaker even when an owner may override it. ESCALATE follows the
     normal, potentially persistent manual behavior.
+
+    ``guardian_description`` — never ``description`` — is what the guardian LLM's prompt is
+    built from. ``description`` may carry the model's own ``purpose`` claim (``with_purpose()``);
+    ``guardian_description`` is always the detector's own plain finding, so the model under
+    review can never write text into the prompt that judges its command (see the
+    ``_command_purpose`` docstring and ``tools/approval_smart.py``).
     """
-    verdict = _smart_verdict(command, description, pattern_key, pattern_keys, session_key)
+    verdict = _smart_verdict(command, guardian_description, pattern_key, pattern_keys, session_key)
     if verdict == "approve":
         _reset_denials(session_key)
         logger.debug(spec.smart_log.format(command=command[:60], description=description, session_key=session_key))
@@ -915,19 +922,25 @@ def _smart_gate(spec: _GateSpec, command: str, description: str, pattern_key: st
 def _human_decision(spec: _GateSpec, *, command: str, description: str,
                     pattern_key: str, pattern_keys: list[str],
                     session_key: str, approval_callback, is_cli: bool, is_gateway: bool,
-                    is_ask: bool, smart: bool = False, pending_body=None) -> dict:
+                    is_ask: bool, smart: bool = False, guardian_description: str | None = None,
+                    pending_body=None) -> dict:
     """Ask a human (after the optional guardian-LLM step) and turn the answer into the gate result.
 
     ``pattern_keys`` are what :func:`_persist_choice` stores on session/always; a smart-DENY
     owner override reduces every surface to once/deny and persists nothing. ``pending_body`` is a thunk, built only once a human is
     actually asked, so a smart APPROVE never pays for redacting a large script.
+
+    ``guardian_description`` is what the smart-approval guardian sees (``_smart_gate``), never
+    ``description`` once that may carry the model's own ``purpose`` claim via ``with_purpose()``;
+    it defaults to ``description`` for gates that never pass a purpose-augmented value in.
     """
     from agent.redact import redact_approval_display
 
     smart_denied = False
     if smart:
-        result, smart_denied = _smart_gate(spec, command, description, pattern_key, pattern_keys,
-                                           session_key, human_present=is_cli or is_gateway or is_ask)
+        result, smart_denied = _smart_gate(
+            spec, command, description, guardian_description if guardian_description is not None else description,
+            pattern_key, pattern_keys, session_key, human_present=is_cli or is_gateway or is_ask)
         if result is not None:
             return result
     pending_body = pending_body() if pending_body else None
@@ -1301,7 +1314,19 @@ def request_tool_approval(tool_name: str, reason: str, *, rule_key: str = "", ap
 # The agent's own one-sentence aim for the command it is about to run (the owner, 2026-10-24:
 # every approval prompt must say what the command is for, not only why it was flagged).
 # Set by the terminal tool from its ``purpose`` argument; rendered first in the card's reason.
+# SECURITY: ``purpose`` is the model's own unverified claim about itself, authored by the very
+# model whose command is under review — it is not operator policy and must never be treated as
+# trusted text. ``with_purpose()`` folds it into the HUMAN-facing description only (flattened,
+# length-capped below); it must NEVER reach the smart-approval guardian's prompt. The guardian
+# (tools/approval_smart.py) is told the <command> block is untrusted and its own system prompt is
+# the only trusted channel — handing it model-authored text framed as policy right above the
+# command (as this field used to be, via `with_purpose()` feeding `_smart_verdict` directly) lets
+# the reviewed model write its own verdict into the reviewer's prompt. See `_smart_gate` /
+# `_human_decision`'s ``guardian_description`` parameter, which always carries the detector's own
+# plain finding instead.
 _command_purpose: contextvars.ContextVar[str] = contextvars.ContextVar("command_purpose", default="")
+
+_PURPOSE_DISPLAY_LIMIT = 200
 
 
 def set_command_purpose(purpose: str | None):
@@ -1312,9 +1337,32 @@ def reset_command_purpose(token) -> None:
     _command_purpose.reset(token)
 
 
+def _flatten_purpose(aim: str) -> str:
+    """Collapse the model-authored ``purpose`` into one line for human display: strip control
+    and invisible-format characters (including newlines, C1 controls such as U+009B, and
+    bidi/zero-width format characters such as U+202E which can visually reverse or hide the
+    "Flagged: ..." text that follows it) and cap length so a crafted multi-line "aim" cannot push
+    a fake prompt/heading down past where a skimming approver stops reading, and cannot blow up
+    the size of every approval card. Content is otherwise left intact — the point is shape, not
+    redaction; what the purpose claims is still shown to the human verbatim, just as one bounded
+    line."""
+    scrubbed = "".join(
+        " " if unicodedata.category(ch) in ("Cc", "Cf") else ch for ch in aim
+    )
+    collapsed = " ".join(scrubbed.split())
+    if len(collapsed) > _PURPOSE_DISPLAY_LIMIT:
+        collapsed = collapsed[:_PURPOSE_DISPLAY_LIMIT].rstrip() + "…"
+    return collapsed
+
+
 def with_purpose(description: str) -> str:
-    """``Aim: <purpose>. Flagged: <description>`` when a purpose was given, else the description."""
-    aim = _command_purpose.get()
+    """``Aim: <purpose>. Flagged: <description>`` when a purpose was given, else the description.
+
+    For the HUMAN-facing prompt only — the purpose is flattened to one line and length-capped
+    (see ``_flatten_purpose``), but it is the model's own claim, never a verified fact, and this
+    combined string must never be handed to the smart-approval guardian (see the contextvar's
+    docstring above)."""
+    aim = _flatten_purpose(_command_purpose.get())
     return f"Aim: {aim.rstrip('.')}. Flagged: {description}" if aim else description
 
 
@@ -1367,6 +1415,7 @@ def check_all_command_guards(command: str, env_type: str,
     if pending is None:
         return _approved_with_provenance(findings, scopes)
     keys, description = pending
+    guardian_description = description  # detector's own finding, before any purpose is folded in
     description = with_purpose(description)
     # One combined prompt; a session/always answer persists every key in it.
     return _human_decision(
@@ -1374,6 +1423,7 @@ def check_all_command_guards(command: str, env_type: str,
         pattern_key=keys[0], pattern_keys=keys,
         session_key=session_key, approval_callback=approval_callback,
         is_cli=is_cli, is_gateway=is_gateway, is_ask=is_ask, smart=approval_mode == "smart",
+        guardian_description=guardian_description,
     )
 
 
@@ -1465,6 +1515,7 @@ def check_execute_code_guard(code: str, env_type: str, has_host_access: bool = F
         pattern_keys=[pattern_key], session_key=session_key,
         approval_callback=approval_callback, is_cli=is_cli, is_gateway=is_gateway, is_ask=is_ask,
         smart=approval_mode == "smart",
+        guardian_description=_EXECUTE_CODE_DESCRIPTION,
         pending_body=lambda: f"**Code:**\n```python\n{redact_approval_display(code)}\n```",
     )
 
