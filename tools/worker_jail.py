@@ -532,6 +532,14 @@ def _hidden_unix_socket_binds(writable_dirs: list[str], uid: int) -> list[str]:
     private /tmp, /var/tmp, /run/user/<uid> tmpfs mounts in ``_base_args``
     (redundant there, and that tmpfs is mounted earlier in the argv, so the
     real path wouldn't even exist inside it to bind onto).
+
+    Resolved to its real path before use (same reasoning as the docker-socket
+    check below): ``/var/run`` is conventionally a symlink to ``/run``, and a
+    socket the kernel reports through that symlinked prefix (fail2ban's
+    ``/var/run/fail2ban/fail2ban.sock`` is a common example) makes bwrap refuse
+    to build ANY bind target through it — "Can't mkdir parents ... No such
+    file or directory" — which previously broke the ENTIRE jailed spawn, not
+    just the one socket, whenever such a daemon happened to be running.
     """
     try:
         with open("/proc/net/unix", encoding="utf-8", errors="replace") as f:
@@ -543,18 +551,24 @@ def _hidden_unix_socket_binds(writable_dirs: list[str], uid: int) -> list[str]:
     args: list[str] = []
     seen: set[str] = set()
     for path in _parse_unix_socket_paths(text):
-        if path in seen or path == ssh_sock:
-            continue
-        if _under_any(path, hidden_roots) or _under_any(path, tuple(writable_dirs)):
+        if path == ssh_sock:
             continue
         try:
-            st = os.lstat(path)
+            real = os.path.realpath(path)
+        except OSError:
+            real = path
+        if real in seen:
+            continue
+        if _under_any(real, hidden_roots) or _under_any(real, tuple(writable_dirs)):
+            continue
+        try:
+            st = os.lstat(real)
         except OSError:
             continue
         if not stat.S_ISSOCK(st.st_mode):
             continue
-        seen.add(path)
-        args += ["--bind", "/dev/null", path]
+        seen.add(real)
+        args += ["--bind", "/dev/null", real]
     return args
 
 

@@ -206,6 +206,13 @@ class TestBrowserExecJailedSpawn:
     what proves the point — a real malicious/compromised `code` payload would
     make the harness process itself attempt exactly this kind of write."""
 
+    # This builds the REAL jail argv, which (round 2 item 2) lstats/realpaths
+    # every live AF_UNIX path socket system-wide, necessarily touching the
+    # real gateway's own control socket under the real Hermes home when one is
+    # running on this box — a read, never a write (same reasoning as
+    # tests/tools/test_worker_jail.py::TestLiveJailProbe's class-level marker).
+    pytestmark = pytest.mark.allow_real_home_io
+
     @requires_real_bwrap
     def test_browser_exec_spawn_cannot_write_outside_its_allowlist(
             self, monkeypatch, _fake_supervisor_registry):

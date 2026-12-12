@@ -358,7 +358,13 @@ def test_under_any_matches_exact_and_nested():
 
 # --- argv shape ---
 
+@pytest.mark.allow_real_home_io
 def test_build_jail_argv_shape(monkeypatch, tmp_path):
+    # build_jail_argv's socket-hiding pass (round 2 item 2) lstats/realpaths
+    # every live AF_UNIX path socket system-wide, which on a host running its
+    # own Hermes gateway necessarily touches the real gateway socket under the
+    # real Hermes home — a read, never a write (see TestLiveJailProbe's own
+    # class-level marker below for the same reasoning).
     wj.reset_probe_cache()
     monkeypatch.setattr(wj, "_bwrap_usable", lambda: (True, ""))
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
@@ -468,6 +474,15 @@ class TestLiveJailProbe:
     then runs real commands through wrap_worker_subprocess_argv exactly as the
     terminal tool / execute_code kernel do."""
 
+    # Every test in this class goes through build_jail_argv, which (round 2 item 2)
+    # lstats EVERY path socket named in /proc/net/unix system-wide so it can hide
+    # each one outside the writable binds. On a host that is itself running a live
+    # Hermes gateway, that scan necessarily lstats the real gateway's own control
+    # socket under the real Hermes home — a read-only metadata probe, never a write,
+    # exactly the psutil /proc/<pid>/exe scan case in
+    # tests/gateway/test_whatsapp_bridge_port_release.py::test_psutil_fallback_when_lsof_and_ss_missing.
+    pytestmark = pytest.mark.allow_real_home_io
+
     @pytest.fixture
     def rig(self, monkeypatch):
         base = Path(tempfile.mkdtemp(prefix="worker_jail_probe_", dir=os.getcwd()))
@@ -552,10 +567,12 @@ class TestLiveJailProbe:
         main_repo = rig["base"] / "main_repo"
         workspace = _init_repo_with_worktree(main_repo, "t_probe")
         monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", str(workspace))
-        result = self._run(
-            f"cd {workspace} && git config user.email t@example.com && git config user.name t && "
-            f"git commit -q --allow-empty -m probe && git log --oneline -1"
-        )
+        # user.email/user.name are already set in main_repo/.git/config by
+        # _init_repo_with_worktree's unjailed setup — re-running `git config`
+        # here (inside the jail) would try to WRITE .git/config, which round 2
+        # item 1 now makes read-only on purpose; reading it back for the
+        # commit is unaffected (only objects/refs/logs/worktrees are writable).
+        result = self._run(f"cd {workspace} && git commit -q --allow-empty -m probe && git log --oneline -1")
         assert result.returncode == 0, result.stdout + result.stderr
         assert "probe" in result.stdout
         # Only the common .git dir is writable — the rest of the persistent main repo
@@ -902,7 +919,12 @@ class TestLiveJailProbe:
                 print(f"EXC={{exc}}")
                 raise
             """))
-        argv = wj.wrap_worker_subprocess_argv(["python3", str(script)])
+        # sys.executable, not a literal "python3": some activation modes (the
+        # account-tool-store fallback for a faked-HOME/probe run) deliberately
+        # keep a dependency-complete venv off PATH to avoid re-downloading it
+        # per run, so a bare "python3" there is a bootstrap interpreter without
+        # hermes_cli's own deps — this probe needs the running interpreter's.
+        argv = wj.wrap_worker_subprocess_argv([sys.executable, str(script)])
         child_env = {k: v for k, v in os.environ.items() if k != "HERMES_KANBAN_TASK"}
         child_env["HERMES_KANBAN_DB"] = str(rig["board"])
         result = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=child_env)
