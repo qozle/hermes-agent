@@ -1,21 +1,32 @@
 """Tests for the dispatcher-owned worker subprocess jail (tools/worker_jail.py).
 
-Two layers:
+Three layers:
   - argv-construction unit tests: no real bwrap needed, run everywhere.
-  - a live probe through the real spawn path (build_jail_argv / wrap_worker_subprocess_argv),
-    skipped when bwrap or unprivileged user namespaces are not usable on this host.
+  - a live probe through the real spawn path (build_jail_argv / wrap_worker_subprocess_argv,
+    and the three real call sites: LocalEnvironment._run_bash, ProcessRegistry._scope_argv,
+    code_kernel._spawn), skipped when bwrap or unprivileged user namespaces are not usable.
+  - escape-vector regression tests (systemd-run --user, a tmux socket under /tmp, the
+    docker socket, the PTY controlling terminal) proving the specific holes a round-1
+    review found are actually closed, not just that the allow-list write tests pass.
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
+import textwrap
+import time
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from tools import worker_jail as wj
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
 
 
 # --- gating ---
@@ -103,6 +114,113 @@ def test_writable_allowlist_dedupes(monkeypatch, tmp_path):
     assert allow.count(str(workspace.resolve())) == 1
 
 
+def test_writable_allowlist_no_longer_real_binds_tmp(monkeypatch, tmp_path):
+    """/tmp and /var/tmp used to be real-bound writable here (an escape vector: a
+    jailed command could reach another process's socket parked in the real /tmp).
+    They're hidden behind a private tmpfs in _base_args instead now — the allow-list
+    itself must never name them, or the tmpfs gets immediately re-covered by a real
+    bind applied afterwards in build_jail_argv."""
+    monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", str(tmp_path))
+    monkeypatch.delenv("HERMES_KANBAN_SANDBOX_RW", raising=False)
+    allow = wj.writable_allowlist()
+    assert "/tmp" not in allow
+    assert "/var/tmp" not in allow
+
+
+# --- worktree common-git-dir detection ---
+
+def test_worktree_common_gitdir_resolves_from_git_file(tmp_path):
+    main_repo = tmp_path / "repo"
+    common = main_repo / ".git"
+    worktree_admin = common / "worktrees" / "t_x"
+    worktree_admin.mkdir(parents=True)
+    (worktree_admin / "commondir").write_text("../..\n")
+    workspace = main_repo / ".worktrees" / "t_x"
+    workspace.mkdir(parents=True)
+    (workspace / ".git").write_text(f"gitdir: {worktree_admin}\n")
+    assert wj._worktree_common_gitdir(str(workspace)) == str(common.resolve())
+
+
+def test_worktree_common_gitdir_none_for_plain_checkout(tmp_path):
+    plain = tmp_path / "plain"
+    (plain / ".git").mkdir(parents=True)
+    assert wj._worktree_common_gitdir(str(plain)) is None
+
+
+def test_worktree_common_gitdir_none_when_no_git_file(tmp_path):
+    assert wj._worktree_common_gitdir(str(tmp_path)) is None
+
+
+def test_writable_allowlist_adds_worktree_common_gitdir(monkeypatch, tmp_path):
+    main_repo = tmp_path / "repo"
+    common = main_repo / ".git"
+    worktree_admin = common / "worktrees" / "t_x"
+    worktree_admin.mkdir(parents=True)
+    (worktree_admin / "commondir").write_text("../..\n")
+    workspace = main_repo / ".worktrees" / "t_x"
+    workspace.mkdir(parents=True)
+    (workspace / ".git").write_text(f"gitdir: {worktree_admin}\n")
+    monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", str(workspace))
+    monkeypatch.delenv("HERMES_KANBAN_SANDBOX_RW", raising=False)
+    allow = wj.writable_allowlist()
+    assert str(workspace.resolve()) in allow
+    assert str(common.resolve()) in allow
+
+
+def test_protect_git_hooks_argv_only_for_git_dirs(tmp_path):
+    git_dir = tmp_path / "repo.git"
+    (git_dir / "hooks").mkdir(parents=True)
+    (git_dir / "objects").mkdir(parents=True)
+    plain_dir = tmp_path / "plain"
+    plain_dir.mkdir()
+    args = wj._protect_git_hooks_argv([str(git_dir), str(plain_dir)])
+    assert args == ["--ro-bind", str(git_dir / "hooks"), str(git_dir / "hooks")]
+
+
+# --- base-args escape-vector construction (deterministic, no real bwrap) ---
+
+def test_base_args_omits_new_session_when_tiocsti_hardened(monkeypatch):
+    monkeypatch.setattr(wj, "_tiocsti_hardened", lambda: True)
+    assert "--new-session" not in wj._base_args()
+
+
+def test_base_args_keeps_new_session_when_tiocsti_not_hardened(monkeypatch):
+    monkeypatch.setattr(wj, "_tiocsti_hardened", lambda: False)
+    assert "--new-session" in wj._base_args()
+
+
+def test_docker_socket_binds_dedupes_symlinked_paths(monkeypatch):
+    """/var/run is conventionally a symlink to /run — both candidate paths resolve to
+    the same real file, so only one --bind is emitted (a double bind onto the exact
+    same path is harmless but was never the intent)."""
+    real_exists, real_realpath = os.path.exists, os.path.realpath
+    candidates = ("/run/docker.sock", "/var/run/docker.sock")
+    monkeypatch.setattr(os.path, "exists", lambda p: p in candidates or real_exists(p))
+    monkeypatch.setattr(os.path, "realpath", lambda p: "/run/docker.sock" if p in candidates else real_realpath(p))
+    binds = wj._docker_socket_binds()
+    assert binds == ["--bind", "/dev/null", "/run/docker.sock"]
+
+
+def test_docker_socket_binds_empty_when_absent(monkeypatch):
+    monkeypatch.setattr(os.path, "exists", lambda p: False)
+    assert wj._docker_socket_binds() == []
+
+
+def test_ssh_auth_sock_bind_scopes_to_run_user(monkeypatch):
+    real_exists = os.path.exists
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/not-under-run-user.sock")
+    monkeypatch.setattr(os.path, "exists", lambda p: True)
+    assert wj._ssh_auth_sock_bind(uid=4242) == [], "only /run/user/<uid> sockets are bound back"
+
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/run/user/4242/keyring/ssh")
+    assert wj._ssh_auth_sock_bind(uid=4242) == [
+        "--bind", "/run/user/4242/keyring/ssh", "/run/user/4242/keyring/ssh"]
+
+    monkeypatch.setattr(os.path, "exists", real_exists)
+    monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
+    assert wj._ssh_auth_sock_bind(uid=4242) == []
+
+
 # --- argv shape ---
 
 def test_build_jail_argv_shape(monkeypatch, tmp_path):
@@ -112,10 +230,18 @@ def test_build_jail_argv_shape(monkeypatch, tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", str(workspace))
+    monkeypatch.delenv("HERMES_KANBAN_SANDBOX_RW", raising=False)
     argv = wj.build_jail_argv(["bash", "-c", "true"])
     assert argv[0] == "/usr/bin/bwrap"
     assert "--ro-bind" in argv and argv[argv.index("--ro-bind") + 1: argv.index("--ro-bind") + 3] == ["/", "/"]
     assert "--die-with-parent" not in argv
+    # /run/user/<uid>, /tmp and /var/tmp are hidden behind a private tmpfs, never a
+    # real bind of the host's own copy (the escape-vector fix).
+    tmpfs_idxs = [i for i, a in enumerate(argv) if a == "--tmpfs"]
+    tmpfs_targets = {argv[i + 1] for i in tmpfs_idxs}
+    assert f"/run/user/{os.getuid()}" in tmpfs_targets
+    assert "/tmp" in tmpfs_targets
+    assert "/var/tmp" in tmpfs_targets
     # The workspace is bound writable (--bind, not --ro-bind) after the root ro-bind.
     bind_idxs = [i for i, a in enumerate(argv) if a == "--bind"]
     bound_pairs = {(argv[i + 1], argv[i + 2]) for i in bind_idxs}
@@ -166,6 +292,40 @@ requires_real_bwrap = pytest.mark.skipif(
     not _bwrap_really_usable(), reason="bwrap/unprivileged user namespaces not usable on this host")
 
 
+def _init_repo_with_worktree(main_repo: Path, name: str) -> Path:
+    """Build a real main-repo + worktree pair matching the project-linked-task
+    convention (``<repo>/.worktrees/<task-id>``) entirely OUTSIDE the jail — this is
+    setup the dispatcher/skill would have done ahead of time, not the command under
+    test."""
+    main_repo.mkdir(parents=True, exist_ok=True)
+
+    def run(*args):
+        subprocess.run(args, cwd=main_repo, check=True, capture_output=True, text=True)
+    run("git", "init", "-q")
+    run("git", "config", "user.email", "t@example.com")
+    run("git", "config", "user.name", "t")
+    (main_repo / "README.md").write_text("hi\n")
+    run("git", "add", ".")
+    run("git", "commit", "-q", "-m", "init")
+    workspace = main_repo / ".worktrees" / name
+    run("git", "worktree", "add", "-q", "-b", f"card-{name}", str(workspace))
+    return workspace
+
+
+def _init_plain_repo(repo: Path) -> Path:
+    repo.mkdir(parents=True, exist_ok=True)
+
+    def run(*args):
+        subprocess.run(args, cwd=repo, check=True, capture_output=True, text=True)
+    run("git", "init", "-q")
+    run("git", "config", "user.email", "t@example.com")
+    run("git", "config", "user.name", "t")
+    (repo / "README.md").write_text("hi\n")
+    run("git", "add", ".")
+    run("git", "commit", "-q", "-m", "init")
+    return repo
+
+
 @requires_real_bwrap
 class TestLiveJailProbe:
     """Builds a fake HOME + fake board + fake workspace OUTSIDE /tmp (which the jail
@@ -203,9 +363,9 @@ class TestLiveJailProbe:
         wj.reset_probe_cache()
         shutil.rmtree(base, ignore_errors=True)
 
-    def _run(self, shell_cmd: str) -> subprocess.CompletedProcess:
+    def _run(self, shell_cmd: str, timeout: int = 30) -> subprocess.CompletedProcess:
         argv = wj.wrap_worker_subprocess_argv(["bash", "-c", shell_cmd])
-        return subprocess.run(argv, capture_output=True, text=True, timeout=30)
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
 
     def test_board_file_is_read_only(self, rig):
         """Stands in for both `hermes kanban approve` and a raw `sqlite3` write: both
@@ -234,12 +394,255 @@ class TestLiveJailProbe:
         assert result.returncode == 0, result.stdout + result.stderr
         assert result.stdout.strip() == "ok"
 
-    def test_git_commit_in_workspace_worktree_succeeds(self, rig):
-        cmd = (
-            f"cd {rig['workspace']} && git init -q && "
-            f"git config user.email t@example.com && git config user.name t && "
+    # --- item 2: worktrees ---
+
+    @pytest.mark.live_system_guard_bypass
+    def test_git_commit_in_worktree_whose_main_repo_is_outside_allowlist(self, rig, monkeypatch):
+        """Replaces the old `git init` smoke test (trivially true: a fresh repo inside
+        the already-writable workspace proves nothing about worktrees). This is the
+        real production shape: the workspace IS a worktree, and its main repo's common
+        git dir lives OUTSIDE the workspace, auto-detected and bound via
+        _worktree_common_gitdir — never a guessed path.
+
+        live_system_guard_bypass: the setup below calls `git` directly (not through
+        the jail) to build the main repo under rig['base'], which sits under this
+        checkout — tests/_fixtures/live_system_guard.py otherwise refuses a direct
+        `git commit`/`worktree` there. Irrelevant to the actual command under test
+        (self._run wraps it in bwrap; the guard only inspects a literal `git` argv[0]).
+        rig['base'] is used deliberately (not /tmp or /var/tmp, which this jail makes
+        broadly writable by design — see _base_args — so the "rest of the repo stays
+        read-only" assertion below needs a genuinely read-only location to mean
+        anything; not pytest's tmp_path either, which on this runner resolves inside
+        the already allow-listed TMPDIR tree for the same reason)."""
+        main_repo = rig["base"] / "main_repo"
+        workspace = _init_repo_with_worktree(main_repo, "t_probe")
+        monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", str(workspace))
+        result = self._run(
+            f"cd {workspace} && git config user.email t@example.com && git config user.name t && "
             f"git commit -q --allow-empty -m probe && git log --oneline -1"
         )
-        result = self._run(cmd)
         assert result.returncode == 0, result.stdout + result.stderr
         assert "probe" in result.stdout
+        # Only the common .git dir is writable — the rest of the persistent main repo
+        # checkout (which the coordinator or another card may also be using) stays
+        # read-only; a writable hooks dir on top of that would be a way out.
+        readonly_check = self._run(f"echo nope > {main_repo}/README.md")
+        assert readonly_check.returncode != 0
+        hooks_check = self._run(f"echo '#!/bin/sh' > {main_repo}/.git/hooks/post-checkout")
+        assert hooks_check.returncode != 0
+
+    @pytest.mark.live_system_guard_bypass
+    def test_git_worktree_add_from_allowed_repo_copy_succeeds(self, rig, monkeypatch):
+        """The other production shape: a *-worker skill clones a 'repo copy' and runs
+        `git worktree add` from it into the card's own workspace. The repo copy's path
+        is operator/skill-named via HERMES_KANBAN_SANDBOX_RW (writable_allowlist's
+        existing extension point) — this proves that mechanism actually works end to
+        end, not just that writable_allowlist() includes the string. See the previous
+        test for why rig['base'] + live_system_guard_bypass, not tmp_path."""
+        repo_copy = rig["base"] / "repo_copy"
+        _init_plain_repo(repo_copy)
+        monkeypatch.setenv("HERMES_KANBAN_SANDBOX_RW", str(repo_copy))
+        new_worktree = rig["workspace"] / "new_worktree"
+        result = self._run(f"cd {repo_copy} && git worktree add -q -b fresh-branch {new_worktree}")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert new_worktree.exists()
+        assert (new_worktree / "README.md").exists()
+
+    # --- item 1: socket-based jail escapes ---
+
+    def test_systemd_run_user_escape_is_blocked(self, rig):
+        target = rig["not_allowed"] / "systemd_escape.txt"
+        result = self._run(f"systemd-run --user --quiet --wait --pipe touch {target}")
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert not target.exists()
+
+    def test_tmux_socket_escape_is_blocked(self, rig):
+        """A tmux server started OUTSIDE the jail, on a socket under the real /tmp,
+        used to be reachable (the old code bound the real /tmp writable) — the fix
+        hides /tmp behind a private tmpfs, so the socket file is not even visible."""
+        from tests.waiting import wait_until
+        sock = Path(f"/tmp/worker_jail_probe_tmux_{os.getpid()}.sock")
+        target = rig["not_allowed"] / "tmux_escape.txt"
+        subprocess.run(["tmux", "-S", str(sock), "new-session", "-d", "-s", "probe", "sleep 30"], check=True)
+        try:
+            wait_until(
+                lambda: subprocess.run(
+                    ["tmux", "-S", str(sock), "has-session", "-t", "probe"],
+                    capture_output=True, check=False).returncode == 0,
+                timeout=5, what="the outside tmux session to be ready")
+            self._run(f"tmux -S {sock} send-keys -t probe 'touch {target}' Enter")
+            # A bounded wait for an absence is the behaviour under test here (the
+            # touch must never land), not a condition to poll for.
+            time.sleep(0.3)  # health: allow HX013 -- proves the blocked write never lands, not polling a real condition
+            assert not target.exists()
+        finally:
+            subprocess.run(["tmux", "-S", str(sock), "kill-server"], capture_output=True, check=False)
+            sock.unlink(missing_ok=True)
+
+    def test_docker_socket_unreachable_when_present(self, rig):
+        if not any(os.path.exists(p) for p in ("/run/docker.sock", "/var/run/docker.sock")):
+            pytest.skip("no docker socket on this host")
+        result = self._run("docker version")
+        assert result.returncode != 0
+        combined = (result.stdout + result.stderr).lower()
+        assert "cannot connect" in combined or "no such file" in combined
+
+    def test_ssh_agent_still_reachable_through_hidden_run_user(self, rig):
+        """/run/user/<uid> is hidden (that's where the systemd bus socket the previous
+        test proves is blocked lives too) but SSH_AUTH_SOCK, the one legitimate socket
+        a jailed git/ssh command needs there, is bound back explicitly."""
+        sock = os.environ.get("SSH_AUTH_SOCK", "")
+        if not sock or not os.path.exists(sock) or not sock.startswith(f"/run/user/{os.getuid()}/"):
+            pytest.skip("no SSH_AUTH_SOCK under /run/user/<uid> on this host")
+        result = self._run("ssh-add -l > /dev/null 2>&1; echo RC=$?")
+        # rc 2 is ssh-add's own "couldn't connect to your authentication agent";
+        # 0 (has keys) or 1 (reachable, no keys loaded) both prove the socket works.
+        assert "RC=2" not in result.stdout, result.stdout + result.stderr
+
+    # --- item 3: PTY controlling terminal ---
+
+    @pytest.mark.skipif(
+        not wj._tiocsti_hardened(),
+        reason="kernel does not harden TIOCSTI on this host; --new-session is kept for "
+               "safety there, so the PTY intentionally still loses its controlling terminal")
+    def test_pty_jailed_command_has_dev_tty(self, rig):
+        """Mirrors ProcessRegistry._spawn_local_pty's own mechanism (ptyprocess), not a
+        hand-rolled Popen+openpty: granting a controlling terminal requires the new
+        session leader to OPEN the slave BY PATH (what ptyprocess does internally) —
+        merely handing it a pre-opened fd as stdin/stdout/stderr never triggers the
+        kernel's auto-ctty assignment, so a naive harness would fail here even on a
+        correctly un-jailed command and give a false reading on the fix."""
+        from ptyprocess import PtyProcess
+        argv = wj.wrap_worker_subprocess_argv(["bash", "-c", "exec 3</dev/tty && echo ok"])
+        proc = PtyProcess.spawn(argv, dimensions=(30, 120))
+        out = b""
+        try:
+            while True:
+                try:
+                    chunk = proc.read(1024)
+                except EOFError:
+                    break
+                if not chunk:
+                    break
+                out += chunk if isinstance(chunk, bytes) else chunk.encode()
+        finally:
+            proc.wait()
+        assert proc.exitstatus == 0, f"jailed command could not open its controlling terminal: {out!r}"
+        assert b"ok" in out
+
+    # --- item 4: the three real spawn call sites, plus `hermes kanban approve` ---
+
+    def test_local_env_run_bash_call_site_is_jailed(self, rig):
+        """tools/environments/local.py::LocalEnvironment._run_bash — the terminal
+        tool's foreground spawn path."""
+        from tools.environments.local import LocalEnvironment
+        script = rig["workspace"] / "probe_write_board.py"
+        script.write_text(textwrap.dedent(f"""
+            import sqlite3
+            sqlite3.connect({str(rig['board'])!r}).execute("UPDATE tasks SET status='done'")
+            """))
+        with patch.object(LocalEnvironment, "init_session", autospec=True, return_value=None):
+            env = LocalEnvironment(cwd=str(rig["workspace"]), timeout=15)
+        result = env.execute(f"python3 {script}")
+        assert result["returncode"] != 0, result["output"]
+        assert "readonly" in result["output"].lower()
+        self._assert_board_untouched(rig)
+
+    def test_local_env_run_bash_call_site_refuses_when_jail_unavailable(self, rig, monkeypatch):
+        from tools.environments.local import LocalEnvironment
+        monkeypatch.setattr(wj, "_bwrap_usable", lambda: (False, "simulated: bwrap probe failed"))
+        with patch.object(LocalEnvironment, "init_session", autospec=True, return_value=None):
+            env = LocalEnvironment(cwd=str(rig["workspace"]), timeout=15)
+        with pytest.raises(RuntimeError, match="sandbox is required but unavailable"):
+            env.execute("echo hi")
+
+    def test_process_registry_scope_argv_call_site_is_jailed(self, rig):
+        """tools/process_registry.py::ProcessRegistry._scope_argv — the background
+        (non-PTY) process spawn path, shared with the PTY path."""
+        from tools.process_registry import ProcessRegistry
+        script = rig["workspace"] / "probe_write_board2.py"
+        script.write_text(textwrap.dedent(f"""
+            import sqlite3
+            sqlite3.connect({str(rig['board'])!r}).execute("UPDATE tasks SET status='done'")
+            """))
+        registry = ProcessRegistry()
+        session = registry.spawn_local(f"python3 {script}", cwd=str(rig["workspace"]))
+        try:
+            deadline = time.time() + 15
+            poll = registry.poll(session.id)
+            while time.time() < deadline and poll["status"] != "exited":
+                time.sleep(0.05)
+                poll = registry.poll(session.id)
+            assert poll["status"] == "exited", poll
+            assert poll["exit_code"] != 0
+            assert "readonly" in poll["output_preview"].lower()
+        finally:
+            registry.kill_process(session.id)
+        self._assert_board_untouched(rig)
+
+    def test_process_registry_scope_argv_call_site_refuses_when_jail_unavailable(self, rig, monkeypatch):
+        from tools.process_registry import ProcessRegistry
+        monkeypatch.setattr(wj, "_bwrap_usable", lambda: (False, "simulated: bwrap probe failed"))
+        registry = ProcessRegistry()
+        with pytest.raises(RuntimeError, match="sandbox is required but unavailable"):
+            registry.spawn_local("echo hi", cwd=str(rig["workspace"]))
+
+    def test_code_kernel_spawn_call_site_is_jailed(self, rig, monkeypatch):
+        """tools/code_kernel.py::_spawn — the execute_code session-kernel child."""
+        monkeypatch.setenv("TERMINAL_ENV", "local")
+        from tools.code_execution_tool import execute_code
+        from tools.code_kernel import shutdown_all_kernels
+        cell_code = textwrap.dedent(f"""
+            import sqlite3
+            sqlite3.connect({str(rig['board'])!r}).execute("UPDATE tasks SET status='done'")
+            """)
+        shutdown_all_kernels()
+        try:
+            with patch("tools.code_execution_tool._load_config", return_value={"mode": "strict", "timeout": 30}):
+                result = json.loads(execute_code(cell_code, task_id="t_probe"))
+        finally:
+            shutdown_all_kernels()
+        assert result["status"] == "error", result
+        assert "readonly" in json.dumps(result).lower()
+        self._assert_board_untouched(rig)
+
+    def test_code_kernel_spawn_call_site_refuses_when_jail_unavailable(self, rig, monkeypatch):
+        monkeypatch.setenv("TERMINAL_ENV", "local")
+        monkeypatch.setattr(wj, "_bwrap_usable", lambda: (False, "simulated: bwrap probe failed"))
+        from tools.code_execution_tool import execute_code
+        from tools.code_kernel import shutdown_all_kernels
+        shutdown_all_kernels()
+        try:
+            with patch("tools.code_execution_tool._load_config", return_value={"mode": "strict", "timeout": 30}):
+                result = json.loads(execute_code("print('hi')", task_id="t_probe3"))
+        finally:
+            shutdown_all_kernels()
+        assert result["status"] == "error", result
+        assert "sandbox is required but unavailable" in result.get("error", "")
+
+    def test_hermes_kanban_approve_cannot_write_board_from_inside_jail(self, rig):
+        """The card's own `hermes kanban approve` case: a worker can never approve its
+        own request (refused before the board is even opened — `kanban {decision} is
+        coordinator-only`), and that refusal still holds when the command runs through
+        the jail exactly as the dispatcher would run it."""
+        script = rig["workspace"] / "probe_kanban_approve.py"
+        script.write_text(textwrap.dedent(f"""
+            import argparse, sys
+            sys.path.insert(0, {_REPO_ROOT!r})
+            from hermes_cli.kanban import _cmd_approve
+            ns = argparse.Namespace(task_id="t_probe", token="tok-1", note=[])
+            rc = _cmd_approve(ns)
+            print(f"RC={{rc}}")
+            """))
+        result = self._run(f"python3 {script}", timeout=60)
+        assert "RC=1" in result.stdout, result.stdout + result.stderr
+        assert "coordinator-only" in (result.stdout + result.stderr).lower()
+        self._assert_board_untouched(rig)
+
+    @staticmethod
+    def _assert_board_untouched(rig):
+        import sqlite3
+        conn = sqlite3.connect(str(rig["board"]))
+        status = conn.execute("SELECT status FROM tasks WHERE id='t_probe'").fetchone()[0]
+        conn.close()
+        assert status == "running"
