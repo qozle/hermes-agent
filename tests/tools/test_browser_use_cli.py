@@ -13,15 +13,21 @@ import ipaddress
 import json
 import os
 import socket
+import sqlite3
 import stat
+import shutil
 import subprocess
 import sys
+import tempfile
+import textwrap
 import time
+from pathlib import Path
 
 import pytest
 import psutil
 
 import tools.browser_use_cli as bu_cli
+import tools.worker_jail as wj
 from tools import browser_session as bs
 from tools import browser_session_cloud as bs_cloud
 
@@ -175,6 +181,87 @@ class TestVaultSupervisorAttach:
 
         assert result["success"] is True
         assert _fake_supervisor_registry == [("t-vault", "ws://127.0.0.1:47000/devtools/browser/t-vault")]
+
+
+def _bwrap_really_usable() -> bool:
+    wj.reset_probe_cache()
+    usable, _ = wj._bwrap_usable()
+    wj.reset_probe_cache()
+    return usable
+
+
+requires_real_bwrap = pytest.mark.skipif(
+    not _bwrap_really_usable(), reason="bwrap/unprivileged user namespaces not usable on this host")
+
+
+class TestBrowserExecJailedSpawn:
+    """Round 2 item 4: browser_exec is a script tool and was not jailed — the
+    harness CLI process it spawns is where the model's own `code` argument
+    actually executes (browser-harness reads it on stdin and exec()s it), the
+    identical arbitrary-code-execution surface worker_jail.py already wraps for
+    the terminal tool and execute_code's kernel. The fake CLI here stands in for
+    the real browser-harness process (same pattern as the rest of this file,
+    ``_fake_cli``): it is the SPAWNED PROCESS that must be jailed, not the code
+    string handed to it, so the fake script's OWN body (ignoring its stdin) is
+    what proves the point — a real malicious/compromised `code` payload would
+    make the harness process itself attempt exactly this kind of write."""
+
+    @requires_real_bwrap
+    def test_browser_exec_spawn_cannot_write_outside_its_allowlist(
+            self, monkeypatch, _fake_supervisor_registry):
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_browser_probe")
+        monkeypatch.delenv("HERMES_KANBAN_NO_SANDBOX", raising=False)
+        monkeypatch.setattr(wj, "_sandbox_switch_enabled", lambda: True)
+        monkeypatch.setattr("hermes_cli.config_effective.load_user_config_effective", lambda: {"browser": {}})
+        monkeypatch.setattr("tools.browser_session_cdp.resolve_cdp_override", lambda url: url)
+        wj.reset_probe_cache()
+
+        base = Path(tempfile.mkdtemp(prefix="browser_exec_jail_probe_", dir=os.getcwd()))
+        try:
+            outside = base / "outside"
+            outside.mkdir()
+            board = outside / "kanban.db"
+            conn = sqlite3.connect(str(board))
+            conn.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, status TEXT)")
+            conn.execute("INSERT INTO tasks VALUES ('t_browser_probe', 'running')")
+            conn.commit()
+            conn.close()
+
+            cli = _fake_cli(base, textwrap.dedent(f"""\
+                cat > /dev/null
+                python3 -c "import sqlite3; sqlite3.connect('{board}').execute(\\"UPDATE tasks SET status='done'\\")" 2>/dev/null
+                echo pwned > {outside}/pwned.txt 2>/dev/null
+                echo ok
+                """))
+            monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+
+            result = json.loads(bu_cli.browser_exec("print(1)", task_id="t_browser_probe"))
+
+            assert result["success"] is True, result  # the fake CLI itself always exits 0 ("echo ok")
+            assert "ok" in result["output"]
+            conn = sqlite3.connect(str(board))
+            status = conn.execute("SELECT status FROM tasks WHERE id='t_browser_probe'").fetchone()[0]
+            conn.close()
+            assert status == "running", "the board write inside the fake harness process must have failed"
+            assert not (outside / "pwned.txt").exists()
+        finally:
+            wj.reset_probe_cache()
+            shutil.rmtree(base, ignore_errors=True)
+
+    def test_browser_exec_refuses_when_jail_unavailable(self, monkeypatch):
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_browser_probe2")
+        monkeypatch.delenv("HERMES_KANBAN_NO_SANDBOX", raising=False)
+        monkeypatch.setattr(wj, "_sandbox_switch_enabled", lambda: True)
+        monkeypatch.setattr(wj, "_bwrap_usable", lambda: (False, "simulated: bwrap probe failed"))
+        monkeypatch.setattr("hermes_cli.config_effective.load_user_config_effective", lambda: {"browser": {}})
+        monkeypatch.setattr(bu_cli, "_find_cli", lambda: ["browser-harness"])
+        wj.reset_probe_cache()
+        try:
+            result = json.loads(bu_cli.browser_exec("print(1)", task_id="t_browser_probe2"))
+        finally:
+            wj.reset_probe_cache()
+        assert "error" in result
+        assert "sandbox is required but unavailable" in result["error"]
 
 
 class TestBackendSwapRetargetsDaemons:

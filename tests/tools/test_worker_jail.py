@@ -11,6 +11,7 @@ Three layers:
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -127,6 +128,79 @@ def test_writable_allowlist_no_longer_real_binds_tmp(monkeypatch, tmp_path):
     assert "/var/tmp" not in allow
 
 
+# --- round 2 item 3: worktree root + repo copies from config ---
+
+def test_sandbox_worktree_root_candidate_uses_config_override(monkeypatch):
+    monkeypatch.setattr(
+        "hermes_cli.kanban_db.board_kanban_config",
+        lambda: {"sandbox_worktree_root": "/configured/wt"})
+    assert wj._sandbox_worktree_root_candidate() == "/configured/wt"
+
+
+def test_sandbox_worktree_root_candidate_defaults_to_home_wt(monkeypatch):
+    monkeypatch.setattr("hermes_cli.kanban_db.board_kanban_config", lambda: {})
+    assert wj._sandbox_worktree_root_candidate() == str(Path.home() / "wt")
+
+
+def test_sandbox_worktree_root_candidate_unreadable_config_falls_back(monkeypatch):
+    def _boom():
+        raise RuntimeError("board config unreadable")
+    monkeypatch.setattr("hermes_cli.kanban_db.board_kanban_config", _boom)
+    assert wj._sandbox_worktree_root_candidate() == str(Path.home() / "wt")
+
+
+def test_writable_allowlist_includes_worktree_root_only_when_it_exists(monkeypatch, tmp_path):
+    """Round 2 item 3: the candidate is never auto-created by the allow-list
+    evaluation itself (that would be a real-filesystem side effect on every
+    jailed spawn, including test processes) -- only an EXISTING root is bound
+    writable, same as every other entry here."""
+    root = tmp_path / "configured_wt"
+    monkeypatch.setattr(
+        "hermes_cli.kanban_db.board_kanban_config", lambda: {"sandbox_worktree_root": str(root)})
+    monkeypatch.delenv("HERMES_KANBAN_WORKSPACE", raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_SANDBOX_RW", raising=False)
+    assert str(root.resolve()) not in wj.writable_allowlist()
+    root.mkdir()
+    assert str(root.resolve()) in wj.writable_allowlist()
+
+
+def test_configured_repo_copy_git_dirs_resolves_git_subdir(monkeypatch, tmp_path):
+    repo_root = tmp_path / "repo"
+    (repo_root / ".git" / "objects").mkdir(parents=True)
+    monkeypatch.setattr(
+        "hermes_cli.kanban_db.board_kanban_config",
+        lambda: {"sandbox_repo_copies": [str(repo_root)]})
+    assert wj._configured_repo_copy_git_dirs() == [str((repo_root / ".git").resolve())]
+
+
+def test_configured_repo_copy_git_dirs_accepts_git_dir_directly(monkeypatch, tmp_path):
+    git_dir = tmp_path / "bare.git"
+    git_dir.mkdir()
+    (git_dir / "objects").mkdir()
+    monkeypatch.setattr(
+        "hermes_cli.kanban_db.board_kanban_config",
+        lambda: {"sandbox_repo_copies": str(git_dir)})  # a bare string, not a list
+    assert wj._configured_repo_copy_git_dirs() == [str(git_dir.resolve())]
+
+
+def test_configured_repo_copy_git_dirs_skips_missing(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        "hermes_cli.kanban_db.board_kanban_config",
+        lambda: {"sandbox_repo_copies": [str(tmp_path / "does-not-exist")]})
+    assert wj._configured_repo_copy_git_dirs() == []
+
+
+def test_writable_allowlist_includes_configured_repo_copy(monkeypatch, tmp_path):
+    repo_root = tmp_path / "repo"
+    (repo_root / ".git" / "objects").mkdir(parents=True)
+    monkeypatch.setattr(
+        "hermes_cli.kanban_db.board_kanban_config",
+        lambda: {"sandbox_repo_copies": [str(repo_root)]})
+    monkeypatch.delenv("HERMES_KANBAN_WORKSPACE", raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_SANDBOX_RW", raising=False)
+    assert str((repo_root / ".git").resolve()) in wj.writable_allowlist()
+
+
 # --- worktree common-git-dir detection ---
 
 def test_worktree_common_gitdir_resolves_from_git_file(tmp_path):
@@ -167,14 +241,44 @@ def test_writable_allowlist_adds_worktree_common_gitdir(monkeypatch, tmp_path):
     assert str(common.resolve()) in allow
 
 
-def test_protect_git_hooks_argv_only_for_git_dirs(tmp_path):
+def test_looks_like_git_dir_detects_objects_marker(tmp_path):
     git_dir = tmp_path / "repo.git"
     (git_dir / "hooks").mkdir(parents=True)
     (git_dir / "objects").mkdir(parents=True)
     plain_dir = tmp_path / "plain"
     plain_dir.mkdir()
-    args = wj._protect_git_hooks_argv([str(git_dir), str(plain_dir)])
-    assert args == ["--ro-bind", str(git_dir / "hooks"), str(git_dir / "hooks")]
+    assert wj._looks_like_git_dir(git_dir) is True
+    assert wj._looks_like_git_dir(plain_dir) is False
+
+
+def test_git_dir_writable_binds_excludes_hooks_and_config(tmp_path):
+    """Only objects/refs/logs/worktrees -- never config/hooks/HEAD/index/info/
+    packed-refs (round 2 item 1: binding the whole git dir then re-protecting
+    just `hooks` on top was too narrow — core.fsmonitor/core.hooksPath live in
+    `config`, which must never be writable either)."""
+    git_dir = tmp_path / "repo.git"
+    (git_dir / "objects").mkdir(parents=True)
+    (git_dir / "hooks").mkdir(parents=True)
+    (git_dir / "config").write_text("")
+    binds = wj._git_dir_writable_binds(git_dir)
+    names = {Path(b).name for b in binds}
+    assert names == {"objects", "refs", "logs", "worktrees"}
+    assert str(git_dir / "hooks") not in binds
+    assert str(git_dir / "config") not in binds
+
+
+def test_git_dir_writable_binds_creates_missing_subdirs(tmp_path):
+    """A fresh repo has no logs/ (no commit yet) or worktrees/ (no `worktree add`
+    yet) -- the jail must create them so bwrap has something real to bind onto,
+    or the FIRST commit/worktree-add in a brand new repo copy would fail."""
+    git_dir = tmp_path / "repo.git"
+    (git_dir / "objects").mkdir(parents=True)
+    (git_dir / "refs").mkdir(parents=True)
+    assert not (git_dir / "logs").exists()
+    assert not (git_dir / "worktrees").exists()
+    wj._git_dir_writable_binds(git_dir)
+    assert (git_dir / "logs").is_dir()
+    assert (git_dir / "worktrees").is_dir()
 
 
 # --- base-args escape-vector construction (deterministic, no real bwrap) ---
@@ -220,6 +324,37 @@ def test_ssh_auth_sock_bind_scopes_to_run_user(monkeypatch):
     monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
     assert wj._ssh_auth_sock_bind(uid=4242) == []
 
+
+# --- generic path-socket hiding (round 2 item 2): pure parsing, no real sockets ---
+
+_PROC_NET_UNIX_SAMPLE = (
+    "Num       RefCount Protocol Flags    Type St Inode Path\n"
+    "0000000000000000: 00000002 00000000 00010000 0001 01 1 /run/some.sock\n"
+    "0000000000000001: 00000002 00000000 00000000 0001 01 2 @abstract-name\n"
+    "0000000000000002: 00000003 00000000 00000000 0001 03 3\n"  # connected, no path
+    "0000000000000003: 00000002 00000000 00010000 0001 01 4 /home/u/.hermes/gateway.sock\n"
+)
+
+
+def test_parse_unix_socket_paths_keeps_only_absolute_path_sockets():
+    paths = wj._parse_unix_socket_paths(_PROC_NET_UNIX_SAMPLE)
+    assert paths == ["/run/some.sock", "/home/u/.hermes/gateway.sock"]
+    assert not any(p.startswith("@") for p in paths)
+
+
+def test_parse_unix_socket_paths_handles_empty_and_header_only():
+    assert wj._parse_unix_socket_paths("Num RefCount Protocol Flags Type St Inode Path\n") == []
+    assert wj._parse_unix_socket_paths("") == []
+
+
+def test_under_any_matches_exact_and_nested():
+    assert wj._under_any("/a/b", ("/a/b",)) is True
+    assert wj._under_any("/a/b/c", ("/a/b",)) is True
+    assert wj._under_any("/a/bc", ("/a/b",)) is False
+    assert wj._under_any("/x", ("/a/b",)) is False
+
+
+# --- generic path-socket hiding: live test in TestLiveJailProbe (item 2 below) ---
 
 # --- argv shape ---
 
@@ -448,6 +583,66 @@ class TestLiveJailProbe:
         assert new_worktree.exists()
         assert (new_worktree / "README.md").exists()
 
+    # --- round 2 item 1: only objects/refs/logs/worktrees are writable in a git dir ---
+
+    @pytest.mark.live_system_guard_bypass
+    def test_core_fsmonitor_cannot_be_set_from_inside_the_jail(self, rig, monkeypatch):
+        """Round 1's fix only re-protected `hooks`; `config` itself (where
+        core.fsmonitor/core.hooksPath live) was still writable, so a jailed command
+        could make the COORDINATOR's next plain `git status` in the main repo run
+        arbitrary code. Proven both ways: the jailed `git config` write itself fails,
+        and an UNJAILED git status/commit in the main repo afterwards has nothing to
+        pick up (the setting was never written)."""
+        main_repo = rig["base"] / "main_repo_fsmonitor"
+        workspace = _init_repo_with_worktree(main_repo, "t_probe")
+        monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", str(workspace))
+        target = rig["not_allowed"] / "via_fsmonitor"
+        result = self._run(f"cd {workspace} && git config core.fsmonitor 'touch {target}; false'")
+        assert result.returncode != 0, result.stdout + result.stderr
+        # Unjailed, exactly as the coordinator would run it in the main repo.
+        subprocess.run(["git", "status", "--short"], cwd=main_repo, capture_output=True, text=True)
+        assert not target.exists()
+
+    @pytest.mark.live_system_guard_bypass
+    def test_core_hookspath_cannot_be_set_from_inside_the_jail(self, rig, monkeypatch):
+        main_repo = rig["base"] / "main_repo_hookspath"
+        workspace = _init_repo_with_worktree(main_repo, "t_probe")
+        monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", str(workspace))
+        target = rig["not_allowed"] / "via_hookspath"
+        hooks_dir = workspace / ".hk"
+        result = self._run(
+            f"mkdir -p {hooks_dir} && printf '#!/bin/sh\\ntouch {target}\\n' > {hooks_dir}/pre-commit && "
+            f"chmod +x {hooks_dir}/pre-commit && git -C {workspace} config core.hooksPath {hooks_dir}"
+        )
+        assert result.returncode != 0, result.stdout + result.stderr
+        subprocess.run(
+            ["git", "commit", "-q", "--allow-empty", "-m", "coord"],
+            cwd=main_repo, env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+                                 "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"},
+            capture_output=True, text=True)
+        assert not target.exists()
+
+    @pytest.mark.live_system_guard_bypass
+    def test_missing_hooks_dir_cannot_be_created_from_inside_the_jail(self, rig, monkeypatch):
+        """A repo whose hooks/ was removed (or never existed) must not let a jailed
+        command CREATE one — only objects/refs/logs/worktrees are bound writable,
+        never the git dir's top level, so `mkdir .git/hooks` has nowhere writable
+        to land in."""
+        main_repo = rig["base"] / "main_repo_newhooks"
+        workspace = _init_repo_with_worktree(main_repo, "t_probe")
+        monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", str(workspace))
+        shutil.rmtree(main_repo / ".git" / "hooks", ignore_errors=True)
+        assert not (main_repo / ".git" / "hooks").exists()
+        target = rig["not_allowed"] / "via_newhooks"
+        result = self._run(
+            f"mkdir {main_repo}/.git/hooks && "
+            f"printf '#!/bin/sh\\ntouch {target}\\n' > {main_repo}/.git/hooks/pre-commit && "
+            f"chmod +x {main_repo}/.git/hooks/pre-commit"
+        )
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert not (main_repo / ".git" / "hooks").exists()
+        assert not target.exists()
+
     # --- item 1: socket-based jail escapes ---
 
     def test_systemd_run_user_escape_is_blocked(self, rig):
@@ -498,6 +693,68 @@ class TestLiveJailProbe:
         # rc 2 is ssh-add's own "couldn't connect to your authentication agent";
         # 0 (has keys) or 1 (reachable, no keys loaded) both prove the socket works.
         assert "RC=2" not in result.stdout, result.stdout + result.stderr
+
+    # --- round 2 item 2: every path socket outside the writable binds is hidden ---
+
+    def test_arbitrary_path_socket_outside_writable_binds_is_hidden(self, rig):
+        """Round 2's finding: a socket file ANYWHERE on disk (the live gateway's
+        control socket under the Hermes home, included) is reachable from inside the
+        jail because a read-only bind does not stop a connect(). Generic fix: every
+        path socket /proc/net/unix names, outside the writable binds, is replaced
+        with /dev/null — proven here with two throwaway servers, one under a fake
+        Hermes home and one in a folder that is neither /tmp nor /run/user, neither
+        of which this card ever asked to write to."""
+        import socket as socket_mod
+        import threading as threading_mod
+
+        def _serve_one(path: Path) -> None:
+            srv = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+            srv.bind(str(path))
+            srv.listen(1)
+            try:
+                conn, _ = srv.accept()
+                conn.close()
+            except OSError:
+                pass
+            finally:
+                srv.close()
+
+        gateway_like = rig["base"] / "home" / ".hermes" / "gateway.sock"
+        arbitrary = rig["not_allowed"] / "arbitrary.sock"
+        servers = []
+        for path in (gateway_like, arbitrary):
+            t = threading_mod.Thread(target=_serve_one, args=(path,), daemon=True)
+            t.start()
+            servers.append((path, t))
+        try:
+            from tests.waiting import wait_until
+            wait_until(lambda: all(p.exists() for p, _ in servers), timeout=5,
+                       what="the throwaway unix servers to bind")
+            # Control: both ARE reachable from outside the jail (proves the servers
+            # actually work, so a failure to connect from inside means the jail, not
+            # a dead server).
+            for path, _ in servers:
+                s = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+                s.settimeout(3)
+                s.connect(str(path))
+                s.close()
+            for path, _ in servers:
+                script = (
+                    "import socket,sys\n"
+                    "s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.settimeout(3)\n"
+                    f"s.connect({str(path)!r})\n"
+                    "print('CONNECTED')\n"
+                )
+                result = self._run(f"python3 -c \"{script}\"")
+                assert "CONNECTED" not in result.stdout, (path, result.stdout, result.stderr)
+        finally:
+            for path, t in servers:
+                with contextlib.suppress(OSError):
+                    s = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+                    s.settimeout(1)
+                    s.connect(str(path))
+                    s.close()
+                t.join(timeout=2)
 
     # --- item 3: PTY controlling terminal ---
 
@@ -621,22 +878,40 @@ class TestLiveJailProbe:
         assert "sandbox is required but unavailable" in result.get("error", "")
 
     def test_hermes_kanban_approve_cannot_write_board_from_inside_jail(self, rig):
-        """The card's own `hermes kanban approve` case: a worker can never approve its
-        own request (refused before the board is even opened — `kanban {decision} is
-        coordinator-only`), and that refusal still holds when the command runs through
-        the jail exactly as the dispatcher would run it."""
+        """Round 2 item 5: the round-1 version of this test passed for the WRONG
+        reason — `_cmd_approval_answer` refuses before ever opening the board when
+        HERMES_KANBAN_TASK is set, and ``self._run`` inherits that var from this
+        (host) process's own env, so the mutation test "remove the jail entirely"
+        still passed: the early, jail-independent refusal fired either way. The
+        card's actual case (PR #3's finding) is "a shell that drops the worker
+        variable can approve" — so this now builds the jail with
+        HERMES_KANBAN_TASK still set on the HOST process (wrap_worker_subprocess_argv
+        reads that to decide whether to jail at all) but runs the SPAWNED command
+        with it stripped from ITS OWN env, so the early refusal cannot be what's
+        firing; only the read-only board can still stop it."""
         script = rig["workspace"] / "probe_kanban_approve.py"
         script.write_text(textwrap.dedent(f"""
             import argparse, sys
             sys.path.insert(0, {_REPO_ROOT!r})
             from hermes_cli.kanban import _cmd_approve
             ns = argparse.Namespace(task_id="t_probe", token="tok-1", note=[])
-            rc = _cmd_approve(ns)
-            print(f"RC={{rc}}")
+            try:
+                rc = _cmd_approve(ns)
+                print(f"RC={{rc}}")
+            except Exception as exc:
+                print(f"EXC={{exc}}")
+                raise
             """))
-        result = self._run(f"python3 {script}", timeout=60)
-        assert "RC=1" in result.stdout, result.stdout + result.stderr
-        assert "coordinator-only" in (result.stdout + result.stderr).lower()
+        argv = wj.wrap_worker_subprocess_argv(["python3", str(script)])
+        child_env = {k: v for k, v in os.environ.items() if k != "HERMES_KANBAN_TASK"}
+        child_env["HERMES_KANBAN_DB"] = str(rig["board"])
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=child_env)
+        combined = result.stdout + result.stderr
+        # Proves the worker-marker-drop case actually reached past the early,
+        # jail-independent refusal (which this test must NOT be relying on).
+        assert "coordinator-only" not in combined.lower(), combined
+        assert result.returncode != 0, combined
+        assert "not writable" in combined.lower() or "read-only" in combined.lower(), combined
         self._assert_board_untouched(rig)
 
     @staticmethod

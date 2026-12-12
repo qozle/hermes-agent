@@ -5,21 +5,34 @@ AGENT's own process in-process (see ``tools/kanban_tools.py``) — never through
 subprocess. So jailing the whole ``agent.managed_worker`` process cannot make the
 board read-only without breaking ``kanban_complete``/``kanban_heartbeat``/etc; the
 jail instead wraps every COMMAND a dispatcher-owned worker's terminal tool,
-background-process spawn and ``execute_code`` kernel run: the filesystem is
-read-only by default (board included, with no special-casing needed — it is just
-another file under the read-only root) except an explicit writable allow-list the
-command legitimately needs (its own workspace, temp dirs, worktrees under the home
-folder, package-manager caches, and an operator-named extra list).
+background-process spawn, ``execute_code`` kernel run and ``browser_exec`` CLI
+process (the harness subprocess that actually evaluates the model's own `code`
+argument) run: the filesystem is read-only by default (board included, with no
+special-casing needed — it is just another file under the read-only root) except
+an explicit writable allow-list the command legitimately needs (its own workspace,
+temp dirs, worktrees under one configured/home-folder root, a git repo's own
+objects/refs/logs/worktrees (never its config/hooks — see
+``_git_dir_writable_binds``), package-manager caches, and an operator/config-named
+extra list).
 
 Gated by ``kanban.sandbox_workers`` (default True) and the ``HERMES_KANBAN_NO_SANDBOX=1``
 escape hatch — the same names ``hermes_cli.kanban_db_dispatch._sandbox_worker_argv``
 already uses for the receipt-poller wrapper, so one switch covers both jails.
+
+A read-only root bind does not stop a jailed command from CONNECTING to a socket
+FILE under it (the user's systemd bus, a tmux server's socket, the docker socket,
+the live gateway's control socket, ...): see ``_hidden_unix_socket_binds`` for the
+generic fix (every currently-open AF_UNIX path socket outside the writable binds
+is replaced with ``/dev/null``), on top of the explicit ``/tmp``+``/var/tmp``+
+``/run/user/<uid>`` private tmpfs and the docker-socket-specific bind kept as a
+belt-and-braces check.
 """
 from __future__ import annotations
 
 import logging
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -186,20 +199,86 @@ def _worktree_common_gitdir(workspace: str) -> Optional[str]:
     return str(common) if common.is_dir() else None
 
 
+def _sandbox_worktree_root_candidate() -> str:
+    """The ONE directory a jailed ``git worktree add`` may create a NEW worktree
+    under (round 2 item 3): the old allow-list only matched an ALREADY-EXISTING
+    ``~/wt-<name>`` sibling directory (a glob can't match a name that doesn't
+    exist yet), so a card's very FIRST ``git worktree add ~/wt-<name>`` always
+    failed ("could not create leading directories ... Read-only file system") —
+    the jail had nothing writable to create it under. A single reused root
+    fixes that: once the root ITSELF is bound writable, any new
+    ``<root>/<name>`` subdirectory can be created inside it.
+
+    ``kanban.sandbox_worktree_root`` in the board owner's config.yaml (read
+    through ``board_kanban_config()`` — a worker on a tier profile's own
+    ``config.yaml`` carries no board policy, same reasoning as every other
+    board-policy read in this codebase), else ``~/wt``. Returns the candidate
+    path unconditionally (not guaranteed to exist) — only an EXISTING
+    directory here is ever bound writable (``writable_allowlist_pairs`` calls
+    ``_existing_dir_pair`` on it, same as every other allow-list entry):
+    creating it is a one-time install step, never a side effect of evaluating
+    the allow-list (which must stay side-effect-free — it runs on every
+    jailed spawn, including from test processes that must not touch a real
+    host's actual home directory).
+    """
+    configured = None
+    try:
+        from hermes_cli.kanban_db import board_kanban_config
+        configured = (board_kanban_config() or {}).get("sandbox_worktree_root")
+    except Exception:
+        configured = None
+    return str(Path(configured).expanduser()) if configured else str(Path.home() / "wt")
+
+
+def _configured_repo_copy_git_dirs() -> list[str]:
+    """Each persistent repo-copy's git dir named in ``kanban.sandbox_repo_copies``
+    (the board owner's config.yaml, read the same way as
+    ``_sandbox_worktree_root_candidate``) — the config-driven replacement for guessing an
+    installation's repo layout: a *-worker skill's own persistent clone, one
+    entry per repo, no repo/skill name baked into the fork. Each entry may name
+    either the repo's ``.git`` dir directly or the repo root (its ``.git``
+    subdirectory is used). This is additional to, never a replacement for, the
+    existing ``HERMES_KANBAN_SANDBOX_RW`` extension point below.
+    """
+    try:
+        from hermes_cli.kanban_db import board_kanban_config
+        configured = (board_kanban_config() or {}).get("sandbox_repo_copies") or []
+    except Exception:
+        configured = []
+    if isinstance(configured, str):
+        configured = [configured]
+    out: list[str] = []
+    for raw in configured:
+        try:
+            p = Path(str(raw)).expanduser()
+        except (TypeError, ValueError):
+            continue
+        git_dir = p / ".git" if (p / ".git").is_dir() else p
+        try:
+            if git_dir.is_dir():
+                out.append(str(git_dir.resolve()))
+        except OSError:
+            continue
+    return out
+
+
 def writable_allowlist(extra: list[str] | None = None) -> list[str]:
     """Directories a jailed command may write to, order-preserved and de-duped
     (just the resolved real paths — see ``writable_allowlist_pairs`` for the
     literal-path aliases ``build_jail_argv`` also binds).
 
-    Built entirely from env the dispatcher already sets for this card (never a
-    hardcoded repo/project path — those vary per install and come from the
-    ``HERMES_KANBAN_SANDBOX_RW`` extension point below, the same convention the
-    existing receipt-poller wrapper (``~/.hermes/scripts/kanban-worker-sandbox``)
-    already uses for "extra writable paths a card genuinely needs" — e.g. a
-    *-worker skill's persistent repo-copy `.git` dir that a `git worktree add`
-    run against it will write into; the fork cannot know every installation's
-    repo layout, so an operator/skill-named path is the extension point for
-    that case, documented per-skill where it applies, not guessed here).
+    Built entirely from env/config the dispatcher already sets for this card
+    (never a hardcoded repo/project path — those vary per install and come from
+    ``kanban.sandbox_repo_copies``/``HERMES_KANBAN_SANDBOX_RW``, the extension
+    points for "extra writable paths a card genuinely needs" — e.g. a
+    *-worker skill's own persistent repo-copy `.git` dir that a `git worktree
+    add` run against it needs; the fork cannot know every installation's repo
+    layout, so these are the deliberate extension points, not a guess). Note
+    that a path detected as a git dir (``_looks_like_git_dir``) is NOT bound
+    fully writable by ``build_jail_argv`` — only its ``objects``/``refs``/
+    ``logs``/``worktrees`` subdirs are (see ``_git_dir_writable_binds``); this
+    list only decides WHICH directories are in scope, not how much of each is
+    actually bound writable.
 
     ``/tmp`` and ``/var/tmp`` are deliberately NOT bound real-writable here any
     more (see ``_base_args``): both get a private per-invocation tmpfs instead,
@@ -215,7 +294,6 @@ def writable_allowlist(extra: list[str] | None = None) -> list[str]:
 def writable_allowlist_pairs(extra: list[str] | None = None) -> list[tuple[str, Optional[str]]]:
     """Like ``writable_allowlist`` but keeps each entry's literal-path alias
     (see ``_existing_dir_pair``), de-duped by the resolved (real) path."""
-    home = Path.home()
     out: list[tuple[str, Optional[str]]] = []
     # This card's own workspace (scratch / dir / worktree) — never the whole
     # workspaces root: a sibling card's workspace is not this command's to write.
@@ -231,18 +309,23 @@ def writable_allowlist_pairs(extra: list[str] | None = None) -> list[tuple[str, 
         pair = _existing_dir_pair(os.environ.get(var, ""))
         if pair:
             out.append(pair)
-    # Worktrees under the home folder: ~/wt/<card> and ~/wt-<card> (the repo
-    # worker skills' documented convention for where a card's own worktree lives).
-    wt = home / "wt"
-    pair = _existing_dir_pair(wt)
+    # The one place a jailed `git worktree add` may create a NEW worktree
+    # (config-overridable, ~/wt by default — see _sandbox_worktree_root_candidate).
+    # Included only when it already exists (same as every other entry here):
+    # creating it is a one-time install step, never a side effect of this
+    # read-only allow-list evaluation.
+    pair = _existing_dir_pair(_sandbox_worktree_root_candidate())
     if pair:
         out.append(pair)
-    try:
-        out.extend(pair for p in home.glob("wt-*") if (pair := _existing_dir_pair(p)))
-    except OSError:
-        pass
+    # Persistent repo-copy git dirs named in config (kanban.sandbox_repo_copies)
+    # — a *-worker skill's own clone that a `git worktree add` runs against.
+    for git_dir in _configured_repo_copy_git_dirs():
+        pair = _existing_dir_pair(git_dir)
+        if pair:
+            out.append(pair)
     # Package-manager caches a build/test genuinely needs (uv/pip/git under
     # ~/.cache, npm's default cache, bun's install cache).
+    home = Path.home()
     for rel in (".cache", ".npm", ".bun"):
         pair = _existing_dir_pair(home / rel)
         if pair:
@@ -265,6 +348,49 @@ def writable_allowlist_pairs(extra: list[str] | None = None) -> list[tuple[str, 
     return deduped
 
 
+# --- git dir: only what a commit / `git worktree add` actually write ---
+
+# A commit writes new blobs/trees/commits (objects, shared across worktrees),
+# updates a branch/tag (refs) and appends a reflog line (logs, including each
+# worktree's own under worktrees/<name>/logs); `git worktree add` additionally
+# creates worktrees/<name>/ (that worktree's own HEAD/index/commondir/gitdir/
+# logs). That is the WHOLE set. Everything else in a git dir — config (where
+# core.fsmonitor/core.hooksPath live), hooks (present or not: a writable hooks
+# dir is how a jailed command runs code on the coordinator's next unjailed git
+# command in the SAME repo), HEAD, index, info, packed-refs — stays read-only,
+# inherited straight from the root ro-bind: never separately bound.
+_GIT_DIR_WRITABLE_SUBDIRS = ("objects", "refs", "logs", "worktrees")
+
+
+def _looks_like_git_dir(path: Path) -> bool:
+    """True when *path* is a git (common) directory. ``objects`` is the one
+    marker present on every real git dir (bare, non-bare, or a worktree's
+    COMMON dir, which ``_worktree_common_gitdir`` already resolves to) and
+    absent from an ordinary directory a card legitimately wants fully writable
+    (its own workspace, a package cache, the worktree root)."""
+    try:
+        return (path / "objects").is_dir()
+    except OSError:
+        return False
+
+
+def _git_dir_writable_binds(git_dir: Path) -> list[str]:
+    """Every subdir inside *git_dir* a commit or `git worktree add` actually
+    writes, creating one that doesn't exist yet (a fresh repo has no ``logs/``
+    before its first commit, no ``worktrees/`` before its first `worktree
+    add`) so bwrap has a real directory to bind onto. Never ``config``/
+    ``hooks``/``HEAD``/``index``/``info``/``packed-refs``."""
+    out: list[str] = []
+    for name in _GIT_DIR_WRITABLE_SUBDIRS:
+        sub = git_dir / name
+        try:
+            sub.mkdir(exist_ok=True)
+        except OSError:
+            continue
+        out.append(str(sub))
+    return out
+
+
 # --- jail construction ---
 
 # Never add --die-with-parent: a dispatcher-owned worker must outlive a gateway
@@ -285,6 +411,10 @@ def writable_allowlist_pairs(extra: list[str] | None = None) -> list[tuple[str, 
 # systemd host, so both candidate paths are deduped to one real bind) is
 # replaced with /dev/null: a jailed command can still open it, but connecting
 # to /dev/null as a socket fails immediately instead of reaching the daemon.
+# Everything else (the live gateway's own control socket under the Hermes
+# home, any other service's socket file anywhere else on disk) is handled
+# generically by _hidden_unix_socket_binds in build_jail_argv, not one place
+# at a time.
 def _tiocsti_hardened() -> bool:
     """True when the kernel already refuses the TIOCSTI ioctl outright
     (``dev.tty.legacy_tiocsti=0``) — the same protection ``--new-session``
@@ -303,7 +433,11 @@ def _tiocsti_hardened() -> bool:
 def _docker_socket_binds() -> list[str]:
     """``--bind /dev/null <sock>`` args for each distinct real docker socket
     path found (``/var/run`` is conventionally a symlink to ``/run``, so the
-    two candidates usually resolve to one real path — bind it once)."""
+    two candidates usually resolve to one real path — bind it once). Kept as
+    an explicit belt-and-braces check alongside the generic
+    ``_hidden_unix_socket_binds`` below (which also covers it when the daemon
+    is actually listening) because a well-known path is worth checking even
+    when a timing gap left it out of a point-in-time /proc/net/unix scan."""
     seen: set[str] = set()
     args: list[str] = []
     for candidate in ("/run/docker.sock", "/var/run/docker.sock"):
@@ -360,6 +494,70 @@ def _base_args() -> list[str]:
     return args
 
 
+# --- generic path-socket hiding (round 2 item 2) ---
+
+def _parse_unix_socket_paths(proc_net_unix_text: str) -> list[str]:
+    """Every PATH-bound (not abstract, not unnamed) AF_UNIX socket path named in
+    ``/proc/net/unix``'s own format (one row per currently-open socket,
+    system-wide): ``sk RefCount Protocol Flags Type St Inode [Path]`` —
+    whitespace-separated, the path (when the socket is bound to one) is the
+    8th field. This is the generic source of truth for item 2's fix: a path
+    socket this jailed command could otherwise connect to (the gateway's
+    control socket, a tmux server's, a D-Bus bus) without any per-service
+    enumeration, pure parsing so it is unit-testable without a real
+    ``/proc/net/unix`` or real sockets."""
+    paths = []
+    for line in proc_net_unix_text.splitlines()[1:]:  # [0] is the header row
+        fields = line.split()
+        if len(fields) < 8:
+            continue
+        path = fields[7]
+        if path.startswith("/"):
+            paths.append(path)
+    return paths
+
+
+def _under_any(path: str, roots: tuple[str, ...]) -> bool:
+    return any(path == r or path.startswith(r.rstrip("/") + "/") for r in roots)
+
+
+def _hidden_unix_socket_binds(writable_dirs: list[str], uid: int) -> list[str]:
+    """``--bind /dev/null <path>`` for every currently-open PATH AF_UNIX socket
+    this jail's read-only root bind would otherwise leave reachable — the
+    generic fix for item 2 (the live gateway's control socket, a D-Bus bus,
+    anything else on disk), rather than enumerating one known service at a
+    time. Excludes: SSH_AUTH_SOCK (the one legitimate socket a jailed git/ssh
+    command needs); anything already inside a writable bind (this card's own
+    socket, if it ever creates one); and anything already hidden behind the
+    private /tmp, /var/tmp, /run/user/<uid> tmpfs mounts in ``_base_args``
+    (redundant there, and that tmpfs is mounted earlier in the argv, so the
+    real path wouldn't even exist inside it to bind onto).
+    """
+    try:
+        with open("/proc/net/unix", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return []
+    ssh_sock = os.environ.get("SSH_AUTH_SOCK", "")
+    hidden_roots = ("/tmp", "/var/tmp", f"/run/user/{uid}")
+    args: list[str] = []
+    seen: set[str] = set()
+    for path in _parse_unix_socket_paths(text):
+        if path in seen or path == ssh_sock:
+            continue
+        if _under_any(path, hidden_roots) or _under_any(path, tuple(writable_dirs)):
+            continue
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if not stat.S_ISSOCK(st.st_mode):
+            continue
+        seen.add(path)
+        args += ["--bind", "/dev/null", path]
+    return args
+
+
 def _probe_bwrap(bwrap: str) -> tuple[bool, str]:
     """Actually try to build a minimal jail. Availability alone (``--version``)
     does not prove unprivileged user namespaces work — a kernel sysctl can allow
@@ -394,20 +592,6 @@ def reset_probe_cache() -> None:
         _probe_result = None
 
 
-def _protect_git_hooks_argv(writable_dirs: list[str]) -> list[str]:
-    """After every writable dir is bound, re-protect ``<dir>/hooks`` read-only
-    on top for anything that looks like a git common dir (has both ``hooks``
-    and ``objects`` siblings) — a writable ``hooks`` in a repo the coordinator
-    (or another card) also runs git in is a way to run arbitrary code outside
-    this jail the moment anyone there next commits/checks out."""
-    args: list[str] = []
-    for d in writable_dirs:
-        hooks = Path(d, "hooks")
-        if hooks.is_dir() and Path(d, "objects").is_dir():
-            args += ["--ro-bind", str(hooks), str(hooks)]
-    return args
-
-
 def build_jail_argv(command: list[str], *, extra_writable: list[str] | None = None) -> list[str]:
     """The real bwrap invocation wrapping *command*.
 
@@ -419,27 +603,38 @@ def build_jail_argv(command: list[str], *, extra_writable: list[str] | None = No
         raise WorkerJailUnavailable(reason)
     bwrap = shutil.which("bwrap")
     pairs = writable_allowlist_pairs(extra_writable)
-    writable_dirs = [real for real, _literal in pairs]
+    writable_dirs: list[str] = []
     args = [bwrap, *_base_args()]
     for real, literal in pairs:
-        args += ["--bind", real, real]
-        if literal:
-            # Same real content, bound again at the literal (symlink-preserving)
-            # path a caller may have already built a child's argv from — see
-            # _existing_dir_pair.
-            args += ["--bind", real, literal]
-    args += _protect_git_hooks_argv(writable_dirs)
+        real_path = Path(real)
+        if _looks_like_git_dir(real_path):
+            # Only the subdirs a commit/`worktree add` actually write — never
+            # the whole git dir (config/hooks/HEAD/index/info/packed-refs stay
+            # read-only; see _git_dir_writable_binds).
+            for sub in _git_dir_writable_binds(real_path):
+                args += ["--bind", sub, sub]
+            writable_dirs.append(real)
+        else:
+            args += ["--bind", real, real]
+            if literal:
+                # Same real content, bound again at the literal (symlink-preserving)
+                # path a caller may have already built a child's argv from — see
+                # _existing_dir_pair.
+                args += ["--bind", real, literal]
+            writable_dirs.append(real)
+    args += _hidden_unix_socket_binds(writable_dirs, os.getuid())
     args += ["--", *command]
     return args
 
 
 def wrap_worker_subprocess_argv(command: list[str], *, extra_writable: list[str] | None = None) -> list[str]:
     """Entry point for every local-backend subprocess spawn (the terminal tool's
-    foreground and background commands, the execute_code kernel): *command*
-    unchanged outside a dispatcher-owned worker process or when the sandbox is
-    switched off/escaped; otherwise the real bwrap wrapper — or a refusal
-    (:class:`WorkerJailUnavailable`) when the switch is on but no working jail
-    can be built. Never a silent bare run when jailing is required.
+    foreground and background commands, the execute_code kernel, browser_exec's
+    harness CLI process): *command* unchanged outside a dispatcher-owned worker
+    process or when the sandbox is switched off/escaped; otherwise the real
+    bwrap wrapper — or a refusal (:class:`WorkerJailUnavailable`) when the
+    switch is on but no working jail can be built. Never a silent bare run when
+    jailing is required.
     """
     if not jail_required():
         return command
