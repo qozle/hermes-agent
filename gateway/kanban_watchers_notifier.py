@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
+import unicodedata
 from functools import partial
 from pathlib import Path
 import weakref
@@ -389,6 +390,24 @@ def _first_line(text: str, limit: int) -> str:
     return lines[0][:limit] if lines else text[:limit]
 
 
+def _flatten_one_line(text: str, limit: int) -> str:
+    """Collapse untrusted (model-authored) text to ONE bounded display line.
+
+    Newlines and every other control/invisible-format character (category ``Cc``/``Cf`` —
+    this also catches C1 controls and bidi/zero-width formatting marks) become spaces, runs
+    of whitespace collapse to one, and the result is length-capped. Used for the worker's own
+    ``aim``/``command`` text in an approval handoff: without this, a worker-authored string
+    containing its own newlines could add extra lines to the rendered message that LOOK like
+    more of the coordinator's instruction (a fake heading, a fake "pre-approved" sentence)
+    rather than a quotation of the thing under review. Shape only — content is not redacted.
+    """
+    scrubbed = "".join(" " if unicodedata.category(ch) in ("Cc", "Cf") else ch for ch in text)
+    collapsed = " ".join(scrubbed.split())
+    if len(collapsed) > limit:
+        collapsed = collapsed[:limit].rstrip() + "…"
+    return collapsed
+
+
 def _fmt_completed(ev, n) -> tuple:
     # Prefer the run summary from the event payload; fall back to task.result for legacy rows.
     wake_handoff = None
@@ -472,11 +491,21 @@ def _fmt_timed_out(ev, n) -> tuple:
 def _fmt_approval_requested(ev, n) -> tuple:
     """LOCAL COMMIT (desktop): a worker's flagged command, routed to the
     coordinator (approvals.kanban_mode: coordinator). The wake handoff carries the
-    exact answer commands so the coordinator can decide in one turn."""
+    exact answer commands so the coordinator can decide in one turn.
+
+    SECURITY: ``aim`` (and ``command``) are the WORKER'S OWN unverified claim about what it is
+    doing — model-authored text, never operator policy — so they must never be rendered in a
+    way that can extend or impersonate this instruction. Both are flattened to one bounded line
+    (``_flatten_one_line``: newlines and other control/invisible characters stripped) before
+    interpolation, so an aim containing its own newlines cannot add fake lines that read as
+    more of the handoff; the locale strings then place them under a heading that marks them as
+    the worker's own claim, quoted, with the "decide now" / "answer" instruction fixed ABOVE
+    that heading so appended text can never masquerade as part of the instruction itself.
+    """
     payload = ev.payload or {}
     token = str(payload.get("token") or "")
-    aim = str(payload.get("aim") or "")[:400]
-    command = str(payload.get("command") or "")[:600]
+    aim = _flatten_one_line(str(payload.get("aim") or ""), 400)
+    command = _flatten_one_line(str(payload.get("command") or ""), 600)
     msg = t("gateway.kanban.ping.approval_requested", head=n.head, aim=aim, command=command,
             task_id=n.task_id, token=token)
     handoff = t("gateway.kanban.wake.approval_handoff", task_id=n.task_id, token=token,
