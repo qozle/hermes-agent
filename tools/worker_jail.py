@@ -178,12 +178,33 @@ def _worktree_common_gitdir(workspace: str) -> Optional[str]:
     and refs/objects (in the common dir itself). Read from the worktree's own
     ``.git`` file and its ``commondir`` — never guessed, since repo layout
     varies per install. Returns None for a plain (non-worktree) checkout.
+
+    Round 4 security finding 1: the FORWARD link alone (what this function used
+    to trust) is exactly what a jailed command controls — ``workspace/.git`` is
+    the one file every jailed command may overwrite, so a planted ``gitdir:
+    <any existing directory>`` used to come straight back out as "the common
+    git dir" and get bound writable (or, worse, fully read-write — see
+    ``writable_allowlist_pairs``/``build_jail_argv``). This now verifies the
+    real git-worktree protocol BOTH ways before trusting it: the named admin
+    dir must be nested as ``<common>/worktrees/<name>`` (never an arbitrary
+    directory), that admin dir's OWN ``gitdir`` file — written by the real
+    ``git worktree add`` inside the directory being pointed to, not by anything
+    under *workspace* — must resolve back to *this* workspace's ``.git`` file,
+    and the resolved common dir must itself look like a real git dir
+    (``_looks_like_git_dir``, i.e. have ``objects/``). A jailed command cannot
+    forge any of that for a directory it does not already legitimately own: it
+    cannot write the admin dir's back-link (that file lives inside the target
+    directory, not in *workspace*), so even an existing OTHER git repo on the
+    box (which does have ``objects/``, passing a bare ``_looks_like_git_dir``
+    check) is refused unless its own worktree admin dir genuinely links back to
+    this workspace.
     """
     git_file = Path(workspace) / ".git"
     try:
         if not git_file.is_file():
             return None
         content = git_file.read_text(encoding="utf-8").strip()
+        workspace_git_file = git_file.resolve()
     except OSError:
         return None
     prefix = "gitdir: "
@@ -196,15 +217,39 @@ def _worktree_common_gitdir(workspace: str) -> Optional[str]:
         gitdir = gitdir.resolve()
     except OSError:
         return None
-    commondir_file = gitdir / "commondir"
+    if not gitdir.is_dir():
+        return None
+    # Must be a PER-WORKTREE admin dir (`<common>/worktrees/<name>`), the
+    # shape `git worktree add` actually creates — never an arbitrary directory
+    # a planted `.git` file could name.
+    if gitdir.parent.name != "worktrees":
+        return None
+    back_link_file = gitdir / "gitdir"
     try:
-        if commondir_file.is_file():
-            common = (gitdir / commondir_file.read_text(encoding="utf-8").strip()).resolve()
-        else:
-            common = gitdir
+        if not back_link_file.is_file():
+            return None
+        back_link = back_link_file.read_text(encoding="utf-8").strip()
     except OSError:
         return None
-    return str(common) if common.is_dir() else None
+    back_path = Path(back_link)
+    if not back_path.is_absolute():
+        back_path = gitdir / back_path
+    try:
+        back_path = back_path.resolve()
+    except OSError:
+        return None
+    if back_path != workspace_git_file:
+        return None
+    commondir_file = gitdir / "commondir"
+    try:
+        if not commondir_file.is_file():
+            return None
+        common = (gitdir / commondir_file.read_text(encoding="utf-8").strip()).resolve()
+    except OSError:
+        return None
+    if not common.is_dir() or not _looks_like_git_dir(common):
+        return None
+    return str(common)
 
 
 def _sandbox_worktree_root_candidate() -> str:
@@ -296,48 +341,60 @@ def writable_allowlist(extra: list[str] | None = None) -> list[str]:
     under ``TMPDIR`` (below), which the dispatcher already points at a
     per-card directory and which stays a real bind.
     """
-    return [real for real, _literal in writable_allowlist_pairs(extra)]
+    return [real for real, _literal, _git_dir_only in writable_allowlist_pairs(extra)]
 
 
-def writable_allowlist_pairs(extra: list[str] | None = None) -> list[tuple[str, Optional[str]]]:
+def writable_allowlist_pairs(extra: list[str] | None = None) -> list[tuple[str, Optional[str], bool]]:
     """Like ``writable_allowlist`` but keeps each entry's literal-path alias
-    (see ``_existing_dir_pair``), de-duped by the resolved (real) path."""
-    out: list[tuple[str, Optional[str]]] = []
+    (see ``_existing_dir_pair``) plus a ``git_dir_only`` flag, de-duped by the
+    resolved (real) path. ``git_dir_only`` is True ONLY for the workspace's own
+    worktree common git dir (round 4 security finding 1): that single entry is
+    derived from CONTENT a jailed command itself can overwrite
+    (``workspace/.git``), so — unlike every other entry here, which names a
+    directory from env/config the dispatcher/operator controls — it must never
+    be allowed to fall through to a full read-write ``--bind`` in
+    ``build_jail_argv`` even if some future change to ``_worktree_common_gitdir``
+    let a non-git-dir path slip past its own validation. See ``build_jail_argv``
+    for the enforcement.
+    """
+    out: list[tuple[str, Optional[str], bool]] = []
     # This card's own workspace (scratch / dir / worktree) — never the whole
     # workspaces root: a sibling card's workspace is not this command's to write.
     pair = _existing_dir_pair(os.environ.get("HERMES_KANBAN_WORKSPACE", ""))
     if pair:
-        out.append(pair)
+        out.append((pair[0], pair[1], False))
         common_git = _worktree_common_gitdir(pair[0])
         if common_git and common_git not in (p[0] for p in out):
-            out.append((common_git, None))
+            out.append((common_git, None, True))
     # Per-card temp dir (fork local commit "card_temp_env" points TMPDIR/TMP/TEMP
     # at a folder unique to this task before any of this process's commands run).
     for var in ("TMPDIR", "TMP", "TEMP"):
         pair = _existing_dir_pair(os.environ.get(var, ""))
         if pair:
-            out.append(pair)
+            out.append((pair[0], pair[1], False))
     # The one place a jailed `git worktree add` may create a NEW worktree
     # (config-overridable, ~/wt by default — see _sandbox_worktree_root_candidate).
     # Included only when it already exists (same as every other entry here):
-    # creating it is a one-time install step, never a side effect of this
-    # read-only allow-list evaluation.
+    # creating it is a one-time install step, never a side effect of evaluating
+    # the allow-list (which must stay side-effect-free — it runs on every
+    # jailed spawn, including from test processes that must not touch a real
+    # host's actual home directory).
     pair = _existing_dir_pair(_sandbox_worktree_root_candidate())
     if pair:
-        out.append(pair)
+        out.append((pair[0], pair[1], False))
     # Persistent repo-copy git dirs named in config (kanban.sandbox_repo_copies)
     # — a *-worker skill's own clone that a `git worktree add` runs against.
     for git_dir in _configured_repo_copy_git_dirs():
         pair = _existing_dir_pair(git_dir)
         if pair:
-            out.append(pair)
+            out.append((pair[0], pair[1], False))
     # Package-manager caches a build/test genuinely needs (uv/pip/git under
     # ~/.cache, npm's default cache, bun's install cache).
     home = Path.home()
     for rel in (".cache", ".npm", ".bun"):
         pair = _existing_dir_pair(home / rel)
         if pair:
-            out.append(pair)
+            out.append((pair[0], pair[1], False))
     # Operator/skill-named extra paths this card needs (e.g. a persistent dev-repo
     # clone's .git dir that a `git worktree add` run against it will write into —
     # the fork cannot know every installation's repo layout, so this is the escape
@@ -346,13 +403,13 @@ def writable_allowlist_pairs(extra: list[str] | None = None) -> list[tuple[str, 
         for p in src:
             pair = _existing_dir_pair(p)
             if pair:
-                out.append(pair)
+                out.append((pair[0], pair[1], False))
     seen: set[str] = set()
-    deduped: list[tuple[str, Optional[str]]] = []
-    for real, literal in out:
+    deduped: list[tuple[str, Optional[str], bool]] = []
+    for real, literal, git_dir_only in out:
         if real not in seen:
             seen.add(real)
-            deduped.append((real, literal))
+            deduped.append((real, literal, git_dir_only))
     return deduped
 
 
@@ -627,9 +684,18 @@ def build_jail_argv(command: list[str], *, extra_writable: list[str] | None = No
     pairs = writable_allowlist_pairs(extra_writable)
     writable_dirs: list[str] = []
     args = [bwrap, *_base_args()]
-    for real, literal in pairs:
+    for real, literal, git_dir_only in pairs:
         real_path = Path(real)
-        if _looks_like_git_dir(real_path):
+        looks_like_git = _looks_like_git_dir(real_path)
+        if git_dir_only and not looks_like_git:
+            # Round 4 security finding 1, second barrier: a workspace-derived
+            # entry (the worktree common git dir — see writable_allowlist_pairs)
+            # must NEVER fall through to the full --bind branch below, even if
+            # a future change to _worktree_common_gitdir's own validation let a
+            # non-git-dir path slip past it. Skip it outright rather than bind
+            # anything for it.
+            continue
+        if looks_like_git:
             # Only the subdirs a commit/`worktree add` actually write — never
             # the whole git dir (config/hooks/HEAD/index/info/packed-refs stay
             # read-only; see _git_dir_writable_binds).

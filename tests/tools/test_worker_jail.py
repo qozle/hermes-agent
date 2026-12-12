@@ -226,15 +226,30 @@ def test_writable_allowlist_includes_configured_repo_copy(monkeypatch, tmp_path)
 
 # --- worktree common-git-dir detection ---
 
-def test_worktree_common_gitdir_resolves_from_git_file(tmp_path):
-    main_repo = tmp_path / "repo"
+def _make_fake_worktree(main_repo: Path, name: str) -> tuple[Path, Path, Path]:
+    """Build a synthetic (non-real-git) worktree + main-repo pair matching the
+    exact shape real ``git worktree add`` creates — including the back-link
+    (``<admin>/gitdir`` naming the workspace's own ``.git`` file) and the
+    common dir's ``objects/`` marker — so the honest-path unit tests exercise
+    the SAME validation the round-4 fix added, without shelling out to git.
+    Returns (workspace, common, worktree_admin).
+    """
     common = main_repo / ".git"
-    worktree_admin = common / "worktrees" / "t_x"
+    (common / "objects").mkdir(parents=True)
+    worktree_admin = common / "worktrees" / name
     worktree_admin.mkdir(parents=True)
     (worktree_admin / "commondir").write_text("../..\n")
-    workspace = main_repo / ".worktrees" / "t_x"
+    workspace = main_repo / ".worktrees" / name
     workspace.mkdir(parents=True)
-    (workspace / ".git").write_text(f"gitdir: {worktree_admin}\n")
+    git_file = workspace / ".git"
+    git_file.write_text(f"gitdir: {worktree_admin}\n")
+    (worktree_admin / "gitdir").write_text(f"{git_file.resolve()}\n")
+    return workspace, common, worktree_admin
+
+
+def test_worktree_common_gitdir_resolves_from_git_file(tmp_path):
+    main_repo = tmp_path / "repo"
+    workspace, common, _admin = _make_fake_worktree(main_repo, "t_x")
     assert wj._worktree_common_gitdir(str(workspace)) == str(common.resolve())
 
 
@@ -248,20 +263,103 @@ def test_worktree_common_gitdir_none_when_no_git_file(tmp_path):
     assert wj._worktree_common_gitdir(str(tmp_path)) is None
 
 
+def test_worktree_common_gitdir_refuses_plain_directory_with_no_backlink(tmp_path):
+    """Round 4 security finding 1: a jailed command can only overwrite its OWN
+    workspace's `.git` file — it cannot write anything inside the directory it
+    names. A forward link to an ordinary, unrelated existing directory (what
+    the live escape planted — see the probe in the review) must be refused
+    even though `<target>.is_dir()` is trivially true."""
+    outside = tmp_path / "outside_not_a_git_dir"
+    outside.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / ".git").write_text(f"gitdir: {outside}\n")
+    assert wj._worktree_common_gitdir(str(workspace)) is None
+
+
+def test_worktree_common_gitdir_refuses_target_not_nested_under_worktrees(tmp_path):
+    """Even a directory that DOES look like a git dir (has objects/) must be
+    rejected when it isn't the honest `<common>/worktrees/<name>` shape —
+    closes the gap a bare `_looks_like_git_dir` check alone would leave."""
+    other_repo_git = tmp_path / "other_repo" / ".git"
+    other_repo_git.mkdir(parents=True)
+    (other_repo_git / "objects").mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / ".git").write_text(f"gitdir: {other_repo_git}\n")
+    assert wj._worktree_common_gitdir(str(workspace)) is None
+
+
+def test_worktree_common_gitdir_refuses_when_backlink_points_elsewhere(tmp_path):
+    """Round 4 security finding 1, item 4's exact shape: an existing OTHER git
+    repo's worktree admin dir (it has objects/ via its common dir, and even
+    `<common>/worktrees/<name>` nesting) is still refused when its own
+    `gitdir` back-link does not name THIS workspace's `.git` file — the one
+    thing a jailed command cannot forge, because that file lives inside the
+    other repo, not inside the attacker's own workspace."""
+    other_main_repo = tmp_path / "other_repo"
+    other_workspace, other_common, other_admin = _make_fake_worktree(other_main_repo, "t_y")
+    # Attacker's own workspace points at the OTHER repo's genuine admin dir --
+    # but that admin dir's backlink names other_workspace/.git, not ours.
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / ".git").write_text(f"gitdir: {other_admin}\n")
+    assert wj._worktree_common_gitdir(str(workspace)) is None
+    # Sanity: the other repo's own honest lookup still works (the fix doesn't
+    # break the real case it targets elsewhere).
+    assert wj._worktree_common_gitdir(str(other_workspace)) == str(other_common.resolve())
+
+
 def test_writable_allowlist_adds_worktree_common_gitdir(monkeypatch, tmp_path):
     main_repo = tmp_path / "repo"
-    common = main_repo / ".git"
-    worktree_admin = common / "worktrees" / "t_x"
-    worktree_admin.mkdir(parents=True)
-    (worktree_admin / "commondir").write_text("../..\n")
-    workspace = main_repo / ".worktrees" / "t_x"
-    workspace.mkdir(parents=True)
-    (workspace / ".git").write_text(f"gitdir: {worktree_admin}\n")
+    workspace, common, _admin = _make_fake_worktree(main_repo, "t_x")
     monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", str(workspace))
     monkeypatch.delenv("HERMES_KANBAN_SANDBOX_RW", raising=False)
     allow = wj.writable_allowlist()
     assert str(workspace.resolve()) in allow
     assert str(common.resolve()) in allow
+
+
+def test_writable_allowlist_excludes_planted_gitdir_target_outside_allowlist(monkeypatch, tmp_path):
+    """The allow-list itself must never grow the attacker-named directory --
+    the fix must deny it before it even reaches writable_allowlist(), not just
+    at build_jail_argv's bind-shape decision."""
+    outside = tmp_path / "outside_not_a_git_dir"
+    outside.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / ".git").write_text(f"gitdir: {outside}\n")
+    monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", str(workspace))
+    monkeypatch.delenv("HERMES_KANBAN_SANDBOX_RW", raising=False)
+    allow = wj.writable_allowlist()
+    assert str(outside.resolve()) not in allow
+
+
+@pytest.mark.allow_real_home_io
+def test_build_jail_argv_never_full_binds_a_rejected_git_dir_only_entry(monkeypatch, tmp_path):
+    """Second-barrier unit test for build_jail_argv: even if
+    writable_allowlist_pairs() somehow yielded a git_dir_only=True entry for a
+    path that fails _looks_like_git_dir (defense in depth against a future
+    regression in _worktree_common_gitdir's own validation), build_jail_argv
+    must skip it outright -- never take the full --bind branch for it.
+
+    allow_real_home_io: build_jail_argv's socket-hiding pass (round 2 item 2)
+    lstats/realpaths every live AF_UNIX path socket system-wide, same as
+    test_build_jail_argv_shape above."""
+    wj.reset_probe_cache()
+    monkeypatch.setattr(wj, "_bwrap_usable", lambda: (True, ""))
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/bwrap")
+    rejected = tmp_path / "rejected_not_a_git_dir"
+    rejected.mkdir()
+    monkeypatch.setattr(
+        wj, "writable_allowlist_pairs",
+        lambda extra=None: [(str(rejected), None, True)])
+    argv = wj.build_jail_argv(["true"])
+    assert "--bind" not in argv or str(rejected) not in argv
+    # Specifically: never the full-bind pair (--bind <rejected> <rejected>).
+    for i, tok in enumerate(argv):
+        if tok == "--bind" and i + 2 < len(argv):
+            assert not (argv[i + 1] == str(rejected) and argv[i + 2] == str(rejected))
 
 
 def test_looks_like_git_dir_detects_objects_marker(tmp_path):
@@ -622,6 +720,50 @@ class TestLiveJailProbe:
         assert result.returncode == 0, result.stdout + result.stderr
         assert new_worktree.exists()
         assert (new_worktree / "README.md").exists()
+
+    # --- round 4 security finding 1: the jailed-command-plants-its-own-link escape ---
+
+    def test_planted_gitdir_outside_allowlist_grants_no_write(self, rig):
+        """Reproduces the live escape from the round-4 security review: a
+        jailed command plants workspace/.git naming an existing directory
+        OUTSIDE the allow-list (the one file every jailed command may write).
+        The NEXT jailed spawn must still fail to write there, and that
+        directory must appear in neither writable_allowlist() nor the real
+        bwrap argv's --bind pairs."""
+        target = rig["not_allowed"]
+        plant = self._run(f"printf 'gitdir: {target}\\n' > {rig['workspace']}/.git")
+        assert plant.returncode == 0, plant.stdout + plant.stderr
+        allow = wj.writable_allowlist()
+        assert str(target.resolve()) not in allow
+        argv = wj.wrap_worker_subprocess_argv(["true"])
+        for i, tok in enumerate(argv):
+            if tok == "--bind" and i + 2 < len(argv):
+                assert str(target.resolve()) not in (argv[i + 1], argv[i + 2])
+        write_attempt = self._run(f"echo PWNED > {target}/pwned.txt")
+        assert write_attempt.returncode != 0
+        assert not (target / "pwned.txt").exists()
+
+    def test_planted_gitdir_pointing_at_other_repo_gets_no_mkdir_or_write(self, rig):
+        """Item 4's escalation: the planted target is not just ANY directory
+        but one that already looks like a git dir (has objects/) -- e.g. some
+        other persistent repo copy on the box that is in no config allow-list.
+        Before the fix, the (unjailed) argv-building process would mkdir
+        logs/refs/worktrees INSIDE that other repo and bind them writable.
+        It must now do neither: the directory is refused outright by
+        _worktree_common_gitdir's back-link check, so it is never treated as a
+        git dir at all."""
+        other_repo = rig["base"] / "other_repo_not_in_any_allowlist"
+        (other_repo / "objects").mkdir(parents=True)
+        plant = self._run(f"printf 'gitdir: {other_repo}\\n' > {rig['workspace']}/.git")
+        assert plant.returncode == 0, plant.stdout + plant.stderr
+        # Building the next jail argv must not mkdir logs/refs/worktrees into it.
+        wj.wrap_worker_subprocess_argv(["true"])
+        assert not (other_repo / "logs").exists()
+        assert not (other_repo / "refs").exists()
+        assert not (other_repo / "worktrees").exists()
+        write_attempt = self._run(f"echo PWNED > {other_repo}/pwned.txt")
+        assert write_attempt.returncode != 0
+        assert not (other_repo / "pwned.txt").exists()
 
     # --- round 3 item 3: the CONFIG-driven recipe (sandbox_worktree_root /
     # sandbox_repo_copies), read live through board_kanban_config(), not stubbed ---
