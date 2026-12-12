@@ -11,7 +11,6 @@ Three layers:
 """
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import shutil
@@ -52,24 +51,48 @@ def test_config_switch_off_runs_bare(monkeypatch):
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_test")
     monkeypatch.delenv("HERMES_KANBAN_NO_SANDBOX", raising=False)
     monkeypatch.setattr(
-        "hermes_cli.config_effective.load_user_config_effective",
-        lambda: {"kanban": {"sandbox_workers": False}})
+        "hermes_cli.kanban_db.board_kanban_config",
+        lambda: {"sandbox_workers": False})
     assert wj.jail_required() is False
 
 
 def test_config_switch_on_by_default(monkeypatch):
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_test")
     monkeypatch.delenv("HERMES_KANBAN_NO_SANDBOX", raising=False)
-    monkeypatch.setattr(
-        "hermes_cli.config_effective.load_user_config_effective", lambda: {})
+    monkeypatch.setattr("hermes_cli.kanban_db.board_kanban_config", lambda: {})
     assert wj._sandbox_switch_enabled() is True
 
 
 def test_unreadable_config_fails_toward_jailing(monkeypatch):
     def _boom():
         raise RuntimeError("config backend down")
-    monkeypatch.setattr("hermes_cli.config_effective.load_user_config_effective", _boom)
+    monkeypatch.setattr("hermes_cli.kanban_db.board_kanban_config", _boom)
     assert wj._sandbox_switch_enabled() is True
+
+
+def test_sandbox_switch_enabled_reads_board_config_through_tier_profile_live(tmp_path, monkeypatch):
+    """Round 3 item 1: ``_sandbox_switch_enabled`` used to read
+    ``load_user_config_effective()``, which resolves from HERMES_HOME — the tier
+    profile's OWN config.yaml for a dispatched worker, never the board owner's.
+    Real config files (no stubbed reader): a board config.yaml at the root naming
+    ``sandbox_workers: false``, and a tier profile subdirectory with its own
+    config.yaml carrying no ``kanban:`` section at all, HERMES_HOME pointed at the
+    tier. This must observe the board's switch through the tier profile — it goes
+    red against the old ``load_user_config_effective()`` reader (which sees only
+    the tier config's empty kanban section and answers True)."""
+    home = tmp_path / "fakehome"
+    board_root = home / ".hermes"
+    tier = board_root / "profiles" / "tier"
+    tier.mkdir(parents=True)
+    (board_root / "config.yaml").write_text("kanban:\n  sandbox_workers: false\n", encoding="utf-8")
+    (tier / "config.yaml").write_text("model:\n  default: x\n", encoding="utf-8")
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("HERMES_HOME", str(tier))
+    monkeypatch.delenv("HERMES_KANBAN_HOME", raising=False)
+    from hermes_cli import kanban_db as hc_kanban_db
+    assert hc_kanban_db.kanban_home().resolve() == board_root.resolve()
+    assert wj._sandbox_switch_enabled() is False
 
 
 def test_non_linux_runs_bare(monkeypatch):
@@ -600,6 +623,96 @@ class TestLiveJailProbe:
         assert new_worktree.exists()
         assert (new_worktree / "README.md").exists()
 
+    # --- round 3 item 3: the CONFIG-driven recipe (sandbox_worktree_root /
+    # sandbox_repo_copies), read live through board_kanban_config(), not stubbed ---
+
+    @pytest.fixture
+    def config_rig(self, monkeypatch):
+        """Every existing test of sandbox_worktree_root/sandbox_repo_copies
+        monkeypatches hermes_cli.kanban_db.board_kanban_config directly, and the
+        worktree-add live test above uses HERMES_KANBAN_SANDBOX_RW, not these two
+        keys. This builds the real shape instead: a board config.yaml naming BOTH
+        keys at the root of a fake HOME, and a tier-profile subdirectory (what a
+        dispatched worker's own HERMES_HOME actually points at) whose own
+        config.yaml carries no kanban section — so board_kanban_config() must
+        resolve through kanban_home() for real, never a stub."""
+        base = Path(tempfile.mkdtemp(prefix="worker_jail_config_probe_", dir=os.getcwd()))
+        fake_home = base / "home"
+        board_root = fake_home / ".hermes"
+        tier = board_root / "profiles" / "tier"
+        tier.mkdir(parents=True)
+        workspace = base / "workspace"
+        workspace.mkdir()
+        wtroot = base / "wt"
+        wtroot.mkdir()
+        copy = base / "repo_copy"
+        _init_plain_repo(copy)
+        (board_root / "config.yaml").write_text(
+            "kanban:\n"
+            "  sandbox_workers: true\n"
+            f"  sandbox_worktree_root: {wtroot}\n"
+            f"  sandbox_repo_copies: [{copy}]\n",
+            encoding="utf-8")
+        (tier / "config.yaml").write_text("model:\n  default: x\n", encoding="utf-8")
+        monkeypatch.setattr(Path, "home", lambda: fake_home)
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("HERMES_HOME", str(tier))
+        monkeypatch.delenv("HERMES_KANBAN_HOME", raising=False)
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_probe")
+        monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", str(workspace))
+        monkeypatch.delenv("HERMES_KANBAN_NO_SANDBOX", raising=False)
+        monkeypatch.delenv("HERMES_KANBAN_SANDBOX_RW", raising=False)
+        wj.reset_probe_cache()
+        yield {"base": base, "workspace": workspace, "wtroot": wtroot, "copy": copy}
+        wj.reset_probe_cache()
+        shutil.rmtree(base, ignore_errors=True)
+
+    @pytest.mark.live_system_guard_bypass
+    def test_config_driven_worktree_recipe_live(self, config_rig):
+        """The real end-to-end recipe: a jailed `git worktree add` under the
+        CONFIGURED root, from the CONFIGURED repo copy, both read through the real
+        board_kanban_config() (never stubbed) via a tier-profile HERMES_HOME — then
+        a commit inside the new worktree, and the copy's own .git/config stays
+        read-only throughout. Must go red when either config reader is removed
+        (see the two mutation tests below)."""
+        wtroot = config_rig["wtroot"]
+        copy = config_rig["copy"]
+        new_wt = wtroot / "newcard"
+        result = self._run(
+            f"git -C {copy} worktree add -q -b newcard {new_wt} && "
+            f"cd {new_wt} && echo y > g && git add g && "
+            "git -c user.email=a@b -c user.name=a commit -qm c && echo DONE"
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "DONE" in result.stdout
+        assert (new_wt / "g").exists()
+        config_write = self._run(f"git -C {copy} config core.fsmonitor touch")
+        assert config_write.returncode != 0, config_write.stdout + config_write.stderr
+
+    @pytest.mark.live_system_guard_bypass
+    def test_config_driven_worktree_recipe_fails_when_worktree_root_reader_removed(
+            self, config_rig, monkeypatch):
+        """Mutant for _sandbox_worktree_root_candidate: with the config reader gone
+        the candidate falls back to ~/wt, which is not the configured (existing)
+        root, so the configured root is never in the allow-list and the jailed
+        `git worktree add` under it fails."""
+        monkeypatch.setattr(wj, "_sandbox_worktree_root_candidate", lambda: str(Path.home() / "wt"))
+        new_wt = config_rig["wtroot"] / "newcard2"
+        result = self._run(f"git -C {config_rig['copy']} worktree add -q -b newcard2 {new_wt}")
+        assert result.returncode != 0, result.stdout + result.stderr
+
+    @pytest.mark.live_system_guard_bypass
+    def test_config_driven_worktree_recipe_fails_when_repo_copy_reader_removed(
+            self, config_rig, monkeypatch):
+        """Mutant for _configured_repo_copy_git_dirs: with the config reader gone
+        the configured repo copy's .git dir is never in the allow-list, so a jailed
+        `git worktree add` run FROM it cannot write its own admin files under
+        .git/worktrees/ and fails."""
+        monkeypatch.setattr(wj, "_configured_repo_copy_git_dirs", lambda: [])
+        new_wt = config_rig["wtroot"] / "newcard3"
+        result = self._run(f"git -C {config_rig['copy']} worktree add -q -b newcard3 {new_wt}")
+        assert result.returncode != 0, result.stdout + result.stderr
+
     # --- round 2 item 1: only objects/refs/logs/worktrees are writable in a git dir ---
 
     @pytest.mark.live_system_guard_bypass
@@ -720,41 +833,60 @@ class TestLiveJailProbe:
         path socket /proc/net/unix names, outside the writable binds, is replaced
         with /dev/null — proven here with two throwaway servers, one under a fake
         Hermes home and one in a folder that is neither /tmp nor /run/user, neither
-        of which this card ever asked to write to."""
+        of which this card ever asked to write to.
+
+        Round 3's finding: the previous version used a single-`accept()` server, and
+        its own "control" connect from OUTSIDE the jail (proving the server works)
+        consumed that one accept — so the later jailed connect attempt failed
+        because nothing was listening any more, never because the jail's hiding bind
+        stopped it (mutant: delete the `_hidden_unix_socket_binds` call in
+        `build_jail_argv` and this test stayed green). The server here loops on
+        `accept()` until told to stop, so it has unlimited capacity; a control
+        connect runs both BEFORE the jailed attempt (proves the server is live) and
+        AFTER it (proves the server was still live when the jailed attempt ran, so
+        its failure was the jail, not a server that died in between)."""
         import socket as socket_mod
         import threading as threading_mod
 
-        def _serve_one(path: Path) -> None:
+        def _serve_forever(path: Path, stop: threading_mod.Event) -> None:
             srv = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
             srv.bind(str(path))
-            srv.listen(1)
+            srv.listen(5)
+            srv.settimeout(0.2)
             try:
-                conn, _ = srv.accept()
-                conn.close()
-            except OSError:
-                pass
+                while not stop.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except socket_mod.timeout:
+                        continue
+                    except OSError:
+                        break
+                    conn.close()
             finally:
                 srv.close()
 
+        def _connect_from_outside(path: Path) -> None:
+            s = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+            s.settimeout(3)
+            s.connect(str(path))
+            s.close()
+
         gateway_like = rig["base"] / "home" / ".hermes" / "gateway.sock"
         arbitrary = rig["not_allowed"] / "arbitrary.sock"
+        stop = threading_mod.Event()
         servers = []
         for path in (gateway_like, arbitrary):
-            t = threading_mod.Thread(target=_serve_one, args=(path,), daemon=True)
+            t = threading_mod.Thread(target=_serve_forever, args=(path, stop), daemon=True)
             t.start()
             servers.append((path, t))
         try:
             from tests.waiting import wait_until
             wait_until(lambda: all(p.exists() for p, _ in servers), timeout=5,
                        what="the throwaway unix servers to bind")
-            # Control: both ARE reachable from outside the jail (proves the servers
-            # actually work, so a failure to connect from inside means the jail, not
-            # a dead server).
+            # Control, before: both ARE reachable from outside the jail (proves the
+            # servers actually work). Does not consume their only accept — they loop.
             for path, _ in servers:
-                s = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
-                s.settimeout(3)
-                s.connect(str(path))
-                s.close()
+                _connect_from_outside(path)
             for path, _ in servers:
                 script = (
                     "import socket,sys\n"
@@ -764,14 +896,88 @@ class TestLiveJailProbe:
                 )
                 result = self._run(f"python3 -c \"{script}\"")
                 assert "CONNECTED" not in result.stdout, (path, result.stdout, result.stderr)
+            # Control, after: the server is STILL alive and accepting once the jailed
+            # attempt is done — rules out "it failed because the server had died",
+            # the exact gap round 3 found in the single-accept version above.
+            for path, _ in servers:
+                _connect_from_outside(path)
         finally:
+            stop.set()
             for path, t in servers:
-                with contextlib.suppress(OSError):
-                    s = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
-                    s.settimeout(1)
-                    s.connect(str(path))
-                    s.close()
                 t.join(timeout=2)
+
+    # --- round 3 item 4: realpath resolution for the hidden-socket fix ---
+
+    def test_socket_through_symlinked_folder_does_not_break_the_jailed_spawn(self, rig, monkeypatch):
+        """Round 3 item 4: _hidden_unix_socket_binds resolves every discovered
+        socket path with os.path.realpath before building its bwrap bind target —
+        /var/run is conventionally a symlink to /run, and bwrap refuses to
+        construct a bind target through a symlinked path component ("Can't mkdir
+        parents ... No such file or directory" / "Can't create file ..."), which
+        previously broke the ENTIRE jailed spawn, not just the one socket, whenever
+        a daemon's control socket happened to be reported that way (fail2ban's
+        ``/var/run/fail2ban/fail2ban.sock`` is a real-world example — this test
+        host's own ``/var/run`` -> ``/run`` is exactly this shape, which is why the
+        docker-socket check already resolves the same way). A plain jailed
+        `echo ok` must still succeed with such a socket present; the mutation below
+        (reverting realpath resolution for just this one socket's path, leaving
+        every other real path — the docker-socket check included — untouched)
+        reproduces the original incident: the whole jailed command fails, not just
+        the socket-hiding bind for that one path (mutant `real = path`: all 7
+        socket tests, including this one before the mutation targeting, stayed
+        green — this one specifically targets the symlinked path so it cannot)."""
+        import socket as socket_mod
+        import threading as threading_mod
+
+        real_dir = rig["base"] / "real_rundir"
+        real_dir.mkdir()
+        symlink_dir = rig["base"] / "symlinked_rundir"
+        symlink_dir.symlink_to(real_dir)
+        sock_path = symlink_dir / "svc.sock"
+
+        def _serve_one() -> None:
+            srv = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(1)
+            try:
+                srv.accept()
+            except OSError:
+                pass
+            finally:
+                srv.close()
+
+        t = threading_mod.Thread(target=_serve_one, daemon=True)
+        t.start()
+        try:
+            from tests.waiting import wait_until
+            wait_until(lambda: sock_path.exists(), timeout=5,
+                       what="the throwaway symlinked-path socket to bind")
+
+            result = self._run("echo ok")
+            assert result.returncode == 0, result.stdout + result.stderr
+            assert result.stdout.strip() == "ok"
+
+            real_realpath = os.path.realpath
+            sock_str = str(sock_path)
+
+            def _no_resolve_for_this_socket(path, *a, **kw):
+                if path == sock_str:
+                    return path  # mutant: skip resolution for exactly this socket
+                return real_realpath(path, *a, **kw)
+
+            monkeypatch.setattr(os.path, "realpath", _no_resolve_for_this_socket)
+            mutant = self._run("echo ok")
+            assert mutant.returncode != 0, mutant.stdout + mutant.stderr
+            assert "no such file or directory" in mutant.stderr.lower(), mutant.stderr
+        finally:
+            try:
+                s = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+                s.settimeout(1)
+                s.connect(str(sock_path))
+                s.close()
+            except OSError:
+                pass
+            t.join(timeout=2)
 
     # --- item 3: PTY controlling terminal ---
 

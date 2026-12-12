@@ -1897,10 +1897,12 @@ DEFAULT_CONFIG = {
         "worker_log_rotate_bytes": 2 * 1024 * 1024,
         "worker_log_backup_count": 1,
         # LOCAL COMMIT (desktop): tools/worker_jail.py's dispatcher-worker subprocess
-        # sandbox (kanban.sandbox_workers itself has no DEFAULT_CONFIG entry; it is
-        # pre-existing, read via load_user_config_effective()). sandbox_worktree_root is the ONE
-        # directory a jailed `git worktree add` may create a new worktree under
-        # (auto-created if missing); None = ~/wt. sandbox_repo_copies names each
+        # sandbox. kanban.sandbox_workers itself has no DEFAULT_CONFIG entry here; it
+        # is read via board_kanban_config() (the board owner's config.yaml), never a
+        # profile's own. sandbox_worktree_root is the ONE directory a jailed `git
+        # worktree add` may create a new worktree under (never auto-created — an
+        # absent root is simply skipped, same as every other allow-list entry; a
+        # one-time install step must create it first); None = ~/wt. sandbox_repo_copies names each
         # persistent repo-copy's git dir (or repo root) a *-worker skill's `git
         # worktree add` runs against, so its objects/refs/logs/worktrees subdirs
         # are writable inside the jail; [] = none configured (HERMES_KANBAN_SANDBOX_RW

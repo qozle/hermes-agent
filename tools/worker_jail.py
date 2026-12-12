@@ -73,10 +73,18 @@ def is_dispatcher_owned_worker_process() -> bool:
 
 
 def _sandbox_switch_enabled() -> bool:
+    """``kanban.sandbox_workers`` from the BOARD OWNER's config (round 3 item 1):
+    a dispatched worker runs with HERMES_HOME rewritten to its tier profile
+    (gateway/session_managed_worker.py), so ``load_user_config_effective()`` —
+    which resolves from HERMES_HOME — reads the tier's own config.yaml, a file
+    that carries no board policy; turning the switch off in the board config
+    never reached this reader. ``board_kanban_config()`` is the same board-policy
+    read every other kanban-policy key in this file already goes through
+    (``_sandbox_worktree_root_candidate``, ``_configured_repo_copy_git_dirs``)."""
     try:
-        from hermes_cli.config_effective import load_user_config_effective
-        cfg = load_user_config_effective() or {}
-        return bool((cfg.get("kanban") or {}).get("sandbox_workers", True))
+        from hermes_cli.kanban_db import board_kanban_config
+        cfg = board_kanban_config() or {}
+        return bool(cfg.get("sandbox_workers", True))
     except Exception:
         return True  # unreadable config: fail toward jailing, not away from it
 
