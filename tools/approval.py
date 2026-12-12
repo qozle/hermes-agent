@@ -17,8 +17,8 @@ import hashlib
 import importlib
 import logging
 import os
-import re
 import threading
+import unicodedata
 from typing import Any, Iterable, Optional
 
 from utils import env_var_enabled, is_truthy_value
@@ -1339,12 +1339,17 @@ def reset_command_purpose(token) -> None:
 
 def _flatten_purpose(aim: str) -> str:
     """Collapse the model-authored ``purpose`` into one line for human display: strip control
-    characters (including newlines) and cap length so a crafted multi-line "aim" cannot push a
-    fake prompt/heading down past where a skimming approver stops reading, and cannot blow up the
-    size of every approval card. Content is otherwise left intact — the point is shape, not
+    and invisible-format characters (including newlines, C1 controls such as U+009B, and
+    bidi/zero-width format characters such as U+202E which can visually reverse or hide the
+    "Flagged: ..." text that follows it) and cap length so a crafted multi-line "aim" cannot push
+    a fake prompt/heading down past where a skimming approver stops reading, and cannot blow up
+    the size of every approval card. Content is otherwise left intact — the point is shape, not
     redaction; what the purpose claims is still shown to the human verbatim, just as one bounded
     line."""
-    collapsed = " ".join(re.sub(r"[\x00-\x1f\x7f]+", " ", aim).split())
+    scrubbed = "".join(
+        " " if unicodedata.category(ch) in ("Cc", "Cf") else ch for ch in aim
+    )
+    collapsed = " ".join(scrubbed.split())
     if len(collapsed) > _PURPOSE_DISPLAY_LIMIT:
         collapsed = collapsed[:_PURPOSE_DISPLAY_LIMIT].rstrip() + "…"
     return collapsed

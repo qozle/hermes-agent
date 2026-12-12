@@ -165,6 +165,28 @@ class TestPurposeFlatteningForHumanDisplay:
         assert "\x1b" not in text
         assert text.startswith("Aim: line one line two line three")
 
+    def test_c1_controls_and_bidi_format_characters_are_removed(self):
+        """Regression for the 2026-12-12 review finding: ``_flatten_purpose`` only stripped ASCII
+        controls (``[\\x00-\\x1f\\x7f]``), so a C1 control (U+0080-U+009F, e.g. U+009B, the
+        one-byte terminal escape introducer) or an invisible bidi/format character (category Cf:
+        U+202A-U+202E, U+2066-U+2069, U+200B-U+200F) still reached the human-facing prompt. A
+        purpose ending in U+202E (RIGHT-TO-LEFT OVERRIDE) visually reverses the rest of the
+        line -- the detector's own "Flagged: ..." text the approver reads. All of these must be
+        dropped before the whitespace collapse."""
+        dirty = "p\x9b31mq rotate the logs\u202eevil\u200bthing\u2066isolated\u2069"
+        token = A.set_command_purpose(dirty)
+        try:
+            text = A.with_purpose("flagged: f")
+        finally:
+            A.reset_command_purpose(token)
+        assert "\x9b" not in text
+        assert "\u202e" not in text
+        assert "\u200b" not in text
+        assert "\u2066" not in text
+        assert "\u2069" not in text
+        assert text.startswith("Aim: p 31mq rotate the logs")
+        assert text.endswith("Flagged: flagged: f")
+
     def test_long_purpose_is_capped(self):
         long_aim = "x" * 500
         token = A.set_command_purpose(long_aim)
