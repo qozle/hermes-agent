@@ -190,7 +190,8 @@ def route_runtime(policy, frozen, model, key, *, fallback=True):
 
 
 def worker_route(policy, construct):
-    """Child side: the ``api_key`` / ``base_url`` / ``api_mode`` overrides for the worker's agent, resolved
+    """Child side: the ``api_key`` / ``base_url`` / ``api_mode`` overrides (plus the route's
+    ``credential_pool`` for a key the pool handed out) for the worker's agent, resolved
     as the in-process turn resolves its route (``route_runtime`` with the launch key, if one was bound),
     from this process's profile home (its HERMES_HOME and ``.env``). The frozen ``model.base_url`` alone
     is not the route: a per-model api_mode (opencode-go Responses models) and a resolved endpoint
@@ -215,8 +216,17 @@ def worker_route(policy, construct):
     if (api_mode == 'chat_completions' and runtime.get('provider') != 'custom'
             and not (frozen.get('model') or {}).get('api_mode')):
         api_mode = None
-    return {'api_key': construct['api_key'] or runtime.get('api_key'), 'base_url': runtime.get('base_url'),
-            'api_mode': api_mode}
+    route = {'api_key': construct['api_key'] or runtime.get('api_key'), 'base_url': runtime.get('base_url'),
+             'api_mode': api_mode}
+    # Local commit #63: the credential pool rides along with the key it handed out. Without it the
+    # worker's agent holds ONE seat for life: a 429 on that seat finds ``_credential_pool is None``
+    # in ``recover_with_credential_pool``, returns without a word, and the turn waits out the
+    # 600 s retry ladder on the refused seat while another seat is free (live 2026-12-12: three
+    # Kanban cards on claude-sonnet-5 retried a capped seat for 20 minutes; an in-process chat
+    # rotated at once). A bound launch key is the caller's own credential and gets no pool.
+    if not construct['api_key'] and runtime.get('credential_pool') is not None:
+        route['credential_pool'] = runtime['credential_pool']
+    return route
 
 
 def checkpoint_agent_kwargs(config):
