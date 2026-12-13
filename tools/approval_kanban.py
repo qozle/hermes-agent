@@ -12,10 +12,12 @@ exactly as before.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import secrets
 import time
+import unicodedata
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
@@ -23,6 +25,20 @@ logger = logging.getLogger(__name__)
 APPROVAL_REQUESTED = "approval_requested"
 APPROVAL_DECIDED = "approval_decided"
 _POLL_SECONDS = 5.0
+_LOG_DESCRIPTION_LIMIT = 200
+
+
+def _flatten_for_log(text: str) -> str:
+    """Collapse worker-authored text to one bounded log line: newlines and other
+    control/invisible-format characters (category ``Cc``/``Cf``) become spaces so a
+    worker cannot forge extra log lines (a fake "coordinator" entry) via an aim that
+    carries its own line breaks, and the result is capped to
+    ``_LOG_DESCRIPTION_LIMIT`` characters. Content is otherwise left intact."""
+    scrubbed = "".join(" " if unicodedata.category(ch) in ("Cc", "Cf") else ch for ch in text)
+    collapsed = " ".join(scrubbed.split())
+    if len(collapsed) > _LOG_DESCRIPTION_LIMIT:
+        collapsed = collapsed[:_LOG_DESCRIPTION_LIMIT].rstrip() + "…"
+    return collapsed
 
 
 def worker_task_id() -> Optional[str]:
@@ -144,9 +160,10 @@ def coordinator_decision(*, command: str, description: str, pattern_key: str) ->
         from hermes_cli import kanban_db_connect as kbc
         from agent.redact import redact_sensitive_text
         conn = kbc.connect()
+        redacted_description = redact_sensitive_text(description)
         token = post_request(
             conn, task_id, command=redact_sensitive_text(command),
-            description=redact_sensitive_text(description), pattern_key=pattern_key,
+            description=redacted_description, pattern_key=pattern_key,
             profile=os.environ.get("HERMES_PROFILE") or None,
         )
         claimer = os.environ.get("HERMES_KANBAN_CLAIM_LOCK")
@@ -154,7 +171,17 @@ def coordinator_decision(*, command: str, description: str, pattern_key: str) ->
         def _beat():
             kb.heartbeat_claim(conn, task_id, claimer=claimer)
 
-        logger.info("kanban approval relay: %s asked the coordinator (token %s): %s", task_id, token, description)
+        # `token` is a credential: holding it alone approves the worker's command
+        # (``hermes kanban approve <task> <token>``), so it must never reach a log
+        # file in the clear -- a short non-reversible hash stands in for correlation.
+        # `description` is worker-authored text, logged flattened to one bounded line
+        # so a worker cannot forge extra log lines via an aim carrying its own
+        # newlines or other control characters.
+        token_handle = hashlib.sha256(token.encode("utf-8")).hexdigest()[:8]
+        logger.info(
+            "kanban approval relay: %s asked the coordinator (handle %s): %s",
+            task_id, token_handle, _flatten_for_log(redacted_description),
+        )
         return wait_for_decision(conn, task_id, token, timeout_s=approval_timeout_seconds(), heartbeat=_beat)
     except Exception as exc:
         logger.warning("kanban approval relay failed for %s: %s", task_id, exc)
