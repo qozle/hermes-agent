@@ -1972,10 +1972,12 @@ DEFAULT_CONFIG = {
         # skill" order) to dispatcher-owned kanban workers. Off: a worker gets the card and the
         # skills pinned on it, nothing else (the owner, 2026-11-12).
         "worker_skill_index": False,
-        # LOCAL COMMIT (desktop): subscription applied to every card created from the CLI
-        # (no session to auto-subscribe): {platform, chat_id, chat_type, user_id, user_id_alt,
-        # thread_id, notifier_profile, delivery_mode}. None = CLI-created cards ping nobody.
-        "default_notify": None,
+        # LOCAL COMMIT (desktop, 2026-12-13): there is NO home-chat fallback. A card pings
+        # the conversation it was created from (`hermes_cli.kanban._apply_origin_notify_sub`
+        # / `tools.kanban_tools._maybe_auto_subscribe`), and a card made from another card
+        # inherits that card's subscriptions (`kanban_db_graph.inherit_creator_origin`). A
+        # card with no traceable origin chat subscribes nobody — status on demand from the
+        # board. The former `kanban.default_notify` key was removed with that fallback.
         # Per-home claim allowlist for boards shared across Hermes homes (#110995): profile names
         # this home's dispatcher may claim (list or comma-separated string). None = any existing
         # profile is claimable. Set = fail-closed (an empty list claims nothing). Every home has a

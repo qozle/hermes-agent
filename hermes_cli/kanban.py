@@ -338,9 +338,13 @@ def _apply_origin_notify_sub(conn, task_id: str) -> bool:
     ``HERMES_SESSION_*`` env) subscribes the creating conversation, exactly as the
     ``kanban_create`` tool's auto-subscribe does (``tools.kanban_tools._resolve_notify_target``):
     a card opened from a terminal chat pings that chat, one opened from WhatsApp pings
-    WhatsApp. Gated by ``kanban.auto_subscribe_on_create`` like the tool path. A bare shell
-    (no session env) returns False so ``_apply_default_notify_sub`` keeps the home-chat
-    fallback; a worker never subscribes itself (creator lineage covers child cards).
+    WhatsApp (``notify+wake`` both ways). Gated by ``kanban.auto_subscribe_on_create``
+    like the tool path. A bare shell (no session env) returns False and the card then
+    subscribes NOBODY: there is no home-chat fallback (the owner, 2026-12-13 — a card
+    whose origin chat cannot be traced pings nobody, status is read on demand from the
+    board). A worker never subscribes itself: ``creator_task_id`` lineage
+    (``kanban_db_graph.inherit_creator_origin``) copies the source card's subscriptions,
+    so every card made from a card reaches that card's originating chat.
     Never raises."""
     if os.environ.get("HERMES_KANBAN_TASK"):
         return False
@@ -356,33 +360,6 @@ def _apply_origin_notify_sub(conn, task_id: str) -> bool:
         return True
     except Exception as exc:  # pragma: no cover
         print(f"warning: origin notify subscription not applied: {exc}", file=sys.stderr)
-        return False
-
-
-def _apply_default_notify_sub(conn, task_id: str) -> bool:
-    """LOCAL COMMIT (desktop): a card created from a bare shell has no conversation
-    to auto-subscribe (see ``_apply_origin_notify_sub``), so its pings and approval
-    requests reach nobody. With ``kanban.default_notify`` set ({platform, chat_id,
-    chat_type, user_id, user_id_alt, thread_id, notifier_profile, delivery_mode}) every
-    such card (outside a worker) gets that subscription. Never raises."""
-    if os.environ.get("HERMES_KANBAN_TASK"):
-        return False
-    try:
-        from hermes_cli.config import load_config_readonly
-        cfg = ((load_config_readonly() or {}).get("kanban", {}) or {}).get("default_notify") or {}
-        if not isinstance(cfg, dict) or not cfg.get("platform") or not cfg.get("chat_id"):
-            return False
-        kbn.add_notify_sub(
-            conn, task_id=task_id, platform=str(cfg["platform"]), chat_id=str(cfg["chat_id"]),
-            thread_id=cfg.get("thread_id") or None, user_id=cfg.get("user_id") or None,
-            user_id_alt=cfg.get("user_id_alt") or None, chat_type=cfg.get("chat_type") or "dm",
-            notifier_profile=cfg.get("notifier_profile") or "default",
-            delivery_mode=cfg.get("delivery_mode") or "notify+wake",
-            delivery_metadata={"chat_type": cfg.get("chat_type") or "dm"},
-        )
-        return True
-    except Exception as exc:  # pragma: no cover
-        print(f"warning: default notify subscription not applied: {exc}", file=sys.stderr)
         return False
 
 
@@ -433,7 +410,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                              if is_dispatcher_owned_worker_context() else None),
         )
         task = kb.get_task(conn, task_id)
-        _apply_origin_notify_sub(conn, task_id) or _apply_default_notify_sub(conn, task_id)
+        _apply_origin_notify_sub(conn, task_id)
     if getattr(args, "json", False):
         _print_json(_task_to_dict(task))
     else:
