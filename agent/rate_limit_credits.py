@@ -4,13 +4,19 @@ Parses provider response headers into ``_rate_limit_state`` / ``_credits_state``
 Extracted from ``run_agent.py``; every method resolves through ``AIAgent``'s MRO unchanged.
 """
 import logging
+import math
 import os
-from typing import Any
+import re
+from datetime import UTC, datetime
+from typing import Any, Optional
 
 from utils import is_truthy_value
 
 # Same logger name as the origin module so log records / caplog filters are unchanged.
 logger = logging.getLogger("run_agent")
+
+# Pool seat label, restricted to a safe filename component (card t_760568c9).
+_USAGE_LIVE_LABEL_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 
@@ -36,6 +42,79 @@ def _adopt_credits_state(agent, state) -> None:
     agent._credits_state = state
     if agent._credits_session_start_micros is None:
         agent._credits_session_start_micros = state.remaining_micros
+
+
+def _usage_live_finite(value: Any) -> Optional[float]:
+    """``value`` as a finite float, else ``None`` (missing, non-numeric, NaN/Inf)."""
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _usage_live_epoch_iso(value: Any) -> Optional[str]:
+    """Epoch-seconds header value as a UTC ``YYYY-MM-DDTHH:MM:SSZ`` string, else ``None``."""
+    seconds = _usage_live_finite(value)
+    if seconds is None:
+        return None
+    try:
+        return datetime.fromtimestamp(seconds, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _pool_entries(pool: Any) -> list:
+    """``pool.entries()`` (a lock-guarded snapshot list), or ``[]`` when *pool* doesn't support it
+    or the call fails."""
+    method = getattr(pool, "entries", None)
+    if not callable(method):
+        return []
+    try:
+        return list(method())
+    except Exception:
+        logger.debug("usage-live ▸ pool.entries() read failed (fail-open)", exc_info=True)
+        return []
+
+
+def _usage_live_pool_seat_label(agent) -> Optional[str]:
+    """Label of the pool seat that made the live call, or ``None`` (no pool, no matching entry,\n    no label, or a label outside the plain letters/digits/dot/dash/underscore shape)."""
+    pool = getattr(agent, "_credential_pool", None)
+    entry_id = getattr(agent, "_credential_pool_entry_id", None)
+    if pool is None or not entry_id:
+        return None
+    entry = next((e for e in _pool_entries(pool) if getattr(e, "id", None) == entry_id), None)
+    label = getattr(entry, "label", None) if entry is not None else None
+    if not isinstance(label, str) or not _USAGE_LIVE_LABEL_RE.match(label):
+        return None
+    return label
+
+
+def _usage_live_window(lowered: dict, prefix: str) -> dict:
+    """``{"pct": ..., "resets_at": ...}`` for one window (``"5h"`` / ``"7d"``) from lowered headers."""
+    fraction = _usage_live_finite(lowered.get(f"anthropic-ratelimit-unified-{prefix}-utilization"))
+    return {
+        "pct": fraction * 100.0 if fraction is not None else None,
+        "resets_at": _usage_live_epoch_iso(lowered.get(f"anthropic-ratelimit-unified-{prefix}-reset")),
+    }
+
+
+def _write_usage_live_snapshot(label: str, lowered: dict) -> None:
+    """Persist this seat's live usage snapshot to ``usage-live/<label>.json`` under this process's own\n    Hermes home, atomically (temp file + rename), folder 0700 / file 0600. Raises on I/O failure —\n    the caller (``_capture_live_usage``) is the fail-open boundary."""
+    from hermes_constants import get_hermes_home, mkdir_under_hermes_home, secure_parent_dir
+    from utils import atomic_json_write
+
+    payload = {
+        "version": 1,
+        "label": label,
+        "read_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "session": _usage_live_window(lowered, "5h"),
+        "weekly_all": _usage_live_window(lowered, "7d"),
+    }
+    path = get_hermes_home() / "usage-live" / f"{label}.json"
+    mkdir_under_hermes_home(path.parent)
+    secure_parent_dir(path)
+    atomic_json_write(path, payload, indent=None, mode=0o600)
 
 
 class RateLimitCreditsMixin:
@@ -76,6 +155,30 @@ class RateLimitCreditsMixin:
         aggregated ``Message`` drops them). Fail-open."""
         self._capture_rate_limits(http_response)
         self._capture_credits(http_response)
+        self._capture_live_usage(http_response)
+
+    def _capture_live_usage(self, http_response: Any) -> None:
+        """Save this seat's live 5h/weekly usage to ``usage-live/<label>.json`` for the board's Usage
+        tab, from the ``anthropic-ratelimit-unified-{5h,7d}-{utilization,reset}`` headers every
+        successful Anthropic reply already carries. Only a confirmed 2xx reply counts; no pool, no
+        matching entry, or an odd label saves nothing. Never raises, never slows the reply."""
+        try:
+            status = getattr(http_response, "status_code", None)
+            if not isinstance(status, int) or isinstance(status, bool) or not (200 <= status < 300):
+                return
+            headers = _response_headers(http_response)
+            if not headers:
+                return
+            lowered = {str(k).lower(): v for k, v in headers.items()}
+            if "anthropic-ratelimit-unified-5h-utilization" not in lowered \
+                    and "anthropic-ratelimit-unified-7d-utilization" not in lowered:
+                return
+            label = _usage_live_pool_seat_label(self)
+            if label is None:
+                return
+            _write_usage_live_snapshot(label, lowered)
+        except Exception:
+            logger.debug("usage-live ▸ header capture failed (fail-open)", exc_info=True)
 
     def _capture_credits(self, http_response: Any, *, refused: bool = False) -> None:
         """Parse x-nous-credits-* headers, cache CreditsState, fire threshold notices.
