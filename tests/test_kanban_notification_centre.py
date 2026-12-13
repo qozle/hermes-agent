@@ -35,7 +35,9 @@ def _configured(monkeypatch):
     """A token is the on-switch; give every test one unless it says otherwise."""
     monkeypatch.setenv("NOTIFY_TOKEN", "test-token")
     monkeypatch.delenv("KANBAN_NOTIFY_CENTRE", raising=False)
-    monkeypatch.setenv("NOTIFY_URL", "http://dash.example")
+    # https: post() now refuses a plain-http, non-loopback destination outright
+    # (see tests/test_kanban_notification_centre_egress_guards.py).
+    monkeypatch.setenv("NOTIFY_URL", "https://dash.example")
 
 
 # ── classify: exactly two kinds, and no more ────────────────────────────────
@@ -224,17 +226,17 @@ def test_post_sends_the_token_as_a_header_and_never_on_the_url():
         def __enter__(self): return self
         def __exit__(self, *a): return False
 
-    def fake_urlopen(req, timeout=None):
+    def fake_open(req, timeout=None):
         captured["url"] = req.full_url
         captured["headers"] = dict(req.headers)
         captured["body"] = json.loads(req.data.decode())
         return FakeResp()
 
-    with mock.patch.object(centre.urllib.request, "urlopen", fake_urlopen):
+    with mock.patch.object(centre._OPENER, "open", fake_open):
         out = centre.post("red", "kanban", "T", "B")
 
     assert out == {"id": 3}
-    assert captured["url"] == "http://dash.example/dashboard/api/notifications"
+    assert captured["url"] == "https://dash.example/dashboard/api/notifications"
     assert captured["headers"]["X-notify-token"] == "test-token"
     assert "test-token" not in captured["url"]
     assert captured["body"] == {"level": "red", "source": "kanban",
