@@ -2,8 +2,9 @@
 
 A kanban worker that finds the WORKER_PAUSE sentinel before a model call waits awake —
 touching its activity clock, heartbeating a ``paused:`` note — and resumes the same turn
-when the sentinel goes, when its ``until`` is well past, or breaks out on an interrupt.
-Everything else (no worker env, no sentinel) must cost nothing.
+when the sentinel goes, when its ``until`` is well past, when it has been held past the
+maximum pause length, when it turns out unreadable on several consecutive polls, or breaks
+out on an interrupt. Everything else (no worker env, no sentinel) must cost nothing.
 """
 from __future__ import annotations
 
@@ -140,6 +141,66 @@ def test_a_bare_touch_or_garbage_file_still_holds(board_home):
     (board_home / wp.PAUSE_SENTINEL).write_text("not json {")
     info = wp.read_pause()
     assert info is not None and info["reason"].startswith("not json")
+
+
+def test_releases_at_the_maximum_pause_when_until_never_resolves(board_home, caplog):
+    """A bare touch (or JSON with no ``until``) has no scheduled release at all; the maximum
+    pause ceiling, measured from when the wait started, is the only thing that ends it."""
+    _write_sentinel(board_home, until=None)
+    clock = _Clock()
+    agent = _agent()
+    with caplog.at_level("WARNING", logger="agent.worker_pause"):
+        out = wp.wait_out_worker_pause(
+            agent, sleep_fn=clock.sleep, now_fn=clock.time,
+            poll_s=wp.MAX_PAUSE_S + 1.0, heartbeat_fn=lambda n: True,
+        )
+    assert out is False
+    assert (board_home / wp.PAUSE_SENTINEL).exists()  # the guard never removed it either
+    assert len(clock.sleeps) == 1  # one poll past the ceiling and it lets go
+    assert any("maximum" in r.message and "resuming" in r.message for r in caplog.records)
+
+
+def test_unreadable_sentinel_stops_pausing_after_the_poll_allowance(monkeypatch, caplog):
+    """A sentinel this worker cannot even read (permissions, I/O) must not pause it forever:
+    a few consecutive unreadable polls and it is treated the same as absent."""
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_test1234")
+
+    class _Unreadable:
+        def read_text(self, encoding="utf-8"):
+            raise PermissionError("denied")
+
+    monkeypatch.setattr(wp, "pause_path", lambda: _Unreadable())
+    clock = _Clock()
+    agent = _agent()
+    with caplog.at_level("WARNING", logger="agent.worker_pause"):
+        out = wp.wait_out_worker_pause(
+            agent, sleep_fn=clock.sleep, now_fn=clock.time, poll_s=1.0, heartbeat_fn=lambda n: True,
+        )
+    assert out is False
+    assert len(clock.sleeps) == wp.UNREADABLE_POLL_LIMIT - 1
+    # Never treated as a real pause: no activity touch, no acknowledgement heartbeat.
+    assert agent.touches == []
+    assert any(
+        f"{wp.UNREADABLE_POLL_LIMIT} consecutive polls" in r.message and "absent" in r.message
+        for r in caplog.records
+    )
+
+
+def test_oserror_on_read_is_marked_unreadable_not_a_bare_touch(tmp_path):
+    """``_unreadable`` is only set for a real OSError; a present-but-odd file (a bare touch,
+    bad JSON) is the different, intentionally-capped-but-not-unreadable case."""
+
+    class _Unreadable:
+        def read_text(self, encoding="utf-8"):
+            raise OSError("boom")
+
+    info = wp.read_pause(_Unreadable())
+    assert info["_unreadable"] is True
+
+    empty = tmp_path / wp.PAUSE_SENTINEL
+    empty.write_text("")
+    info2 = wp.read_pause(empty)
+    assert not info2.get("_unreadable")
 
 
 def test_noted_heartbeat_lands_on_the_running_card_as_the_guards_acknowledgement(monkeypatch, tmp_path):
