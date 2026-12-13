@@ -1196,6 +1196,31 @@ def _persist_turn_start(
     )
 
 
+def is_trusted_card_wake_turn(
+    user_message: Any, persist_user_display_kind: Optional[str], persist_user_display_metadata: Optional[dict],
+) -> bool:
+    """Whether this turn gets the kanban card-wake 1h cache tier + compaction rule.
+
+    Primary signal: the kanban notifier's own explicit flag, carried in
+    ``persist_user_display_metadata["card_wake"]`` from a trusted internal event
+    (``gateway/warning_notifications.py::card_wake_metadata`` /
+    ``gateway/session_automation.py::automation_card_wake_metadata`` — never derived from the
+    message text, which any chat participant controls). The text-prefix match
+    (``agent.prompt_caching.is_card_wake_message``) is only a fallback for a wake that carries no
+    flag yet, and only once ``persist_user_display_kind`` is one of the closed, self-injected
+    machinery kinds (``gateway/response_filters.py::is_machinery_display_kind`` —
+    ``internal_notification``, ``process_complete``, ``async_delegation_complete``). Any other
+    non-empty display kind is NOT enough, in particular ``hidden``: that is a client-chosen
+    presentation a TUI/Desktop ``prompt.submit`` can set on an ordinary message
+    (``tui_gateway/methods_prompt.py``), not proof the turn is self-injected.
+    """
+    from agent.prompt_caching import is_card_wake_message
+    from gateway.response_filters import is_machinery_display_kind
+    if (persist_user_display_metadata or {}).get("card_wake"):
+        return True
+    return is_machinery_display_kind(persist_user_display_kind) and is_card_wake_message(user_message)
+
+
 def build_turn_context(
     agent, user_message: Any, system_message: Optional[str],
     conversation_history: Optional[list[dict[str, Any]]], task_id: Optional[str], stream_callback,
@@ -1222,9 +1247,11 @@ def build_turn_context(
     turn_author = parse_turn_author(turn_author)
     agent._turn_author = turn_author
     # LOCAL COMMIT (desktop): per-turn, so a card-wake turn's 1h cache tier never leaks into the
-    # next human turn (prompt_caching.turn_cache_ttl reads it at every request).
-    from agent.prompt_caching import is_card_wake_message
-    agent._card_wake_turn = is_card_wake_message(user_message)
+    # next human turn (prompt_caching.turn_cache_ttl reads it at every request). See
+    # is_trusted_card_wake_turn() above for why this is not a plain text match.
+    agent._card_wake_turn = is_trusted_card_wake_turn(
+        user_message, persist_user_display_kind, persist_user_display_metadata,
+    )
 
     # Recover a rotated session before binding log/turn ids or copying client history so
     # everything in this turn belongs to the canonical child.

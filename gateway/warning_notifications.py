@@ -36,6 +36,18 @@ def diagnostic_metadata(event) -> dict:
     return {}
 
 
+def card_wake_metadata(event) -> dict:
+    """``{"card_wake": True}`` for the kanban notifier's own trusted wake, else ``{}``.
+
+    Only an internal event the notifier marks itself this way may classify a turn as a kanban
+    card notice; an ordinary chat message that merely repeats the same opening text never does
+    (``agent.turn_context.build_turn_context`` trusts this flag before falling back to text).
+    """
+    if getattr(event, "internal", False) and (getattr(event, "metadata", None) or {}).get("card_wake") is True:
+        return {"card_wake": True}
+    return {}
+
+
 def effective_user_config() -> dict:
     """The active profile's effective config, or ``{}`` when it cannot be read (presentation fails open)."""
     from hermes_cli.config_effective import load_user_config_effective
