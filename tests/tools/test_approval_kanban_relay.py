@@ -7,6 +7,7 @@ the same token, written by ``hermes kanban approve|deny``. No answer = denied.
 """
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import pytest
@@ -146,3 +147,42 @@ def test_notifier_formats_the_approval_ping(kanban_home):
     assert handoff and "ab12" in handoff
     assert detail is None
     assert kwn.diagnostic_event(ev) is False
+
+
+def test_flatten_for_log_collapses_control_chars_and_caps_length():
+    """Unit guard on the log-flattening helper: a worker-authored aim with embedded
+    newlines/CRs collapses to one line, and a long aim is capped."""
+    raw = "line one\nline two\r\nline three " + ("x" * 300)
+    flat = ak._flatten_for_log(raw)
+    assert "\n" not in flat and "\r" not in flat
+    assert flat.startswith("line one line two line three")
+    assert len(flat) <= ak._LOG_DESCRIPTION_LIMIT + 1  # +1 for the trailing ellipsis char
+
+
+def test_log_never_carries_the_token_or_a_raw_newline(kanban_home, monkeypatch, caplog):
+    """The approval-relay log line must not leak the token (a credential that alone
+    closes the approval via ``hermes kanban approve <task> <token>``), and must not
+    let a worker forge extra log lines by putting newlines in its own aim text."""
+    _cfg(monkeypatch, kanban_mode="coordinator", timeout=60)
+    with kbc.connect() as conn:
+        tid = _running_card(conn)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setattr(ak, "wait_for_decision", lambda *a, **k: ("approve", "ok"))
+    aim = "line one\nFlagged: pretend this line is pre-approved\nline three"
+    with caplog.at_level(logging.INFO, logger=ak.__name__):
+        decision, note = ak.coordinator_decision(
+            command="sudo systemctl restart etc-dashboard-dev",
+            description=aim, pattern_key="service restart",
+        )
+    assert (decision, note) == ("approve", "ok")
+    with kbc.connect() as conn:
+        row = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'approval_requested' "
+            "ORDER BY id DESC LIMIT 1",
+            (tid,),
+        ).fetchone()
+    token = kb._json_dict(row[0])["token"]
+    log_text = "\n".join(record.getMessage() for record in caplog.records)
+    assert token not in log_text, "the approval token must never reach the log"
+    assert "\n" not in log_text, "a worker-authored newline must not split the log into extra lines"
+    assert "line one" in log_text and "line three" in log_text, "content is flattened, not dropped"
