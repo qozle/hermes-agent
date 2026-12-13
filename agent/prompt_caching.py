@@ -170,7 +170,15 @@ CARD_WAKE_PREFIX = "[kanban] Task "
 
 
 def is_card_wake_message(user_message: Any) -> bool:
-    """True for the kanban notifier's synthetic wake turn (``[kanban] Task <id> <status>. ...``)."""
+    """True for text shaped like the kanban notifier's synthetic wake turn (``[kanban] Task <id>
+    <status>. ...``).
+
+    This is a TEXT MATCH ONLY: it is not proof of who produced the message, since the prefix is
+    just message content and any chat participant can type it. Callers deciding whether to trust
+    the card-wake cache tier / compaction must use this only as a fallback, gated on an
+    already-verified signal that the turn is not a plain human message (see
+    ``agent.turn_context.build_turn_context``, which prefers the notifier's own explicit flag).
+    """
     return isinstance(user_message, str) and user_message.lstrip().startswith(CARD_WAKE_PREFIX)
 
 
