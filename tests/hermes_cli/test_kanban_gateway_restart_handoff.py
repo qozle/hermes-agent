@@ -24,6 +24,9 @@ def worker_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path,
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_HOME", str(root))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    # Not under test in this file (restart-safe scope wrapping): bypass the
+    # bubblewrap jail, whose wrapper/bwrap aren't present in the test env.
+    monkeypatch.setattr(kbd, "_sandbox_worker_argv", lambda c: c)
 
     workspace = tmp_path / "candidate-worktree"
     workspace.mkdir()

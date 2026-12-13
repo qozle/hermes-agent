@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING
 from typing import Union
 
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
+from hermes_cli.kanban_worker_sandbox_argv import _sandbox_worker_argv
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
@@ -3547,36 +3548,6 @@ def _open_worker_log(task: Task, board: Optional[str]):
     from hermes_cli.kanban_worker_log import rotate_worker_log, worker_log_rotation_config
     rotate_worker_log(log_path, *worker_log_rotation_config())
     return open(log_path, "ab")
-
-
-def _sandbox_worker_argv(command: list[str]) -> list[str]:
-    """Wrap a worker in the bubblewrap jail (LOCAL COMMIT, desktop 2026-09-23).
-
-    Re-apply after ``hermes update``; see the hermes-instance-admin skill's
-    local-commit register.  Off when ``kanban.sandbox_workers`` is false, when
-    the wrapper or bwrap is missing, or when HERMES_KANBAN_NO_SANDBOX=1.
-    """
-    import os
-    import shutil
-
-    if os.environ.get("HERMES_KANBAN_NO_SANDBOX") == "1":
-        return command
-    try:
-        from hermes_cli.config_effective import load_user_config_effective
-
-        cfg = load_user_config_effective() or {}
-        if not (cfg.get("kanban") or {}).get("sandbox_workers", True):
-            return command
-    except Exception:
-        pass
-    from hermes_constants import get_hermes_home
-
-    wrapper = Path(get_hermes_home()) / "scripts" / "kanban-worker-sandbox"
-    if not wrapper.is_file() or not os.access(wrapper, os.X_OK):
-        return command
-    if not shutil.which("bwrap"):
-        return command
-    return [str(wrapper), *command]
 
 
 def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
