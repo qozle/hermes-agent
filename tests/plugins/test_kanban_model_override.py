@@ -154,6 +154,7 @@ def test_spawn_resolves_claimed_task_policy(
         return SimpleNamespace(pid=4245)
 
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(kbd, "_sandbox_worker_argv", lambda c: c)
     kbd._default_spawn(task, str(workspace))
     assert captured["cmd"] == [sys.executable, "-m", "hermes_cli.kanban_worker_client"]
     assert captured["env"]["HERMES_HOME"] == str(profile)
