@@ -3364,16 +3364,14 @@ class _StreamingCall(StreamingWaitMonitor):
         without closing the shared client mid-flight."""
         has_tool_use = False
         # No message_stop -> EmptyStreamError; saw_stream_event only picks the message.
-        saw_stream_event = False
-        saw_message_stop = False
+        saw_stream_event = saw_message_stop = False
         self.last_chunk_time["t"] = time.time()
         _diag = self._new_diag()
         self._writer_token = self._attempt_stream_response = None
         self._attempt_request_client = request_client
         _stream_context = {"manager": None, "stream": None}
         base_final_message = None
-        text_watch, thinking_watch = RunawayStreamWatch(), RunawayStreamWatch()
-        runaway = None
+        text_watch, thinking_watch, runaway = RunawayStreamWatch(), RunawayStreamWatch(), None
 
         from agent import relay_llm
         from agent.anthropic_adapter import normalize_stream_usage, sanitize_anthropic_kwargs
@@ -3393,6 +3391,8 @@ class _StreamingCall(StreamingWaitMonitor):
             response = self._attempt_stream_response = getattr(raw_stream, "response", None)
             # Snapshot response diagnostics now so they survive a stream dying before the first event.
             self._quiet(lambda: self.agent._stream_diag_capture_response(_diag, response))
+            # Live-usage only (not the full header hook, which would also arm rate-limit/credits capture).
+            self._quiet(lambda: self.agent._capture_live_usage(response))
             self._writer_token = claim_stream_writer(self.agent)
             self._reabort_if_cancelled(response)
 

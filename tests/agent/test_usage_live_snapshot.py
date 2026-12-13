@@ -6,7 +6,10 @@ _capture_live_usage`` saves the calling pool seat's figures to ``usage-live/<lab
 this process's own Hermes home: version 1, label, read_at, ``session`` (from the 5h headers) and
 ``weekly_all`` (from the 7d headers), each as ``pct``/``resets_at``. Covers the real seat3 example
 from the card body, the pool/label guards, the null-on-bad-value guard, and the fail-open
-read-only-folder guard.
+read-only-folder guard, plus (round 1 of review) the real streamed Anthropic turn a normal reply
+actually takes: ``_interruptible_streaming_api_call`` -> ``_call_anthropic`` ->
+``_anthropic_stream_created`` now also calls ``_capture_live_usage``, not just the side path
+``_anthropic_messages_create`` exercised by ``TestHappyPath`` above.
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ import json
 import stat
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -208,3 +212,68 @@ class TestReadOnlyFolder:
         agent = _Agent(pool=_pool(_entry("e1", "seat3")), entry_id="e1")
         agent._capture_live_usage(_response(dict(_SEAT3_HEADERS)))  # must not raise
         assert not _snapshot_path(home, "seat3").exists()
+
+
+class TestStreamedAnthropicTurn:
+    """Round 1 of review: the save only ran on the side path ``_anthropic_messages_create``; a
+    normal reply streams (``_should_stream`` defaults True) and never reached
+    ``_capture_live_usage``. These drive the REAL streamed Anthropic turn end to end — the exact
+    entry point a normal reply takes — with a pool seat set on the agent, through
+    ``AIAgent._interruptible_streaming_api_call``."""
+
+    @staticmethod
+    def _stream_cm(final_message, events, response):
+        stream = MagicMock()
+        stream.__iter__ = MagicMock(return_value=iter(events))
+        stream.get_final_message = MagicMock(return_value=final_message)
+        stream.response = response
+        cm = MagicMock()
+        cm.__enter__ = MagicMock(return_value=stream)
+        cm.__exit__ = MagicMock(return_value=False)
+        return cm
+
+    @staticmethod
+    def _event(event_type, **fields):
+        return SimpleNamespace(type=event_type, **fields)
+
+    def _streaming_agent(self):
+        from run_agent import AIAgent
+
+        agent = AIAgent(
+            api_key="test-key", base_url=_BASE, model="claude-test",
+            quiet_mode=True, skip_context_files=True, skip_memory=True,
+        )
+        agent.api_mode = "anthropic_messages"
+        agent._interrupt_requested = False
+        agent._anthropic_client = MagicMock()
+        agent._anthropic_api_key = "test-key"
+        agent._create_request_anthropic_client = lambda *args, **kwargs: agent._anthropic_client
+        # The pool seat a real reply resolves its label from (same shape as TestHappyPath).
+        agent._credential_pool = _pool(_entry("e1", "seat3"))
+        agent._credential_pool_entry_id = "e1"
+        return agent
+
+    def test_streamed_turn_writes_the_seat3_live_usage_snapshot(self, home):
+        """Drives the stream to completion with the real seat3 headers on the stream's httpx
+        response and asserts the file this normal reply leaves behind holds 82.0 and 10.0 — show
+        this test red with the ``_capture_live_usage`` call removed from ``_anthropic_stream_created``
+        (agent/chat_completion_helpers.py) before trusting it covers the defect."""
+        agent = self._streaming_agent()
+        response = SimpleNamespace(status_code=200, headers=dict(_SEAT3_HEADERS))
+        completed = SimpleNamespace(content=[SimpleNamespace(type="text", text="done")], stop_reason="end_turn")
+        agent._anthropic_client.messages.stream.return_value = self._stream_cm(
+            completed,
+            [
+                self._event("message_start"),
+                self._event("content_block_delta", delta=SimpleNamespace(type="text_delta", text="done")),
+                self._event("message_stop"),
+            ],
+            response,
+        )
+
+        result = agent._interruptible_streaming_api_call({"model": "claude-test"})
+
+        assert result is completed  # the turn itself is unaffected
+        data = json.loads(_snapshot_path(home, "seat3").read_text())
+        assert data["session"] == {"pct": pytest.approx(82.0), "resets_at": _SEAT3_5H_RESET_ISO}
+        assert data["weekly_all"] == {"pct": pytest.approx(10.0), "resets_at": _SEAT3_7D_RESET_ISO}

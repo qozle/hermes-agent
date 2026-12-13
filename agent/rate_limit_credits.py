@@ -91,10 +91,12 @@ def _usage_live_pool_seat_label(agent) -> Optional[str]:
 
 
 def _usage_live_window(lowered: dict, prefix: str) -> dict:
-    """``{"pct": ..., "resets_at": ...}`` for one window (``"5h"`` / ``"7d"``) from lowered headers."""
+    """``{"pct": ..., "resets_at": ...}`` for one window (``"5h"`` / ``"7d"``) from lowered headers.
+    ``pct`` is rounded to 4 decimal places so e.g. a 0.57 fraction is stored as 57.0, not the raw
+    ``fraction * 100`` float error (56.99999999999999)."""
     fraction = _usage_live_finite(lowered.get(f"anthropic-ratelimit-unified-{prefix}-utilization"))
     return {
-        "pct": fraction * 100.0 if fraction is not None else None,
+        "pct": round(fraction * 100.0, 4) if fraction is not None else None,
         "resets_at": _usage_live_epoch_iso(lowered.get(f"anthropic-ratelimit-unified-{prefix}-reset")),
     }
 
