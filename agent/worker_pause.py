@@ -15,6 +15,12 @@ quiet, its lease refresher keeps running on the usual timer, and it heartbeats t
 sentinel (or ``RESUME_GRACE_S`` after the recorded ``until``, should the guard be late or
 dead) the same turn resumes with its context intact.
 
+Any local process of the same user can create this file, so it is treated as untrusted input,
+not just a guard signal: a sentinel naming no ``until`` (a bare touch, or JSON missing the
+key) cannot hold a worker past ``MAX_PAUSE_S`` from when the wait started, and a sentinel this
+worker cannot even read (permissions, I/O) is dropped as absent after
+``UNREADABLE_POLL_LIMIT`` polls rather than pausing on it forever.
+
 Only kanban workers pause (``HERMES_KANBAN_TASK`` set); the gateway's own chats never do.
 """
 from __future__ import annotations
@@ -38,6 +44,13 @@ POLL_S = 20.0
 NOTE_INTERVAL_S = 180.0
 # Sentinel still present this long past its ``until``: the guard is late or dead, resume anyway.
 RESUME_GRACE_S = 300.0
+# Hard ceiling on total pause time from when the wait started, regardless of ``until`` — stops
+# a sentinel with no parseable end time (a bare touch, or JSON missing ``until``) from holding
+# a worker forever. About four hours.
+MAX_PAUSE_S = 4.0 * 60.0 * 60.0
+# Consecutive polls an unreadable sentinel (OSError on read) is tolerated before it is treated
+# as absent — stops a file this worker lacks permission to read from pausing it forever.
+UNREADABLE_POLL_LIMIT = 3
 
 
 def pause_path() -> Path:
@@ -48,14 +61,15 @@ def pause_path() -> Path:
 
 def read_pause(path: Optional[Path] = None) -> Optional[dict]:
     """The sentinel's JSON (``reason``, ``until`` ISO-8601 or null); a reason-only dict when
-    the file is not JSON or unreadable (a bare touch holds too); None when absent."""
+    the file is not JSON (a bare touch holds too); a reason-only dict with ``_unreadable: True``
+    when an OSError (permissions, I/O) stops the file being read at all; None when absent."""
     target = path or pause_path()
     try:
         raw = target.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
     except OSError:
-        return {"reason": "worker pause sentinel (unreadable)"}
+        return {"reason": "worker pause sentinel (unreadable)", "_unreadable": True}
     try:
         data = json.loads(raw)
     except ValueError:
@@ -126,6 +140,7 @@ def wait_out_worker_pause(
     started = now_fn()
     last_note: Optional[float] = None
     announced: Optional[str] = None
+    unreadable_polls = 0
     while True:
         if getattr(agent, "_interrupt_requested", False):
             logger.info("worker pause: interrupted after %d s", now_fn() - started)
@@ -133,12 +148,34 @@ def wait_out_worker_pause(
         info = read_pause()
         if info is None:
             break
+        if info.get("_unreadable"):
+            # Guard: stops a sentinel this worker cannot even read (permissions, I/O) from
+            # pausing it forever — a few failed reads and it is treated the same as absent.
+            unreadable_polls += 1
+            if unreadable_polls >= UNREADABLE_POLL_LIMIT:
+                logger.warning(
+                    "worker pause: sentinel unreadable on %d consecutive polls; treating as absent",
+                    unreadable_polls,
+                )
+                break
+            sleep_fn(poll_s)
+            continue
+        unreadable_polls = 0
         now = now_fn()
         until = until_timestamp(info)
         if until is not None and now >= until + RESUME_GRACE_S:
             logger.warning(
                 "worker pause: sentinel still present %d s past its until; resuming on the recorded time",
                 now - until,
+            )
+            break
+        # Guard: stops a sentinel with no parseable ``until`` (a bare touch, or one that never
+        # resolves) from pausing a worker past this ceiling, measured from when the wait started.
+        if now - started >= MAX_PAUSE_S:
+            logger.warning(
+                "worker pause: held the worker %d s, past the %d s maximum; resuming",
+                now - started,
+                MAX_PAUSE_S,
             )
             break
         note = pause_note(info)
