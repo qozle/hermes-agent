@@ -28,6 +28,7 @@ on argv.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
@@ -35,6 +36,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +143,20 @@ def _artifact_lines(payload: dict) -> list[str]:
     return out
 
 
+def _redact(text: str) -> str:
+    """Scrub worker-written free text before it leaves the box.
+
+    Guard 3: the card title and the block reason / completion summary below are written by
+    workers and routinely name host names, home folders and file paths -- and occasionally a
+    stray credential. ``cron/wake_origin.py`` scrubs its own outward text for exactly this
+    reason (``_redact_cron_payload``); this lane rode along unscrubbed until now. Lazy import:
+    same reasoning as ``wake_origin.py`` -- avoids a module-load cycle between ``gateway`` and
+    ``cron``, and keeps this module importable without the cron package present.
+    """
+    from cron.scheduler_delivery import _redact_cron_payload
+    return _redact_cron_payload(text, "kanban notify centre payload")
+
+
 def build(ev: Any, task: Any, task_id: str) -> tuple[str, str, str] | None:
     """(level, title, body) for a claimable event, else None."""
     verdict = classify(ev)
@@ -163,7 +179,38 @@ def build(ev: Any, task: Any, task_id: str) -> tuple[str, str, str] | None:
         if names:
             parts.append("Attached: " + ", ".join(names[:8]))
     parts.append(f"Card {task_id}")
-    return level, title, "\n\n".join(p for p in parts if p)
+    body = "\n\n".join(p for p in parts if p)
+    return level, _redact(title), _redact(body)
+
+
+def _is_loopback_host(host: str) -> bool:
+    """True for ``127.0.0.1``/``::1``/``localhost`` -- the only destinations exempt from the
+    https requirement below (local dev and this module's own tests)."""
+    if not host:
+        return False
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host.lower() == "localhost"
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Guard 1: a redirect is an error, never followed.
+
+    urllib's default ``HTTPRedirectHandler`` copies the ORIGINAL request's headers --
+    ``X-Notify-Token`` included -- onto the request it builds for the ``Location`` the
+    response named. A destination that is (or becomes, via a compromise or a misconfigured
+    reverse proxy) willing to answer 302 can point that location at any host and walk off
+    with the token. Returning ``None`` here makes urllib surface the 3xx as a plain
+    ``HTTPError`` instead of ever building that second request.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+#: Built once: reused across calls, and a single object the test suite can patch `.open` on.
+_OPENER = urllib.request.build_opener(_NoRedirectHandler)
 
 
 def post(level: str, source: str, title: str, body: str = "",
@@ -171,18 +218,28 @@ def post(level: str, source: str, title: str, body: str = "",
          token: str | None = None) -> dict:
     """POST one notification. Raises on failure; ``claim`` swallows."""
     base = (base_url or resolve_base_url()).rstrip("/")
+    url = f"{base}{API_PATH}"
+    parsed = urlsplit(url)
+    # Guard 2: plain http puts the token on the wire in clear for any observer on the path
+    # between here and the destination. Loopback is exempt (local dev, this module's own
+    # tests) because nothing leaves the box; everything else must be https.
+    if parsed.scheme != "https" and not _is_loopback_host(parsed.hostname or ""):
+        logger.warning(
+            "kanban notify centre: refusing non-https destination (scheme=%r host=%r) -- "
+            "the token would travel in clear", parsed.scheme, parsed.hostname)
+        raise ValueError(f"notify destination must be https or loopback, not {parsed.scheme!r}")
     data = json.dumps({
         "level": level, "source": source, "title": title,
         "body": body or "", "link": link or None,
     }).encode("utf-8")
     req = urllib.request.Request(
-        f"{base}{API_PATH}", data=data, method="POST",
+        url, data=data, method="POST",
         headers={"Content-Type": "application/json"},
     )
     tok = resolve_token() if token is None else token
     if tok:
         req.add_header("X-Notify-Token", tok)
-    with urllib.request.urlopen(req, timeout=TIMEOUT_S) as resp:
+    with _OPENER.open(req, timeout=TIMEOUT_S) as resp:
         return json.loads(resp.read().decode("utf-8") or "{}")
 
 
