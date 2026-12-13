@@ -684,7 +684,7 @@ class _KanbanNotification:
             # unprefixed self-post would resume the session in the DEFAULT profile's store.
             async with self._owner_scope():
                 await deliver_wake(self.adapter, text=self.synth, session_id=self.session_key,
-                                   profile=self._served_wake_profile(),
+                                   profile=self._served_wake_profile(), card_wake=True,
                                    notification_category="diagnostic" if self.wake_diagnostic else "result")
             self._log_woke()
             return
@@ -714,6 +714,7 @@ class _KanbanNotification:
                 raise RuntimeError(f"Kanban wake profile {self.sub_profile!r} no longer exists")
         async with _async_profile_runtime_scope(self.runner._resolve_profile_home_for_source(_source)):
             await deliver_wake(self.adapter, text=self.synth, session_id=self.session_key, source=_source,
+                               card_wake=True,
                                notification_category="diagnostic" if self.wake_diagnostic else "result")
         self._log_woke()
 

@@ -65,4 +65,4 @@ def test_turn_start_stamps_the_wake_flag():
     src = (REPO / "agent/turn_context.py").read_text(encoding="utf-8")
     start = src.index("def build_turn_context(")
     body = src[start:src.index("\ndef ", start + 1)]
-    assert "agent._card_wake_turn = is_card_wake_message(user_message)" in body
+    assert "agent._card_wake_turn = is_trusted_card_wake_turn(" in body
