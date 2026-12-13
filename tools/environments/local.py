@@ -1158,6 +1158,14 @@ class LocalEnvironment(BaseEnvironment):
             cmd_string = _prepend_shell_init(cmd_string, _resolve_shell_init_files())
         args = [bash, *(["-l"] if login else []), "-c", cmd_string]
         self._recover_cwd()
+        from tools.worker_jail import WorkerJailUnavailable, wrap_worker_subprocess_argv
+        try:
+            args = wrap_worker_subprocess_argv(args)
+        except WorkerJailUnavailable as exc:
+            raise RuntimeError(
+                f"command refused: the dispatcher worker sandbox is required but "
+                f"unavailable ({exc}); set kanban.sandbox_workers: false or "
+                f"HERMES_KANBAN_NO_SANDBOX=1 to run unjailed instead") from exc
         # Not spawn_owned: an awaited command needs no spawn-ledger entry; own_process_groups below hands
         # its group to the owner-death supervisor and _wait_for_process releases it.
         proc = subprocess.Popen(

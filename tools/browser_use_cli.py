@@ -796,6 +796,28 @@ def _take_real_profile_note(route_key: str) -> dict:
     return {"real_profile_unavailable": _real_profile_fallback[route_key]}
 
 
+def _browser_exec_extra_writable(env: dict, workspace: Optional[str]) -> list[str]:
+    """Writable paths the jailed browser-harness CLI process needs, beyond
+    worker_jail's own default allow-list: this call's own per-task workspace
+    (``BH_AGENT_WORKSPACE`` — not otherwise covered when it falls outside
+    ``HERMES_KANBAN_WORKSPACE``, e.g. a tier profile's own
+    ``cache/browser-use/workspace/<task>``, the ``_workspace_dir`` default),
+    its runtime/tmp dirs when env already named one (daemon sockets,
+    screenshots, debug overlays, logs), and the harness's own config/state home
+    otherwise (``~/.config/browser-harness`` by default) — where its default
+    runtime/tmp dirs live when nothing narrower was set."""
+    from tools.browser_harness_dirs import _harness_home
+    extra = []
+    if workspace:
+        extra.append(workspace)
+    for key in ("BH_RUNTIME_DIR", "BH_TMP_DIR"):
+        value = env.get(key)
+        if value:
+            extra.append(value)
+    extra.append(_harness_home(env))
+    return extra
+
+
 def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT_S,
                  task_id: Optional[str] = None, local: bool = False):
     """Run Python code through the browser-use CLI, and return its output"""
@@ -855,6 +877,21 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
     # Chrome/CDP endpoint is reachable (their API key authenticates it)
     if "BU_AUTOSPAWN" not in env and is_legacy_browser_use_cloud_config(_read_browser_cfg()):
         env["BU_AUTOSPAWN"] = "1"
+
+    # Round 2 item 4: this is the process that actually evaluates the model's own
+    # `code` argument (browser-harness reads it on stdin and exec()s it) — the
+    # same arbitrary-code-execution surface tools/worker_jail.py already wraps
+    # for the terminal tool and execute_code's kernel, which this PR originally
+    # missed. Jailed exactly the same way; outside a dispatcher-owned worker
+    # process (an interactive session) wrap_worker_subprocess_argv is a no-op.
+    from tools.worker_jail import WorkerJailUnavailable, wrap_worker_subprocess_argv
+    try:
+        cmd = wrap_worker_subprocess_argv(cmd, extra_writable=_browser_exec_extra_writable(env, workspace))
+    except WorkerJailUnavailable as exc:
+        return tool_error(
+            f"browser_exec refused: the dispatcher worker sandbox is required but "
+            f"unavailable ({exc}); set kanban.sandbox_workers: false or "
+            f"HERMES_KANBAN_NO_SANDBOX=1 to run unjailed instead")
 
     timeout = _clamp_timeout(timeout_s)
     started = time.time()
