@@ -1097,18 +1097,26 @@ def _presence(approval_callback=None) -> tuple:
     return approval_callback, is_cli, is_gateway, is_ask
 
 
-def _coordinator_relay(command: str, description: str, pattern_key: str) -> Optional[dict]:
+def _coordinator_relay(command: str, description: str, pattern_keys: list[str]) -> Optional[dict]:
     """LOCAL COMMIT (desktop): a kanban worker asks the coordinator session
     (``approvals.kanban_mode: coordinator``) instead of resolving from
-    ``single_query_mode``; None when the relay is not active."""
+    ``single_query_mode``; None when the relay is not active. ``pattern_keys`` is every finding
+    the command tripped (the same list ``check_all_command_guards`` gathers via
+    ``_command_findings`` — the verb match plus every content-level rule), so the request this
+    relays and the log line it leaves both name all of them, not just the first: a coordinator
+    answer recorded against the verb alone could otherwise be misread later as covering a
+    content-level finding (credential upload, invisible Unicode) riding in the same command that
+    the coordinator never actually saw named."""
     from tools import approval_kanban as _ak
     if not _ak.coordinator_relay_active():
         return None
+    pattern_key = pattern_keys[0]
+    recorded_keys = ", ".join(pattern_keys)
     decision, note = _ak.coordinator_decision(
-        command=command, description=description, pattern_key=pattern_key)
+        command=command, description=description, pattern_key=recorded_keys)
     if decision == "approve":
         logger.warning("approval (pattern: %s): %s — approved by the coordinator%s.",
-                       pattern_key, description, f" ({note})" if note else "")
+                       recorded_keys, description, f" ({note})" if note else "")
         return _approved()
     why = ("the coordinator denied it" + (f": {note}" if note else "")) if decision == "deny" \
         else "the coordinator did not answer in time"
@@ -1151,7 +1159,7 @@ def _run_approval_gate(
     approval_callback, is_cli, is_gateway, is_ask = _presence(approval_callback)
     if not is_cli and not is_gateway and not is_ask:
         log_args = (autoapprove_log_prefix, pattern_key, description)
-        relayed = _coordinator_relay(display_target, description, pattern_key)
+        relayed = _coordinator_relay(display_target, description, pattern_keys or [pattern_key])
         if relayed is not None:
             return relayed
         # Every unattended context resolves instantly — never a pending approval nobody can answer.
@@ -1396,10 +1404,16 @@ def check_all_command_guards(command: str, env_type: str,
     if not is_cli and not is_gateway and not is_ask:
         from tools import approval_kanban as _ak
         if _ak.coordinator_relay_active():
-            is_dangerous, pattern_key, description = detect_dangerous_command(command)
-            if not is_dangerous or is_approved(get_current_session_key(), pattern_key):
+            session_key = get_current_session_key()
+            # Same finding set the unattended path below uses (_command_findings's verb match
+            # plus every content-level rule, checked key by key with _unapproved_findings): a
+            # prior approval of the verb name alone must not wave through a credential upload
+            # or other content-level finding riding in the same command.
+            pending = _unapproved_findings(command, lambda key: is_approved(session_key, key))
+            if pending is None:
                 return _approved()
-            relayed = _coordinator_relay(command, with_purpose(description), pattern_key)
+            keys, description = pending
+            relayed = _coordinator_relay(command, with_purpose(description), keys)
             if relayed is not None:
                 return relayed
         for ctx in _unattended_contexts():
