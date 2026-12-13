@@ -268,10 +268,12 @@ def test_valid_gaps_leaves_a_normal_ledger_unchanged_and_silent(caplog):
 
 
 def test_prune_still_deletes_idle_entries_despite_a_hostile_downtime_ledger(tmp_path, caplog):
-    """A ledger with one 10-year gap, one future-dated gap, and 5,000 entries must not hold
-    the cutoff back indefinitely: a 90-day-idle entry (older than the keep window plus the
-    idle window) is still pruned, and the pass logs a warning instead of silently trusting
-    the file. Red on any bound removed: the cutoff never recovers and nothing is deleted."""
+    """A ledger with one 10-year gap (ending an hour ago), one future-dated gap, and 5,000
+    entries must not hold the cutoff back indefinitely: a 90-day-idle entry (older than the
+    keep window plus the idle window) is still pruned, and the pass logs a warning instead of
+    silently trusting the file. Red on ``origin/dev``'s module, which bounds a gap only by how
+    recently it ENDED: with this gap ending inside the keep window, dev keeps its full 10-year
+    length, the cutoff is pushed back the whole 10 years, and the idle entry survives."""
     import json
     import logging
 
@@ -285,7 +287,7 @@ def test_prune_still_deletes_idle_entries_despite_a_hostile_downtime_ledger(tmp_
     for path in (idle / "f", idle):
         os.utime(path, (ancient, ancient))
     now = time.time()
-    ten_year_gap = [now - 10 * 365 * 86400, now - 5 * 365 * 86400]
+    ten_year_gap = [now - 10 * 365 * 86400, now - 3600]
     future_gap = [now + 1000, now + 2000]
     junk = [[now - 10 - i, now - 5 - i] for i in range(5000)]
     (scratch / rules.DOWNTIME_LEDGER_NAME).write_text(
@@ -297,6 +299,49 @@ def test_prune_still_deletes_idle_entries_despite_a_hostile_downtime_ledger(tmp_
         assert prune_scratch_dir(scratch) == 1
     assert not idle.exists()
     assert any("downtime ledger dropped" in r.message for r in caplog.records)
+
+
+def test_idle_cutoff_drops_an_expired_gap_silently(tmp_path, caplog):
+    """A gap that simply ended before the keep window is routine history, not tampering: the
+    very next pass drops it from the ledger without a word. Red at 11ee304b4e, which replaced
+    the ledger's end-age expiry with bounds that only catch an over-long, future-dated, or
+    over-counted entry -- an ordinary short gap that just aged out was written back forever."""
+    import json
+    import logging
+
+    import hermes_constants_scratch as rules
+
+    now = 1_000_000_000.0
+    day = 86400.0
+    stale = [now - 91 * day, now - 90 * day]  # an ordinary 1-day gap, long past the window
+    (tmp_path / rules.DOWNTIME_LEDGER_NAME).write_text(
+        json.dumps({"last_alive": now - 60, "gaps": [stale]}), encoding="utf-8")
+    with patch.object(rules, "_host_boot_time", return_value=None), \
+         caplog.at_level(logging.WARNING, logger="hermes_constants_scratch"):
+        rules.idle_cutoff(tmp_path, 24, now=now)
+    out = json.loads((tmp_path / rules.DOWNTIME_LEDGER_NAME).read_text())
+    assert out["gaps"] == []
+    assert not any("downtime ledger dropped" in r.message for r in caplog.records)
+
+
+def test_idle_cutoff_logs_only_one_warning_for_a_big_ledger_plus_a_reboot(tmp_path, caplog):
+    """A large ledger that needs the count cap, plus a boot gap recorded on this same pass,
+    warns once -- not once for the stored gaps and again for the stored gaps plus the new one.
+    Red at 11ee304b4e, which bounds the stored gaps in ``_valid_gaps`` and then bounds the
+    whole list (stored + boot gap) again in ``idle_cutoff``, logging twice."""
+    import json
+    import logging
+
+    import hermes_constants_scratch as rules
+
+    now = 1_000_000_000.0
+    junk = [[now - 10 - i, now - 5 - i] for i in range(5000)]
+    (tmp_path / rules.DOWNTIME_LEDGER_NAME).write_text(
+        json.dumps({"last_alive": now - 120, "gaps": junk}), encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="hermes_constants_scratch"):
+        rules.idle_cutoff(tmp_path, 24, now=now, boot_time=now - 60)
+    warnings = [r.message for r in caplog.records if "downtime ledger dropped" in r.message]
+    assert len(warnings) == 1
 
 
 def test_prune_after_downtime_keeps_work_written_just_before_the_shutdown(tmp_path):
