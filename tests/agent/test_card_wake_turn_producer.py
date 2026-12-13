@@ -51,6 +51,15 @@ def test_notifier_wake_with_no_flag_still_matches_through_the_gated_fallback():
     assert is_trusted_card_wake_turn(WAKE_TEXT, "process_complete", {}) is True
 
 
+def test_client_chosen_hidden_display_kind_does_not_satisfy_the_fallback():
+    """``hidden`` is a client-chosen presentation kind (a TUI/Desktop ``prompt.submit`` can send
+    it on an ordinary off-screen message, ``tui_gateway/methods_prompt.py``), never a machinery
+    kind -- a message a client sent with that display kind must not get the card-wake turn just
+    because it happens to start with the wake prefix."""
+    assert is_trusted_card_wake_turn(WAKE_TEXT, "hidden", None) is False
+    assert is_trusted_card_wake_turn(WAKE_TEXT, "hidden", {}) is False
+
+
 def test_non_wake_text_never_matches():
     assert is_trusted_card_wake_turn("why did we use 40% of the 5 hour usage?", "internal_notification", None) is False
     assert is_trusted_card_wake_turn(None, "internal_notification", None) is False

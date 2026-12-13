@@ -1207,14 +1207,18 @@ def is_trusted_card_wake_turn(
     ``gateway/session_automation.py::automation_card_wake_metadata`` — never derived from the
     message text, which any chat participant controls). The text-prefix match
     (``agent.prompt_caching.is_card_wake_message``) is only a fallback for a wake that carries no
-    flag yet, and only once ``persist_user_display_kind`` already proves the turn is self-injected
-    rather than a plain human message (``gateway/response_filters.py::display_kind_for_event``
-    returns ``None`` for an ordinary chat turn).
+    flag yet, and only once ``persist_user_display_kind`` is one of the closed, self-injected
+    machinery kinds (``gateway/response_filters.py::is_machinery_display_kind`` —
+    ``internal_notification``, ``process_complete``, ``async_delegation_complete``). Any other
+    non-empty display kind is NOT enough, in particular ``hidden``: that is a client-chosen
+    presentation a TUI/Desktop ``prompt.submit`` can set on an ordinary message
+    (``tui_gateway/methods_prompt.py``), not proof the turn is self-injected.
     """
     from agent.prompt_caching import is_card_wake_message
+    from gateway.response_filters import is_machinery_display_kind
     if (persist_user_display_metadata or {}).get("card_wake"):
         return True
-    return bool(persist_user_display_kind) and is_card_wake_message(user_message)
+    return is_machinery_display_kind(persist_user_display_kind) and is_card_wake_message(user_message)
 
 
 def build_turn_context(

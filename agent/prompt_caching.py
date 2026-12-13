@@ -175,9 +175,12 @@ def is_card_wake_message(user_message: Any) -> bool:
 
     This is a TEXT MATCH ONLY: it is not proof of who produced the message, since the prefix is
     just message content and any chat participant can type it. Callers deciding whether to trust
-    the card-wake cache tier / compaction must use this only as a fallback, gated on an
-    already-verified signal that the turn is not a plain human message (see
-    ``agent.turn_context.build_turn_context``, which prefers the notifier's own explicit flag).
+    the card-wake cache tier / compaction must use this only as a fallback, gated on
+    ``persist_user_display_kind`` being one of the closed, self-injected machinery kinds
+    (``gateway.response_filters.is_machinery_display_kind``) — never on any non-empty display
+    kind, since a client-chosen presentation kind such as ``hidden`` proves nothing about who
+    produced the message (see ``agent.turn_context.build_turn_context``, which prefers the
+    notifier's own explicit flag).
     """
     return isinstance(user_message, str) and user_message.lstrip().startswith(CARD_WAKE_PREFIX)
 
