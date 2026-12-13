@@ -146,10 +146,19 @@ def _scan_subtree(path: Path, cutoff: float) -> tuple[str, str | None]:
 # Downtime ledger: time the host was off does not count toward an entry's idle age. Without it a
 # host powered off for a day came back and its first pass deleted every in-flight work tree whose
 # last write was shortly before the shutdown (a paused card's clone, a reviewer's evidence).
+#
+# The ledger is a file inside the very folder this module prunes, so anything that can write an
+# entry there can edit it too: it is read as untrusted input, never as a trusted record, and every
+# bound below exists because of that, not because of how Hermes itself happens to write it.
 DOWNTIME_LEDGER_NAME = ".prune-downtime.json"
 _DOWNTIME_LEDGER_TMP = DOWNTIME_LEDGER_NAME + ".tmp"
 # Gaps that ended this long ago are dropped from the ledger; no window reaches back that far.
+# Also the cap on a single gap's length and on the total a whole ledger may push a cutoff back
+# by: no gap, and no sum of gaps, may claim more downtime than this.
 _DOWNTIME_KEEP_SECONDS = 60 * 86400
+# Gap entries past this count are dropped, newest (by end time) kept first: an unbounded list
+# is an unbounded sort on every single prune pass.
+_DOWNTIME_MAX_GAPS = 500
 
 
 def _host_boot_time() -> float | None:
@@ -179,7 +188,39 @@ def _write_downtime_ledger(root: Path, data: dict) -> None:
         logger.debug("scratch prune: could not write the downtime ledger in %s: %s", root, exc)
 
 
-def _valid_gaps(raw) -> list[tuple[float, float]]:
+def _bound_gaps(gaps: list[tuple[float, float]], now: float) -> list[tuple[float, float]]:
+    """Enforce the ledger's bounds on an already-parsed gap list, in two tiers. First, silently:
+    a gap that simply ended before ``_DOWNTIME_KEEP_SECONDS`` ago is routine history (every
+    ledger's gaps age out of the window eventually) and is dropped with no warning, ahead of
+    the count cap so expired entries never occupy a slot a legitimate one could use. Second,
+    with a warning: anything longer than ``_DOWNTIME_KEEP_SECONDS``, anything that starts in
+    the future, and anything past the ``_DOWNTIME_MAX_GAPS`` cap (newest end time kept) is a
+    sign of a tampered ledger, logged once naming how many and why. A ledger with nothing
+    wrong in it -- expired entries aside -- stays silent."""
+    total = len(gaps)
+    kept = [g for g in gaps if g[1] - g[0] <= _DOWNTIME_KEEP_SECONDS and g[0] <= now]
+    suspicious_dropped = total - len(kept)
+    # Silent, routine expiry -- ahead of the count cap, never counted in the warning.
+    kept = [g for g in kept if g[1] >= now - _DOWNTIME_KEEP_SECONDS]
+    if len(kept) > _DOWNTIME_MAX_GAPS:
+        before_cap = len(kept)
+        kept = sorted(kept, key=lambda g: g[1], reverse=True)[:_DOWNTIME_MAX_GAPS]
+        suspicious_dropped += before_cap - len(kept)
+    if suspicious_dropped:
+        logger.warning(
+            "scratch prune: downtime ledger dropped %d of %d gap entry(ies) -- longer than "
+            "the keep window, future-dated, or past the %d-entry cap; the ledger is treated "
+            "as untrusted input",
+            suspicious_dropped, total, _DOWNTIME_MAX_GAPS,
+        )
+    return kept
+
+
+def _parse_gaps(raw) -> list[tuple[float, float]]:
+    """Parse raw ledger ``gaps`` entries into ``(start, end)`` pairs with no bounds applied:
+    malformed or non-positive-width entries are dropped, nothing else. Bounding -- and any
+    warning it logs -- is the caller's job, once, after every gap for this pass (including a
+    freshly recorded boot gap) is assembled, so one pass never logs the warning twice."""
     gaps = []
     for item in raw if isinstance(raw, list) else []:
         try:
@@ -191,12 +232,22 @@ def _valid_gaps(raw) -> list[tuple[float, float]]:
     return gaps
 
 
+def _valid_gaps(raw, now: float) -> list[tuple[float, float]]:
+    """Parse and bound raw ledger gaps in one call, for a caller with nothing else to merge in
+    before bounding."""
+    return _bound_gaps(_parse_gaps(raw), now)
+
+
 def uptime_cutoff(max_idle_hours: float, now: float, gaps: list[tuple[float, float]]) -> float:
     """The mtime before which an entry is idle: *max_idle_hours* of host UPTIME before *now*.
     Walks back from *now*; every recorded downtime gap it meets pushes the cutoff back by
-    the gap's length, so hours the host was off never age an entry."""
+    the gap's length, so hours the host was off never age an entry. The total pushed back for
+    downtime is itself capped at ``_DOWNTIME_KEEP_SECONDS`` -- the same window a single gap is
+    bounded to -- so a ledger carrying any number of individually-legal gaps still cannot hold
+    the cutoff back past that window."""
     remaining = max_idle_hours * 3600
     t = now
+    pushback_left = _DOWNTIME_KEEP_SECONDS
     for start, end in sorted(gaps, key=lambda g: g[1], reverse=True):
         if start >= t:
             continue
@@ -204,6 +255,11 @@ def uptime_cutoff(max_idle_hours: float, now: float, gaps: list[tuple[float, flo
         if t - end >= remaining:
             break
         remaining -= t - end
+        gap_width = end - start
+        if gap_width > pushback_left:
+            t = end - pushback_left
+            break
+        pushback_left -= gap_width
         t = start
     return t - remaining
 
@@ -220,7 +276,7 @@ def idle_cutoff(root: Path, max_idle_hours: float, now: float | None = None,
     now = time.time() if now is None else now
     boot = _host_boot_time() if boot_time is None else boot_time
     data = _read_downtime_ledger(root)
-    gaps = _valid_gaps(data.get("gaps"))
+    gaps = _parse_gaps(data.get("gaps"))
     raw_alive = data.get("last_alive")
     try:
         last_alive = float(raw_alive) if raw_alive is not None else None
@@ -228,7 +284,9 @@ def idle_cutoff(root: Path, max_idle_hours: float, now: float | None = None,
         last_alive = None
     if last_alive is not None and boot is not None and last_alive < boot <= now:
         gaps.append((last_alive, boot))
-    gaps = [g for g in gaps if g[1] >= now - _DOWNTIME_KEEP_SECONDS and g[0] < now]
+    # Bound once, after the boot gap (if any) is folded in: bounding the stored gaps and then
+    # the combined list would warn twice for one pass.
+    gaps = _bound_gaps(gaps, now)
     _write_downtime_ledger(root, {"last_alive": now, "gaps": [list(g) for g in gaps]})
     return uptime_cutoff(max_idle_hours, now, gaps)
 
