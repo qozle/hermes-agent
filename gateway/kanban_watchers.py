@@ -33,6 +33,35 @@ from gateway.kanban_watchers_dispatcher import (
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 _VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp"}
+_ARTIFACT_POLICIES = ("all", "media", "none")
+
+
+def _kanban_artifact_policy(config: Optional[dict] = None) -> str:
+    """LOCAL COMMIT: ``kanban.notify_artifacts`` — which files a card's completion or hand-off
+    ping uploads to the subscriber's chat. ``all`` (default, upstream behaviour): every declared
+    artifact and every existing file the summary names. ``media``: pictures, video and audio only;
+    logs, notes, scripts and diffs stay on the box. ``none`` (or ``false``): nothing. An unknown
+    value uploads nothing, so a typo never widens what leaves the box. Read from the subscriber
+    profile's config: the notifier delivers inside that profile's scope."""
+    if config is None:
+        try:
+            from hermes_cli.config import load_config_readonly
+            config = load_config_readonly() or {}
+        except Exception:
+            config = {}
+    kanban_cfg = config.get("kanban") if isinstance(config, dict) else None
+    raw = kanban_cfg.get("notify_artifacts", "all") if isinstance(kanban_cfg, dict) else "all"
+    if raw is None:
+        return "all"
+    if isinstance(raw, bool):
+        return "all" if raw else "none"
+    value = str(raw).strip().lower()
+    if value in _ARTIFACT_POLICIES:
+        return value
+    logger.warning("kanban.notify_artifacts=%r is not one of %s; uploading nothing", raw, "/".join(_ARTIFACT_POLICIES))
+    return "none"
+
+
 _GC_INTERVAL_SECONDS = 3600.0
 _HEALTH_WINDOW = 6
 
@@ -156,7 +185,12 @@ class GatewayKanbanWatchersMixin:
         ``event_payload['summary']``, then ``task.result`` (legacy). Paths are
         deduplicated, missing files are skipped (may be mentioned for
         reference only), and upload errors are logged, never raised.
+        ``kanban.notify_artifacts`` (``_kanban_artifact_policy``) narrows the set
+        to media or to nothing.
         """
+        policy = _kanban_artifact_policy()
+        if policy == "none":
+            return
         raw_paths: list[str] = []
         prose_paths: list[str] = []
         if isinstance(event_payload, dict):
@@ -178,6 +212,13 @@ class GatewayKanbanWatchersMixin:
             expanded = os.path.expanduser(path) if path else ""
             if expanded and expanded not in candidates and os.path.isfile(expanded):
                 candidates.append(expanded)
+        if policy == "media":
+            from gateway.platforms.base import _AUDIO_EXTS
+            media_exts = _IMAGE_EXTS | _VIDEO_EXTS | set(_AUDIO_EXTS)
+            kept = [p for p in candidates if Path(p).suffix.lower() in media_exts]
+            if len(kept) != len(candidates):
+                logger.debug("kanban notifier: notify_artifacts=media kept %d of %d files", len(kept), len(candidates))
+            candidates = kept
         if not candidates:
             return
 
