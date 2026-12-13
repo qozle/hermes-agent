@@ -202,6 +202,37 @@ def list_session_admissions(db, *, session_id: str, pending_only: bool = True) -
 
 _ANY_HEAD = object()
 
+# LOCAL COMMIT: producer wakes (``session_automation.admit_route_wake``) the agent runs on its own
+# initiative. Their request id is ``json.dumps([producer, route, uuid])``. Process completions,
+# heartbeats and cron-owner runs are not in this set and keep their FIFO place: a person asking
+# about a finished process should see its result first.
+_DEFERRED_PRODUCERS = ('kanban-wake', 'loop-tick', 'goal-continuation', 'cron')
+
+
+def deferred_wake(row) -> bool:
+    """LOCAL COMMIT: a queued producer wake that yields to any queued input a person sent."""
+    if not str(row['principal_id'] or '').startswith('automation:'):
+        return False
+    request_id = str(row['request_id'] or '')
+    return any(request_id.startswith(f'["{producer}",') for producer in _DEFERRED_PRODUCERS)
+
+
+def queued_head(rows):
+    """LOCAL COMMIT: the queued admission the next claim takes, from rows in ``seq`` order: the
+    oldest row that is not a producer wake, else the oldest wake. A message typed while a backlog
+    of card notices waits runs next instead of behind every notice (a voice note waited 40 minutes
+    behind about twenty notices). Must match ``claim_session_input``'s query (``_HEAD_SQL``)."""
+    queued = [row for row in rows if row['status'] == 'queued']
+    return next((row for row in queued if not deferred_wake(row)), queued[0] if queued else None)
+
+
+# ``queued_head`` in SQL: producer wakes sort after every other queued row, each group by seq.
+# ``[`` and ``-`` are literal in LIKE, and no producer name holds ``_`` or ``%``.
+_DEFERRED_SQL = ("(principal_id LIKE 'automation:%' AND ("
+                 + " OR ".join(f"request_id LIKE '[\"{producer}\",%'" for producer in _DEFERRED_PRODUCERS) + "))")
+_HEAD_SQL = ("SELECT * FROM session_admissions WHERE target_session_id=? AND status='queued' "
+             f"ORDER BY {_DEFERRED_SQL}, seq LIMIT 1")
+
 
 def claim_session_input(db, *, epoch: int, session_id: str, _guard=None, head=_ANY_HEAD) -> dict | bool | None:
     """Claim the FIFO head. ``_guard(conn)`` (owner admission gate) raises to refuse inside the
@@ -223,7 +254,7 @@ def claim_session_input(db, *, epoch: int, session_id: str, _guard=None, head=_A
             raise RuntimeStoreError('unknown_execution')
         if blocked or workers:
             return None
-        row = conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? AND status='queued' ORDER BY seq LIMIT 1", (session_id,)).fetchone()
+        row = conn.execute(_HEAD_SQL, (session_id,)).fetchone()
         if head is not _ANY_HEAD and (row['admission_id'] if row is not None else None) != head:
             return False
         if row is None:
