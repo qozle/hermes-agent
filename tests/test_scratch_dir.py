@@ -183,6 +183,122 @@ def test_uptime_cutoff_skips_the_hours_the_host_was_off():
     assert uptime_cutoff(24, now, [off, old]) == now - (24 + 31.5) * hour
 
 
+def test_uptime_cutoff_caps_total_pushback_at_the_keep_window():
+    """No sum of individually-legal gaps may push the cutoff back further than
+    ``_DOWNTIME_KEEP_SECONDS``: a chain of 20 contiguous 10-day gaps (200 days of claimed
+    downtime, well past the 60-day keep window) only ever buys 60 days of pushback. Red
+    against the pre-fix walk, which has no total cap and would push the cutoff back the
+    full 200 days."""
+    from hermes_constants_scratch import _DOWNTIME_KEEP_SECONDS, uptime_cutoff
+
+    now, day = 1_000_000_000.0, 86400.0
+    gap_len = 10 * day
+    gaps = [(now - (i + 1) * gap_len, now - i * gap_len) for i in range(20)]
+    cutoff = uptime_cutoff(24, now, gaps)
+    assert cutoff == now - (24 * 3600 + _DOWNTIME_KEEP_SECONDS)
+
+
+def test_valid_gaps_drops_a_gap_longer_than_the_keep_window(caplog):
+    """A single gap may not claim more downtime than the keep window, however the ledger got
+    that way. Red against a bound-free ``_valid_gaps``, which let the gap through and the
+    cutoff never recovers from one bogus multi-year entry."""
+    import logging
+
+    from hermes_constants_scratch import _DOWNTIME_KEEP_SECONDS, _valid_gaps
+
+    now = 1_000_000_000.0
+    too_long = [now - 10 * 365 * 86400, now - 5 * 365 * 86400]  # 5 years, way past the window
+    with caplog.at_level(logging.WARNING, logger="hermes_constants_scratch"):
+        kept = _valid_gaps([too_long], now)
+    assert kept == []
+    assert any("downtime ledger dropped 1 of 1" in r.message for r in caplog.records)
+    # A gap right at the boundary is still legal.
+    boundary = [now - _DOWNTIME_KEEP_SECONDS, now]
+    assert _valid_gaps([boundary], now) == [(boundary[0], boundary[1])]
+
+
+def test_valid_gaps_drops_a_future_dated_gap(caplog):
+    """A gap that starts after *now* is nonsense a ledger should never hold; dropping it, not
+    trusting it, is what keeps a forged future entry from parking the cutoff ahead of real
+    time. Red against a start check removed."""
+    import logging
+
+    from hermes_constants_scratch import _valid_gaps
+
+    now = 1_000_000_000.0
+    future = [now + 1000.0, now + 2000.0]
+    with caplog.at_level(logging.WARNING, logger="hermes_constants_scratch"):
+        kept = _valid_gaps([future], now)
+    assert kept == []
+    assert any("downtime ledger dropped 1 of 1" in r.message for r in caplog.records)
+
+
+def test_valid_gaps_caps_entry_count_keeping_the_newest(caplog):
+    """A ledger with more than ``_DOWNTIME_MAX_GAPS`` legal-looking entries is still bounded:
+    only the newest (by end time) survive, and an unbounded list never reaches the sort or
+    the walk in ``uptime_cutoff``. Red against the cap removed: 600 entries all survive."""
+    import logging
+
+    from hermes_constants_scratch import _DOWNTIME_MAX_GAPS, _valid_gaps
+
+    now = 1_000_000_000.0
+    raw = [[now - 20 - i, now - 10 - i] for i in range(600)]  # ends: now-10 (newest) .. now-609
+    with caplog.at_level(logging.WARNING, logger="hermes_constants_scratch"):
+        kept = _valid_gaps(raw, now)
+    assert len(kept) == _DOWNTIME_MAX_GAPS
+    assert max(g[1] for g in kept) == now - 10  # the newest entry survived
+    assert min(g[1] for g in kept) == now - 10 - (_DOWNTIME_MAX_GAPS - 1)  # exactly the top 500
+    assert any(f"downtime ledger dropped {600 - _DOWNTIME_MAX_GAPS} of 600" in r.message
+               for r in caplog.records)
+
+
+def test_valid_gaps_leaves_a_normal_ledger_unchanged_and_silent(caplog):
+    """A small, well-formed ledger passes through untouched and logs nothing: the bounds exist
+    for junk and hostile input, not for ordinary operation."""
+    import logging
+
+    from hermes_constants_scratch import _valid_gaps
+
+    now = 1_000_000_000.0
+    raw = [[now - 3 * 3600, now - 1 * 3600], [now - 50 * 3600, now - 40 * 3600]]
+    with caplog.at_level(logging.WARNING, logger="hermes_constants_scratch"):
+        kept = _valid_gaps(raw, now)
+    assert kept == [(raw[0][0], raw[0][1]), (raw[1][0], raw[1][1])]
+    assert not any("downtime ledger dropped" in r.message for r in caplog.records)
+
+
+def test_prune_still_deletes_idle_entries_despite_a_hostile_downtime_ledger(tmp_path, caplog):
+    """A ledger with one 10-year gap, one future-dated gap, and 5,000 entries must not hold
+    the cutoff back indefinitely: a 90-day-idle entry (older than the keep window plus the
+    idle window) is still pruned, and the pass logs a warning instead of silently trusting
+    the file. Red on any bound removed: the cutoff never recovers and nothing is deleted."""
+    import json
+    import logging
+
+    import hermes_constants_scratch as rules
+
+    scratch = get_scratch_dir(tmp_path, prune=False)
+    idle = scratch / "idle-lane"
+    idle.mkdir()
+    (idle / "f").write_text("x", encoding="utf-8")
+    ancient = time.time() - 90 * 24 * 3600
+    for path in (idle / "f", idle):
+        os.utime(path, (ancient, ancient))
+    now = time.time()
+    ten_year_gap = [now - 10 * 365 * 86400, now - 5 * 365 * 86400]
+    future_gap = [now + 1000, now + 2000]
+    junk = [[now - 10 - i, now - 5 - i] for i in range(5000)]
+    (scratch / rules.DOWNTIME_LEDGER_NAME).write_text(
+        json.dumps({"last_alive": now - 3600, "gaps": [ten_year_gap, future_gap, *junk]}),
+        encoding="utf-8",
+    )
+    with patch.object(rules, "_host_boot_time", return_value=None), \
+         caplog.at_level(logging.WARNING, logger="hermes_constants_scratch"):
+        assert prune_scratch_dir(scratch) == 1
+    assert not idle.exists()
+    assert any("downtime ledger dropped" in r.message for r in caplog.records)
+
+
 def test_prune_after_downtime_keeps_work_written_just_before_the_shutdown(tmp_path):
     """A host that was off longer than the idle window must not come back and delete the work
     trees written shortly before it went down: the first pass after the boot records the gap
