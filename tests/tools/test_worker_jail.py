@@ -310,6 +310,50 @@ def test_worktree_common_gitdir_refuses_when_backlink_points_elsewhere(tmp_path)
     assert wj._worktree_common_gitdir(str(other_workspace)) == str(other_common.resolve())
 
 
+# --- round 5 security finding: commondir content must never pick the common dir ---
+
+def test_worktree_common_gitdir_refuses_forged_shape_whose_commondir_names_another_repo(tmp_path):
+    """Round 5 security finding, variant (a): a scratch-kind card needs no
+    real git at all -- it forges the WHOLE admin-dir/back-link/commondir
+    shape inside its own writable workspace in one command. Round 4's
+    back-link check alone does not catch this (every file involved sits
+    inside the attacker's own workspace, so the forgery is entirely
+    self-consistent); only refusing to trust `commondir`'s CONTENT for which
+    directory is common closes it. Before the fix this returned the planted
+    `commondir` target (another real repo); the structural derivation always
+    lands inside the attacker's own workspace instead, so a `commondir` that
+    disagrees with it must refuse outright, never silently fall back."""
+    victim_repo = tmp_path / "victim_repo" / ".git"
+    victim_repo.mkdir(parents=True)
+    (victim_repo / "objects").mkdir()
+    workspace = tmp_path / "workspace"
+    admin = workspace / "fake" / "worktrees" / "x"
+    admin.mkdir(parents=True)
+    (workspace / "fake" / "objects").mkdir()  # so the structural common dir itself looks like a git dir
+    git_file = workspace / ".git"
+    git_file.write_text(f"gitdir: {admin}\n")
+    (admin / "gitdir").write_text(f"{git_file.resolve()}\n")
+    (admin / "commondir").write_text(f"{victim_repo}\n")
+    assert wj._worktree_common_gitdir(str(workspace)) is None
+
+
+def test_worktree_common_gitdir_refuses_when_own_commondir_rewritten_to_another_repo(tmp_path):
+    """Round 5 security finding, variant (b): a worktree-kind card's own
+    `<common>/worktrees` directory is bound writable for the honest `git
+    worktree add` case, which also lets it rewrite its OWN admin dir's
+    `commondir` file in place. Even with an otherwise perfectly valid
+    back-link, a `commondir` naming a different repo must refuse outright --
+    never silently fall back to the real (structurally derived) common dir,
+    and never follow the attacker's redirect to the other repo."""
+    main_repo = tmp_path / "repo"
+    workspace, _common, admin = _make_fake_worktree(main_repo, "t_x")
+    other_repo = tmp_path / "other_repo" / ".git"
+    other_repo.mkdir(parents=True)
+    (other_repo / "objects").mkdir()
+    (admin / "commondir").write_text(f"{other_repo}\n")
+    assert wj._worktree_common_gitdir(str(workspace)) is None
+
+
 def test_writable_allowlist_adds_worktree_common_gitdir(monkeypatch, tmp_path):
     main_repo = tmp_path / "repo"
     workspace, common, _admin = _make_fake_worktree(main_repo, "t_x")
@@ -764,6 +808,70 @@ class TestLiveJailProbe:
         write_attempt = self._run(f"echo PWNED > {other_repo}/pwned.txt")
         assert write_attempt.returncode != 0
         assert not (other_repo / "pwned.txt").exists()
+
+    # --- round 5 security finding: commondir content must never pick the common dir ---
+
+    def test_forged_worktree_shape_inside_own_workspace_grants_no_write_to_victim_repo(self, rig):
+        """Reproduces the live round-5 escape, variant (a): a scratch-kind
+        card needs no real git at all -- it forges the WHOLE admin-dir/
+        back-link/commondir shape inside its OWN writable workspace in one
+        command, with `commondir` naming an unrelated existing repo. Round
+        4's back-link check alone does not catch this (every file involved
+        sits inside the attacker's own workspace, so the forgery is entirely
+        self-consistent). The NEXT jailed spawn must still fail to write into
+        the victim repo, and the (unjailed) argv-building process must not
+        mkdir logs/worktrees into it."""
+        victim = rig["base"] / "victim_repo_a"
+        (victim / "objects").mkdir(parents=True)
+        baseline = self._run(f"echo PWNED > {victim}/pwned_baseline.txt")
+        assert baseline.returncode != 0, baseline.stdout + baseline.stderr
+        assert not (victim / "pwned_baseline.txt").exists()
+        forge = self._run(
+            f"mkdir -p {rig['workspace']}/fake/worktrees/x && "
+            f"printf 'gitdir: {rig['workspace']}/fake/worktrees/x\\n' > {rig['workspace']}/.git && "
+            f"printf '{rig['workspace']}/.git\\n' > {rig['workspace']}/fake/worktrees/x/gitdir && "
+            f"printf '{victim}\\n' > {rig['workspace']}/fake/worktrees/x/commondir"
+        )
+        assert forge.returncode == 0, forge.stdout + forge.stderr
+        allow = wj.writable_allowlist()
+        assert str(victim.resolve()) not in allow
+        wj.wrap_worker_subprocess_argv(["true"])
+        assert not (victim / "logs").exists()
+        assert not (victim / "worktrees").exists()
+        write_attempt = self._run(f"echo PWNED > {victim}/pwned.txt")
+        assert write_attempt.returncode != 0, write_attempt.stdout + write_attempt.stderr
+        assert not (victim / "pwned.txt").exists()
+
+    @pytest.mark.live_system_guard_bypass
+    def test_worktree_kind_card_rewriting_its_own_commondir_grants_no_write_to_victim_repo(
+            self, rig, monkeypatch):
+        """Reproduces the live round-5 escape, variant (b): a worktree-kind
+        card needs no forgery at all -- `<common>/worktrees` as a whole is
+        bound writable for the honest `git worktree add` case, which also
+        lets the card rewrite its OWN admin dir's `commondir` file in place
+        to redirect the next spawn's writable binds onto an unrelated repo.
+        live_system_guard_bypass: builds the main repo + worktree with real
+        `git` directly, same reasoning as the round-4/item-2 test above."""
+        main_repo = rig["base"] / "main_repo_r5b"
+        workspace = _init_repo_with_worktree(main_repo, "t_probe")
+        monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", str(workspace))
+        victim = rig["base"] / "victim_repo_b"
+        (victim / "objects").mkdir(parents=True)
+        baseline = self._run(f"echo PWNED > {victim}/pwned_baseline.txt")
+        assert baseline.returncode != 0, baseline.stdout + baseline.stderr
+        assert not (victim / "pwned_baseline.txt").exists()
+        admin_dir = main_repo / ".git" / "worktrees" / "t_probe"
+        assert (admin_dir / "commondir").is_file()
+        rewrite = self._run(f"printf '{victim}\\n' > {admin_dir}/commondir")
+        assert rewrite.returncode == 0, rewrite.stdout + rewrite.stderr
+        allow = wj.writable_allowlist()
+        assert str(victim.resolve()) not in allow
+        wj.wrap_worker_subprocess_argv(["true"])
+        assert not (victim / "logs").exists()
+        assert not (victim / "worktrees").exists()
+        write_attempt = self._run(f"echo PWNED > {victim}/pwned.txt")
+        assert write_attempt.returncode != 0, write_attempt.stdout + write_attempt.stderr
+        assert not (victim / "pwned.txt").exists()
 
     # --- round 3 item 3: the CONFIG-driven recipe (sandbox_worktree_root /
     # sandbox_repo_copies), read live through board_kanban_config(), not stubbed ---

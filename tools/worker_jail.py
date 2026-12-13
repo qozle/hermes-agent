@@ -175,9 +175,12 @@ def _worktree_common_gitdir(workspace: str) -> Optional[str]:
     ``<repo>/.worktrees/<task-id>``), return the resolved common git dir (the
     main repo's real ``.git``), so a jailed ``git commit`` inside the worktree
     can write HEAD/index/logs (in the per-worktree admin dir nested under it)
-    and refs/objects (in the common dir itself). Read from the worktree's own
-    ``.git`` file and its ``commondir`` — never guessed, since repo layout
-    varies per install. Returns None for a plain (non-worktree) checkout.
+    and refs/objects (in the common dir itself). The admin dir is read from the
+    worktree's own ``.git`` file, but the common dir itself is derived
+    STRUCTURALLY (``<common>/worktrees/<name>`` is the one shape a real
+    ``git worktree add`` ever creates) — never trusted from file CONTENT a
+    jailed command could have planted. Returns None for a plain (non-worktree)
+    checkout.
 
     Round 4 security finding 1: the FORWARD link alone (what this function used
     to trust) is exactly what a jailed command controls — ``workspace/.git`` is
@@ -198,6 +201,20 @@ def _worktree_common_gitdir(workspace: str) -> Optional[str]:
     box (which does have ``objects/``, passing a bare ``_looks_like_git_dir``
     check) is refused unless its own worktree admin dir genuinely links back to
     this workspace.
+
+    Round 5 security finding: the round-4 fix still read the common dir out of
+    the admin dir's OWN ``commondir`` FILE — content a jailed command controls
+    either way: a scratch-kind card can forge the whole admin-dir/back-link/
+    commondir shape inside its own writable workspace in one command, and a
+    worktree-kind card can rewrite its OWN admin dir's ``commondir`` in place
+    (``<common>/worktrees`` as a whole is bound writable for the real `git
+    worktree add` case). Either forgery redirected the writable
+    objects/refs/logs/worktrees binds onto an arbitrary existing git repo on
+    the box. The common dir is now taken from the *validated* worktree shape
+    itself (``gitdir.parent.parent`` — the admin dir is already proven above to
+    be ``<common>/worktrees/<name>``) and ``commondir`` is read back only as a
+    CROSS-CHECK that can REFUSE (missing, unreadable, or naming anything else)
+    — never one that can pick the directory.
     """
     git_file = Path(workspace) / ".git"
     try:
@@ -240,14 +257,30 @@ def _worktree_common_gitdir(workspace: str) -> Optional[str]:
         return None
     if back_path != workspace_git_file:
         return None
+    # The common dir is derived STRUCTURALLY from the already-validated
+    # worktree shape (`gitdir` is proven above to be `<common>/worktrees/
+    # <name>`, so its grandparent IS the common dir) — never read out of the
+    # admin dir's `commondir` FILE, which a jailed command controls either
+    # way (round 5 security finding: forged whole inside its own workspace,
+    # or rewritten in place for a real worktree whose `<common>/worktrees` is
+    # bound writable). `commondir` is read back only as a CROSS-CHECK that
+    # can REFUSE — missing, unreadable, or naming anything else — never one
+    # that can pick the directory.
+    common = gitdir.parent.parent
+    try:
+        common = common.resolve()
+    except OSError:
+        return None
+    if not common.is_dir() or not _looks_like_git_dir(common):
+        return None
     commondir_file = gitdir / "commondir"
     try:
         if not commondir_file.is_file():
             return None
-        common = (gitdir / commondir_file.read_text(encoding="utf-8").strip()).resolve()
+        declared_common = (gitdir / commondir_file.read_text(encoding="utf-8").strip()).resolve()
     except OSError:
         return None
-    if not common.is_dir() or not _looks_like_git_dir(common):
+    if declared_common != common:
         return None
     return str(common)
 
