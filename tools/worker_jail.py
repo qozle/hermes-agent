@@ -16,7 +16,7 @@ objects/refs/logs/worktrees (never its config/hooks — see
 extra list).
 
 Gated by ``kanban.sandbox_workers`` (default True) and the ``HERMES_KANBAN_NO_SANDBOX=1``
-escape hatch — the same names ``hermes_cli.kanban_db_dispatch._sandbox_worker_argv``
+escape hatch — the same names ``hermes_cli.kanban_worker_sandbox_argv._sandbox_worker_argv``
 already uses for the receipt-poller wrapper, so one switch covers both jails.
 
 A read-only root bind does not stop a jailed command from CONNECTING to a socket
