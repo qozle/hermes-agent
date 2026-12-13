@@ -293,6 +293,7 @@ class TestWorkerSpawnEnv:
             return FakeProc()
 
         monkeypatch.setattr(subprocess, "Popen", fake_popen)
+        monkeypatch.setattr(kbd, "_sandbox_worker_argv", lambda c: c)
         kb.create_board("spawntest")
 
         task = kb.Task(

@@ -56,6 +56,7 @@ def _spawn_env_for_profile_b(monkeypatch, tmp_path):
         raise _StopSpawn
 
     monkeypatch.setattr(process_registry, "systemd_user_bus_env", _capture)
+    monkeypatch.setattr(kanban_db_dispatch, "_sandbox_worker_argv", lambda c: c)
 
     task = Task(
         id="t1", title="t", body=None, assignee="b", status="claimed", priority=0,
@@ -95,6 +96,7 @@ def test_launch_profiles_own_worker_keeps_its_credentials(tmp_path, monkeypatch)
         raise _StopSpawn
 
     monkeypatch.setattr(process_registry, "systemd_user_bus_env", _capture)
+    monkeypatch.setattr(kanban_db_dispatch, "_sandbox_worker_argv", lambda c: c)
     task = Task(
         id="t1", title="t", body=None, assignee="default", status="claimed", priority=0,
         created_by=None, created_at=0, started_at=None, completed_at=None,
