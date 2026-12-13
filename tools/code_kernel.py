@@ -594,9 +594,23 @@ def _spawn(kernel: SessionKernel, *, child_python: str, child_cwd: str,
     # and hands that group to the owner-death supervisor: the whole group dies the moment this
     # process dies, by any cause. A kernel-only death pipe let a cell's subprocesses outlive the host.
     from hermes_cli.process_identity import spawn_owned
+    from tools.worker_jail import WorkerJailUnavailable, wrap_worker_subprocess_argv
+    kernel_argv = [child_python, os.path.join(kernel.tmpdir, "hermes_kernel_runner.py")]
+    try:
+        # The kernel's own staging dir is a fresh tempfile.mkdtemp() — under TMPDIR
+        # when one is set (the per-card temp dir, already in the default allow-list),
+        # but an extra explicit grant covers the case where it isn't: without this
+        # the kernel's own runner script and startup files land outside every
+        # allow-listed path and the jailed kernel cannot even read its own code.
+        kernel_argv = wrap_worker_subprocess_argv(kernel_argv, extra_writable=[kernel.tmpdir])
+    except WorkerJailUnavailable as exc:
+        raise RuntimeError(
+            f"execute_code refused: the dispatcher worker sandbox is required but "
+            f"unavailable ({exc}); set kanban.sandbox_workers: false or "
+            f"HERMES_KANBAN_NO_SANDBOX=1 to run unjailed instead") from exc
     try:
         kernel.proc = spawn_owned(
-            [child_python, os.path.join(kernel.tmpdir, "hermes_kernel_runner.py")], purpose="code-kernel",
+            kernel_argv, purpose="code-kernel",
             # Strict mode passes an empty cwd: the kernel's staging dir plays the per-call tmpdir's role.
             cwd=child_cwd or kernel.tmpdir, env=child_env,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.PIPE,
