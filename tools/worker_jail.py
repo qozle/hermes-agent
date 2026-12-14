@@ -79,13 +79,15 @@ plain reach of a ``cat``, and ``_ssh_auth_sock_bind`` deliberately binds
 ``SSH_AUTH_SOCK`` back in (the one legitimate socket a jailed git/ssh
 command needs). Whether a dispatcher-owned worker may reach this host over
 ssh at all is a separate POLICY question this file does not try to settle —
-the dispatcher's own card-running convention (``~/bin/dm-run`` and similar)
-runs scripts on this exact box, so a blanket refusal of the loopback host
-would break a sanctioned path, not just an attack one. What this paragraph
-promises instead: the jail documented here bounds the FILESYSTEM WRITES of
-the process it directly wraps, never the reads of that process, and never
-anything a second process — started by the first, on this host or any
-other — goes on to do.
+operators run card commands on this same host over ssh, so refusing the
+local host would break a sanctioned path, not just an attack one. What this
+paragraph promises instead: it bounds the FILESYSTEM WRITES of the wrapped
+command and every process it forks locally; it hides only the listed paths
+(the private ``/tmp``/``/var/tmp``/``/run/user/<uid>`` tmpfs, hidden path
+sockets, replaced X cookies) from READS, and everything else under "/"
+stays readable; and it does not bound a process started through a LOGIN —
+on this host or any other — because that process starts completely outside
+bwrap's mount namespace, exactly as the ssh paragraph above describes.
 """
 from __future__ import annotations
 
