@@ -3707,8 +3707,14 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     # LOCAL COMMIT (desktop, 2026-09-23): jail the worker.  A worker's
     # mutation-test harness ran a fixture cleanup against the REAL $HOME on
     # 2026-09-23 00:49 and deleted nearly all of /home/user (card
-    # t_29bc66e3).  The wrapper makes the filesystem read-only except the
-    # workspace, the board DB and the worker's own profile state.  Gate:
+    # t_29bc66e3).  The wrapper makes the filesystem READ-ONLY except the
+    # workspace, the board DB and the worker's own profile state -- a WRITE
+    # boundary, not a confinement one: a read-only bind of "/" still lets a
+    # jailed command READ anything else on the box (its own ssh key material
+    # included), and this jail never unshares the network, so a command that
+    # opens an ssh session back to THIS SAME HOST gets a brand new, unjailed
+    # shell outside bwrap entirely (finding F1506 -- see the residual-gaps
+    # paragraph in tools/worker_jail.py's own module docstring).  Gate:
     # kanban.sandbox_workers (default on here); escape: HERMES_KANBAN_NO_SANDBOX=1.
     cmd = _sandbox_worker_argv(cmd)
     # A worker spawned by a managed systemd gateway must leave the gateway's

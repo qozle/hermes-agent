@@ -61,6 +61,31 @@ one whose number a jailed command guesses (X11 access control is opt-in per
 display) — a host configuration question (turn on real authentication for
 that display, or stop leaving cookies where a command can still find them),
 not something this filesystem-only jail can fix.
+
+Finding F1506: a read-only root bind is a WRITE boundary, not a confinement
+one — "read-only" still means every file under "/" is fully READABLE from
+inside the jail, the account's own ssh private key material included, and
+this jail shares the host's NETWORK namespace (the same ``--unshare-net``
+gap the X11 paragraph above names). A jailed command that opens an ssh
+session back to THIS SAME HOST is not asking this jail for anything: sshd
+authenticates it and forks a brand-new process tree that starts completely
+outside bwrap's mount namespace, with full read-write access to the real
+filesystem — the confinement this file builds never applies to that second
+process at all, because nothing here ever runs it inside the jail. Two
+things make that specific route available today, neither a bug in the other
+gap-closing code above: the readable root bind leaves every key under
+``~/.ssh`` (or wherever the account's client config points) sitting in
+plain reach of a ``cat``, and ``_ssh_auth_sock_bind`` deliberately binds
+``SSH_AUTH_SOCK`` back in (the one legitimate socket a jailed git/ssh
+command needs). Whether a dispatcher-owned worker may reach this host over
+ssh at all is a separate POLICY question this file does not try to settle —
+the dispatcher's own card-running convention (``~/bin/dm-run`` and similar)
+runs scripts on this exact box, so a blanket refusal of the loopback host
+would break a sanctioned path, not just an attack one. What this paragraph
+promises instead: the jail documented here bounds the FILESYSTEM WRITES of
+the process it directly wraps, never the reads of that process, and never
+anything a second process — started by the first, on this host or any
+other — goes on to do.
 """
 from __future__ import annotations
 
