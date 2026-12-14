@@ -490,6 +490,370 @@ def test_ssh_auth_sock_bind_scopes_to_run_user(monkeypatch):
     assert wj._ssh_auth_sock_bind(uid=4242) == []
 
 
+# --- GUI display handle hiding (F1362): DISPLAY/XAUTHORITY/WAYLAND_DISPLAY/
+# DBUS_SESSION_BUS_ADDRESS unset in the jailed command's own env, plus the
+# X-authority cookie FILE replaced with /dev/null wherever it sits on disk.
+# Neither closes the display's abstract-namespace socket -- see the module
+# docstring and _x11_authority_binds's own docstring for the residual.
+
+def test_base_args_unsets_gui_display_handle_env_vars():
+    """Red at the pre-fix head: _base_args carried no --unsetenv entries at
+    all, so a jailed command inherited DISPLAY/XAUTHORITY/WAYLAND_DISPLAY/
+    DBUS_SESSION_BUS_ADDRESS from the Bot Desktop environment unchanged."""
+    args = wj._base_args()
+    unset_targets = [args[i + 1] for i, a in enumerate(args) if a == "--unsetenv"]
+    assert set(unset_targets) == {"DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"}
+    # Each is its own --unsetenv VAR pair, never comma/colon-joined into one.
+    assert len(unset_targets) == 4
+
+
+def test_x11_authority_binds_hides_both_env_and_home_cookie_files(monkeypatch):
+    """Not tmp_path: on this runner pytest's own tmp_path resolves under
+    /var/tmp (TMPDIR), one of this function's own hidden-tmpfs-root
+    exclusions -- using it here would make the test pass for the wrong
+    reason (hidden-root skip, not a real existence check). Same workaround
+    TestLiveJailProbe.rig already uses."""
+    base = Path(tempfile.mkdtemp(prefix="worker_jail_xauth_unit_probe_", dir=os.getcwd()))
+    try:
+        fake_home = base / "home"
+        fake_home.mkdir()
+        home_cookie = fake_home / ".Xauthority"
+        home_cookie.write_text("home-cookie")
+        env_cookie = base / "env_xauth_file"
+        env_cookie.write_text("env-cookie")
+        monkeypatch.setattr(Path, "home", lambda: fake_home)
+        monkeypatch.setenv("XAUTHORITY", str(env_cookie))
+        binds = wj._x11_authority_binds(writable_dirs=[], uid=4242)
+        targets = {binds[i + 2] for i, a in enumerate(binds) if a == "--bind" and binds[i + 1] == "/dev/null"}
+        assert str(home_cookie.resolve()) in targets
+        assert str(env_cookie.resolve()) in targets
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_x11_authority_binds_empty_when_neither_file_exists(monkeypatch):
+    """Red at the pre-fix head in the opposite sense: a naive implementation
+    that always emits a bind (never checking existence) would hand bwrap a
+    --bind target for a path that is not there, which build_jail_argv's own
+    comment on the docker-socket/symlink case notes breaks the WHOLE spawn,
+    not just this one bind. Not tmp_path -- see the sibling test above.
+    proc_root points at an empty fake dir, not the real /proc -- this host
+    runs a real X server with its own -auth cookie (round 2 review), so
+    scanning the real /proc here would make this assertion depend on
+    whatever happens to be running on whatever host runs the suite."""
+    base = Path(tempfile.mkdtemp(prefix="worker_jail_xauth_absent_unit_probe_", dir=os.getcwd()))
+    try:
+        fake_home = base / "home_without_xauthority"
+        fake_home.mkdir()
+        fake_proc = base / "empty_proc"
+        fake_proc.mkdir()
+        monkeypatch.setattr(Path, "home", lambda: fake_home)
+        monkeypatch.delenv("XAUTHORITY", raising=False)
+        assert wj._x11_authority_binds(writable_dirs=[], uid=4242, proc_root=str(fake_proc)) == []
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_x11_authority_binds_skips_path_already_hidden_by_private_tmpfs(monkeypatch):
+    """An XAUTHORITY under /tmp, /var/tmp or /run/user/<uid> is already emptied
+    by the private tmpfs _base_args mounts earlier in the argv -- binding
+    /dev/null onto a path that no longer exists there would fail to build the
+    jailed spawn at all (same failure mode _hidden_unix_socket_binds documents
+    for socket files under those roots), so it is skipped here instead."""
+    hidden_path = "/run/user/4242/xauth-fake-for-test"
+    monkeypatch.setattr(Path, "home", lambda: Path("/nonexistent-fake-home-for-test"))
+    monkeypatch.setenv("XAUTHORITY", hidden_path)
+    monkeypatch.setattr(os.path, "realpath", lambda p: p)
+    monkeypatch.setattr(os.path, "exists", lambda p: p == hidden_path)
+    assert wj._x11_authority_binds(writable_dirs=[], uid=4242) == []
+
+
+def test_x11_authority_binds_skips_path_already_in_writable_allowlist(monkeypatch):
+    """A path inside THIS invocation's own writable allow-list is left alone --
+    not this function's business (mirrors _hidden_unix_socket_binds's identical
+    writable_dirs exclusion). Not tmp_path -- see the first test in this
+    section for why.
+    """
+    base = Path(tempfile.mkdtemp(prefix="worker_jail_xauth_allowlist_unit_probe_", dir=os.getcwd()))
+    try:
+        fake_home = base / "home"
+        fake_home.mkdir()
+        env_cookie = base / "workspace_xauth"
+        env_cookie.write_text("cookie")
+        monkeypatch.setattr(Path, "home", lambda: fake_home)
+        monkeypatch.setenv("XAUTHORITY", str(env_cookie))
+        binds = wj._x11_authority_binds(writable_dirs=[str(base.resolve())], uid=4242)
+        targets = {binds[i + 2] for i, a in enumerate(binds) if a == "--bind" and binds[i + 1] == "/dev/null"}
+        assert str(env_cookie.resolve()) not in targets
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_x11_authority_binds_hides_bot_desktop_cookie_from_published_env(monkeypatch):
+    """Round-1-review red: the Bot Desktop's XAUTHORITY never reaches
+    os.environ at all -- tools/environments/local.py's _make_run_env merges
+    tools.bot_desktop.runtime.published_env() into the spawned CHILD's
+    run_env only (that module's own docstring says so), so a fixture built
+    from os.environ cannot exercise this path -- it has to come from the
+    real source of the value, a stubbed published_env(), the same shape a
+    live Bot Desktop session actually publishes. No XAUTHORITY in the
+    process environment and no ~/.Xauthority on disk; the only cookie that
+    exists is the one published_env() names.
+    """
+    base = Path(tempfile.mkdtemp(prefix="worker_jail_xauth_botdesktop_env_probe_", dir=os.getcwd()))
+    try:
+        fake_home = base / "home_without_xauthority"
+        fake_home.mkdir()
+        monkeypatch.setattr(Path, "home", lambda: fake_home)
+        monkeypatch.delenv("XAUTHORITY", raising=False)
+        cookie = base / "bot_desktop_published_xauthority"
+        cookie.write_text("bot-desktop-cookie")
+        monkeypatch.setattr(
+            "tools.bot_desktop.runtime.published_env",
+            lambda: {"DISPLAY": ":77", "XAUTHORITY": str(cookie)})
+        monkeypatch.setattr("tools.bot_desktop.runtime.state_dir", lambda: fake_home / "no-such-state-dir")
+        binds = wj._x11_authority_binds(writable_dirs=[], uid=4242)
+        targets = {binds[i + 2] for i, a in enumerate(binds) if a == "--bind" and binds[i + 1] == "/dev/null"}
+        assert str(cookie.resolve()) in targets
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_x11_authority_binds_hides_bot_desktop_cookie_at_its_fixed_state_dir_path(monkeypatch):
+    """Round 1 review red, the second candidate: the probe that found this gap
+    (card comment) stubbed published_env() directly, but a real Bot Desktop's
+    cookie also sits at a fixed, predictable path -- state_dir() / "Xauthority"
+    -- regardless of what published_env() currently reports (a stale cookie
+    surviving after the desktop stopped is the concrete case). published_env()
+    here reports no XAUTHORITY at all (as it does once the desktop is down),
+    so only the fixed-path candidate can catch this cookie.
+    """
+    base = Path(tempfile.mkdtemp(prefix="worker_jail_xauth_botdesktop_statedir_probe_", dir=os.getcwd()))
+    try:
+        fake_home = base / "home_without_xauthority"
+        fake_home.mkdir()
+        monkeypatch.setattr(Path, "home", lambda: fake_home)
+        monkeypatch.delenv("XAUTHORITY", raising=False)
+        bot_state_dir = base / "bot-desktop-state"
+        bot_state_dir.mkdir()
+        cookie = bot_state_dir / "Xauthority"
+        cookie.write_text("stale-bot-desktop-cookie")
+        monkeypatch.setattr("tools.bot_desktop.runtime.published_env", lambda: {})
+        monkeypatch.setattr("tools.bot_desktop.runtime.state_dir", lambda: bot_state_dir)
+        binds = wj._x11_authority_binds(writable_dirs=[], uid=4242)
+        targets = {binds[i + 2] for i, a in enumerate(binds) if a == "--bind" and binds[i + 1] == "/dev/null"}
+        assert str(cookie.resolve()) in targets
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+# --- X server -auth argv scanning (round 2 review item 1): the cookie file
+# source the other two miss -- a display started with an explicit,
+# non-default -auth path (the live case the card measured on this host: no
+# Bot Desktop, no XAUTHORITY, yet a real Xvfb listens with its own cookie).
+# Round 3 security review: the candidate PID's identity (argv0 alone is
+# forgeable via `exec -a Xvfb`) and the -auth value itself (free text, no
+# file required) are both chosen by the process being scanned -- the tests
+# below also cover the round-3 checks that stop a forged candidate reaching
+# bwrap's --bind: an absolute-path requirement, a regular-file + X-authority
+# shape check on the named file, and an /proc/<pid>/exe basename check. ---
+
+def _write_fake_xauthority(path: Path, auth_name: bytes = b"MIT-MAGIC-COOKIE-1",
+                            data: bytes = b"\x11" * 16) -> None:
+    """Write bytes shaped like one real Xau(3) entry (a 16-bit family
+    followed by four 16-bit-length-prefixed fields) so
+    wj._is_regular_xauth_like_file's shape check accepts it -- the same
+    shape a real ``xauth`` binary writes, without needing one installed."""
+    def field(b: bytes) -> bytes:
+        return len(b).to_bytes(2, "big") + b
+    family = (256).to_bytes(2, "big")  # FamilyLocal
+    path.write_bytes(family + field(b"localhost") + field(b"99") + field(auth_name) + field(data))
+
+
+def _make_fake_x_server_proc(proc_root: Path, pid: str, argv: list[str],
+                              exe_basename: str = "Xvfb") -> None:
+    """Build one fake ``/proc/<pid>/{cmdline,exe}`` pair: cmdline carries the
+    literal (forgeable) argv, and exe is a symlink whose BASENAME is
+    *exe_basename* -- round 3 requires this to independently agree with
+    argv[0] before counting the process as a real X server at all. The
+    symlink's target need not exist; os.readlink only reads the link's own
+    text, it never resolves or stats the target."""
+    pid_dir = proc_root / pid
+    pid_dir.mkdir()
+    (pid_dir / "cmdline").write_bytes(b"\x00".join(a.encode() for a in argv) + b"\x00")
+    (pid_dir / "exe").symlink_to(f"/usr/bin/{exe_basename}")
+
+
+def test_x11_server_auth_files_reads_auth_arg_from_fake_proc_cmdline():
+    """Pure-parsing test for the helper itself, no monkeypatching of real
+    /proc needed: a fake proc tree with one Xvfb entry (started with
+    -auth <cookie>, argv0 AND /proc/<pid>/exe both naming Xvfb, the cookie a
+    real regular file shaped like an X-authority entry), one unrelated
+    process, and one non-numeric entry (the shape /proc actually has --
+    "self", "net", ...). Only the Xvfb's -auth target comes back.
+    """
+    base = Path(tempfile.mkdtemp(prefix="worker_jail_x11_proc_parse_probe_", dir=os.getcwd()))
+    try:
+        proc_root = base / "fake_proc"
+        proc_root.mkdir()
+        cookie = base / "cookie_file"
+        _write_fake_xauthority(cookie)
+        xvfb_argv = ["/usr/bin/Xvfb", ":99", "-screen", "0", "1920x1080x24", "-auth", str(cookie)]
+        _make_fake_x_server_proc(proc_root, "4321", xvfb_argv)
+        bash_dir = proc_root / "17"
+        bash_dir.mkdir()
+        (bash_dir / "cmdline").write_bytes(b"/usr/bin/bash\x00-c\x00true\x00")
+        (proc_root / "self").mkdir()  # non-numeric: must not raise or match
+        assert wj._x11_server_auth_files(proc_root=str(proc_root)) == [str(cookie)]
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_x11_server_auth_files_empty_for_fake_proc_with_no_x_server():
+    base = Path(tempfile.mkdtemp(prefix="worker_jail_x11_proc_parse_empty_probe_", dir=os.getcwd()))
+    try:
+        proc_root = base / "fake_proc"
+        proc_root.mkdir()
+        bash_dir = proc_root / "17"
+        bash_dir.mkdir()
+        (bash_dir / "cmdline").write_bytes(b"/usr/bin/bash\x00")
+        assert wj._x11_server_auth_files(proc_root=str(proc_root)) == []
+        assert wj._x11_server_auth_files(proc_root=str(base / "does-not-exist")) == []
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_x11_server_auth_files_drops_non_absolute_auth_value():
+    """Round 3 requirement (a): a relative -auth value is dropped outright,
+    never resolved against the builder's own cwd (which a forged process
+    could use to cover an unrelated file there)."""
+    base = Path(tempfile.mkdtemp(prefix="worker_jail_x11_proc_relative_probe_", dir=os.getcwd()))
+    try:
+        proc_root = base / "fake_proc"
+        proc_root.mkdir()
+        xvfb_argv = ["/usr/bin/Xvfb", ":99", "-auth", "relative/cookie/path"]
+        _make_fake_x_server_proc(proc_root, "4321", xvfb_argv)
+        assert wj._x11_server_auth_files(proc_root=str(proc_root)) == []
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_x11_server_auth_files_drops_directory_auth_value():
+    """Round 3 requirement (b), the measured break-everything case: -auth
+    naming a DIRECTORY (e.g. /usr) must never be returned as a bind target --
+    binding /dev/null onto a directory fails to build every later jailed
+    spawn, not just this one."""
+    base = Path(tempfile.mkdtemp(prefix="worker_jail_x11_proc_dir_probe_", dir=os.getcwd()))
+    try:
+        proc_root = base / "fake_proc"
+        proc_root.mkdir()
+        a_directory = base / "looks_like_a_cookie_but_is_a_dir"
+        a_directory.mkdir()
+        xvfb_argv = ["/usr/bin/Xvfb", ":99", "-auth", str(a_directory)]
+        _make_fake_x_server_proc(proc_root, "4321", xvfb_argv)
+        assert wj._x11_server_auth_files(proc_root=str(proc_root)) == []
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_x11_server_auth_files_drops_when_exe_basename_does_not_match():
+    """Round 3 requirement (c), the live attack verbatim: argv0 can be
+    forged to read Xvfb via `exec -a Xvfb ...` with no real X server behind
+    it at all. /proc/<pid>/exe (not forgeable the same way) must also agree
+    before the process counts as an X server -- here it points at a plain
+    shell, so the candidate must never be returned even though the file it
+    names is a perfectly real, valid-shaped cookie."""
+    base = Path(tempfile.mkdtemp(prefix="worker_jail_x11_proc_forged_exe_probe_", dir=os.getcwd()))
+    try:
+        proc_root = base / "fake_proc"
+        proc_root.mkdir()
+        cookie = base / "cookie_file"
+        _write_fake_xauthority(cookie)
+        forged_argv = ["Xvfb", "-c", "sleep 30", "dummy", "-auth", str(cookie)]
+        _make_fake_x_server_proc(proc_root, "4321", forged_argv, exe_basename="sh")
+        assert wj._x11_server_auth_files(proc_root=str(proc_root)) == []
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_x11_server_auth_files_drops_file_that_does_not_parse_as_xauthority():
+    """Round 3 requirement (c)'s second half: even a genuine Xvfb process
+    (argv0 and exe both agree) naming a REGULAR, EXISTING file is refused
+    when that file's content is not shaped like an X-authority entry -- the
+    cheap guard against naming some arbitrary readable file (a card's own
+    source file, say) as the cookie to hide."""
+    base = Path(tempfile.mkdtemp(prefix="worker_jail_x11_proc_badshape_probe_", dir=os.getcwd()))
+    try:
+        proc_root = base / "fake_proc"
+        proc_root.mkdir()
+        not_a_cookie = base / "not_a_cookie.txt"
+        not_a_cookie.write_text("just some arbitrary readable text, not an Xauthority file")
+        xvfb_argv = ["/usr/bin/Xvfb", ":99", "-auth", str(not_a_cookie)]
+        _make_fake_x_server_proc(proc_root, "4321", xvfb_argv)
+        assert wj._x11_server_auth_files(proc_root=str(proc_root)) == []
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_x11_authority_binds_hides_auth_file_named_in_fake_x_server_argv(monkeypatch):
+    """Red at 36a26fe4 (round 2 head): _x11_authority_binds had no proc-
+    scanning candidate at all, so a display started with an explicit,
+    non-default -auth path -- neither XAUTHORITY nor ~/.Xauthority nor any
+    Bot Desktop location names it -- was never hidden. XAUTHORITY unset, no
+    ~/.Xauthority, no Bot Desktop; a fake proc tree is the only source that
+    can find this cookie. The genuine cookie (argv0 and exe agree, absolute
+    path, real X-authority shape) is still bound after the round 3 checks."""
+    base = Path(tempfile.mkdtemp(prefix="worker_jail_xauth_x11_proc_probe_", dir=os.getcwd()))
+    try:
+        fake_home = base / "home_without_xauthority"
+        fake_home.mkdir()
+        monkeypatch.setattr(Path, "home", lambda: fake_home)
+        monkeypatch.delenv("XAUTHORITY", raising=False)
+        monkeypatch.setattr("tools.bot_desktop.runtime.published_env", lambda: {})
+        monkeypatch.setattr("tools.bot_desktop.runtime.state_dir", lambda: fake_home / "no-such-state-dir")
+
+        cookie = base / "display_auth_cookie"
+        _write_fake_xauthority(cookie)
+        proc_root = base / "fake_proc"
+        proc_root.mkdir()
+        xvfb_argv = ["/usr/bin/Xvfb", ":99", "-screen", "0", "1280x1024x24", "-auth", str(cookie)]
+        _make_fake_x_server_proc(proc_root, "4242", xvfb_argv)
+
+        binds = wj._x11_authority_binds(writable_dirs=[], uid=4242, proc_root=str(proc_root))
+        targets = {binds[i + 2] for i, a in enumerate(binds) if a == "--bind" and binds[i + 1] == "/dev/null"}
+        assert str(cookie.resolve()) in targets
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_x11_authority_binds_fake_x_server_cookie_skips_writable_allowlist(monkeypatch):
+    """Same exclusion _x11_authority_binds already applies to the other two
+    sources: a proc-scanned -auth cookie inside this invocation's own
+    writable allow-list is left alone, not bound over."""
+    base = Path(tempfile.mkdtemp(prefix="worker_jail_xauth_x11_proc_allowlist_probe_", dir=os.getcwd()))
+    try:
+        fake_home = base / "home_without_xauthority"
+        fake_home.mkdir()
+        monkeypatch.setattr(Path, "home", lambda: fake_home)
+        monkeypatch.delenv("XAUTHORITY", raising=False)
+        monkeypatch.setattr("tools.bot_desktop.runtime.published_env", lambda: {})
+        monkeypatch.setattr("tools.bot_desktop.runtime.state_dir", lambda: fake_home / "no-such-state-dir")
+
+        cookie = base / "workspace_display_auth_cookie"
+        _write_fake_xauthority(cookie)
+        proc_root = base / "fake_proc"
+        proc_root.mkdir()
+        xvfb_argv = ["/usr/bin/Xvfb", ":99", "-auth", str(cookie)]
+        _make_fake_x_server_proc(proc_root, "4242", xvfb_argv)
+
+        binds = wj._x11_authority_binds(
+            writable_dirs=[str(base.resolve())], uid=4242, proc_root=str(proc_root))
+        targets = {binds[i + 2] for i, a in enumerate(binds) if a == "--bind" and binds[i + 1] == "/dev/null"}
+        assert str(cookie.resolve()) not in targets
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
 # --- generic path-socket hiding (round 2 item 2): pure parsing, no real sockets ---
 
 _PROC_NET_UNIX_SAMPLE = (
@@ -554,6 +918,54 @@ def test_build_jail_argv_shape(monkeypatch, tmp_path):
     assert (str(workspace.resolve()), str(workspace.resolve())) in bound_pairs
     assert argv[-4] == "--"
     assert argv[-3:] == ["bash", "-c", "true"]
+
+
+@pytest.mark.allow_real_home_io
+def test_build_jail_argv_unsets_gui_env_vars_and_hides_xauthority_cookies(monkeypatch):
+    """Item 1 + item 2 together, through the real build_jail_argv path the card
+    asks for: --unsetenv for all four GUI handle vars, and a --bind /dev/null
+    over both the XAUTHORITY-named file and ~/.Xauthority when they exist; with
+    neither present, build_jail_argv emits no argv for a path that is not
+    there (a bind target bwrap cannot find breaks the whole jailed spawn, not
+    just the one bind -- see the docker-socket/symlink case below)."""
+    wj.reset_probe_cache()
+    monkeypatch.setattr(wj, "_bwrap_usable", lambda: (True, ""))
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+    # tempfile.mkdtemp(dir=os.getcwd()) rather than tmp_path: this must not sit
+    # under /tmp, /var/tmp or TMPDIR (either of which this jail's own hidden-root
+    # exclusion would otherwise treat as already-covered) -- same reasoning
+    # TestLiveJailProbe.rig documents for its own base dir.
+    base = Path(tempfile.mkdtemp(prefix="worker_jail_xauth_argv_probe_", dir=os.getcwd()))
+    try:
+        workspace = base / "workspace"
+        workspace.mkdir()
+        fake_home = base / "home"
+        fake_home.mkdir()
+        home_cookie = fake_home / ".Xauthority"
+        home_cookie.write_text("home-cookie")
+        env_cookie = base / "env_xauth_file"
+        env_cookie.write_text("env-cookie")
+        monkeypatch.setattr(Path, "home", lambda: fake_home)
+        monkeypatch.setenv("XAUTHORITY", str(env_cookie))
+        monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", str(workspace))
+        monkeypatch.delenv("HERMES_KANBAN_SANDBOX_RW", raising=False)
+
+        argv = wj.build_jail_argv(["true"])
+        unset_targets = {argv[i + 1] for i, a in enumerate(argv) if a == "--unsetenv"}
+        assert unset_targets == {"DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"}
+        devnull_targets = {argv[i + 2] for i, a in enumerate(argv)
+                            if a == "--bind" and argv[i + 1] == "/dev/null"}
+        assert str(home_cookie.resolve()) in devnull_targets
+        assert str(env_cookie.resolve()) in devnull_targets
+
+        # Neither file present: no argv naming either path at all.
+        home_cookie.unlink()
+        env_cookie.unlink()
+        argv2 = wj.build_jail_argv(["true"])
+        assert str(home_cookie.resolve()) not in argv2
+        assert str(env_cookie.resolve()) not in argv2
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
 
 
 def test_build_jail_argv_raises_when_bwrap_missing(monkeypatch):
@@ -708,6 +1120,35 @@ class TestLiveJailProbe:
         result = self._run(f"echo ok > {rig['workspace']}/probe.txt && cat {rig['workspace']}/probe.txt")
         assert result.returncode == 0, result.stdout + result.stderr
         assert result.stdout.strip() == "ok"
+
+    # --- round 3 security finding: a forged X-server argv must not break other jails ---
+
+    def test_forged_xvfb_argv_auth_value_cannot_break_other_jailed_spawns(self, rig):
+        """Reproduces the round 3 security review's live attack verbatim:
+        `exec -a Xvfb /bin/sh -c 'sleep 30' dummy -auth <path>` makes a plain
+        shell's argv0 read "Xvfb", with -auth naming a directory (/usr, the
+        card's own measured break-everything case) -- needing no file on
+        disk, and no real X server at all. Before the round 3 fix this
+        process alone made `_x11_authority_binds` emit `--bind /dev/null
+        /usr`, which fails EVERY later jailed spawn ("Can't create file at
+        /usr: Is a directory"), not just one. With the fix (argv0 forgeable,
+        /proc/<pid>/exe is not, and only a regular existing file ever
+        reaches bwrap), the forged process must have no effect at all: a
+        jailed `true` still returns 0 while it is alive.
+        """
+        forged = subprocess.Popen(
+            ["bash", "-c", "exec -a Xvfb /bin/sh -c 'sleep 30' dummy -auth /usr"])
+        try:
+            time.sleep(0.3)  # let the forged process's argv actually land before scanning /proc
+            result = self._run("true")
+            assert result.returncode == 0, result.stdout + result.stderr
+        finally:
+            forged.terminate()
+            try:
+                forged.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                forged.kill()
+                forged.wait(timeout=5)
 
     # --- item 2: worktrees ---
 
@@ -1022,6 +1463,23 @@ class TestLiveJailProbe:
         assert result.returncode != 0, result.stdout + result.stderr
         assert not (main_repo / ".git" / "hooks").exists()
         assert not target.exists()
+
+    # --- GUI display handle hiding (F1362): behavioural, not argv-shape ---
+
+    def test_jailed_command_env_omits_display_and_xauthority(self, rig, monkeypatch):
+        """Behavioural counterpart to the argv-shape unit tests: set DISPLAY and
+        XAUTHORITY in the (unjailed) parent process's own environment -- the
+        exact shape a live Bot Desktop session publishes into every
+        terminal-tool command (tools/environments/local.py's published_env()
+        block) -- and prove the JAILED command's own printed environment
+        carries neither. Mutant: delete the ``--unsetenv`` loop in
+        ``_base_args`` and this goes red (both names print)."""
+        monkeypatch.setenv("DISPLAY", ":0")
+        monkeypatch.setenv("XAUTHORITY", "/nonexistent-xauth-for-test")
+        result = self._run("env")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "DISPLAY=" not in result.stdout, result.stdout
+        assert "XAUTHORITY=" not in result.stdout, result.stdout
 
     # --- item 1: socket-based jail escapes ---
 
