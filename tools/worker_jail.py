@@ -37,18 +37,30 @@ abstract socket of the same name (not hidden by anything here). The two things
 this filesystem-only jail CAN still do about that: unset the jailed command's
 own DISPLAY/XAUTHORITY/WAYLAND_DISPLAY/DBUS_SESSION_BUS_ADDRESS (the HANDLE a
 program reads to find the display and its cookie — see ``_base_args``), and
-replace the X-authority cookie FILE itself with ``/dev/null`` wherever
-XAUTHORITY or ``~/.Xauthority`` names it, OR wherever a running Bot Desktop's
-own cookie sits — ``tools.bot_desktop.runtime.published_env()``'s XAUTHORITY
-and ``tools.bot_desktop.runtime.state_dir() / "Xauthority"`` directly, because
+replace the X-authority cookie FILE itself with ``/dev/null`` wherever one of
+THREE sources names it: XAUTHORITY or ``~/.Xauthority`` in the PARENT
+(unjailed) process's own environment; a running Bot Desktop's own cookie —
+``tools.bot_desktop.runtime.published_env()``'s XAUTHORITY and
+``tools.bot_desktop.runtime.state_dir() / "Xauthority"`` directly, because
 that cookie reaches a terminal-tool command's run_env (``tools/environments/
 local.py``'s ``_make_run_env``) without ever touching this (or any) process's
-own ``os.environ`` (see ``_x11_authority_binds``). Neither closes the abstract
-socket itself: a command that already knows or guesses the display number can
-still connect to an unauthenticated display over it (X11 access control is
-opt-in per display) — a host configuration question (turn on real
-authentication for that display, or stop publishing it), not something this
-module can fix.
+own ``os.environ``; and the file named after ``-auth`` in the argv of any
+running X server (``Xvfb``/``Xorg``/``Xvnc``/``Xtigervnc``/``Xwayland``, read
+from ``/proc/<pid>/cmdline`` — this jail shares the host's PID namespace, so a
+jailed ``ps`` already shows that argv regardless of anything this file does)
+— the case the other two sources both miss: a display started with an
+explicit, non-default ``-auth <file>`` whose cookie sits at neither the
+env-named path nor any Bot Desktop location (see ``_x11_authority_binds`` and
+``_x11_server_auth_files``). What still stays open even with all three
+covered: a cookie COPY at a path none of the three sources names; a cookie
+that happens to sit inside this invocation's own writable allow-list (left
+alone on purpose — not this function's business); the X server's argv itself,
+still visible to a jailed ``ps`` because this jail has no PID namespace; and
+the abstract socket itself for a display with no authentication at all, or
+one whose number a jailed command guesses (X11 access control is opt-in per
+display) — a host configuration question (turn on real authentication for
+that display, or stop leaving cookies where a command can still find them),
+not something this filesystem-only jail can fix.
 """
 from __future__ import annotations
 
@@ -713,19 +725,70 @@ def _hidden_unix_socket_binds(writable_dirs: list[str], uid: int) -> list[str]:
     return args
 
 
-def _x11_authority_binds(writable_dirs: list[str], uid: int) -> list[str]:
-    """``--bind /dev/null <path>`` for every X-authority cookie FILE on disk
-    this jail's read-only root bind would otherwise leave readable: the path
-    ``XAUTHORITY`` names in the PARENT (unjailed) environment when it is set,
-    ``~/.Xauthority`` (the default xauth falls back to when XAUTHORITY is
-    unset), and a running Bot Desktop's own cookie. That last one is not a
-    special case of the first: ``tools/environments/local.py``'s
-    ``_make_run_env`` merges ``tools.bot_desktop.runtime.published_env()``
-    into the spawned CHILD's run_env only — it never touches this (or any)
-    process's own ``os.environ`` (see that module's own docstring on why: it
-    is called from every browser/cua-driver env builder and must stay a pure
-    read) — so reading ``os.environ["XAUTHORITY"]`` alone misses the Bot
-    Desktop's cookie entirely while still handing it to the jailed command's
+_X11_SERVER_BASENAMES = ("Xvfb", "Xorg", "Xvnc", "Xtigervnc", "Xwayland")
+
+
+def _x11_server_auth_files(proc_root: str = "/proc") -> list[str]:
+    """The file named after ``-auth`` in the argv of every running X server
+    process, read straight from ``<proc_root>/<pid>/cmdline`` (the NUL-
+    separated argv Linux exposes per process — the same source a jailed
+    ``ps`` already reads, since this jail shares the host's PID namespace;
+    this function exists only to hide the FILE that argv names, never the
+    argv itself — see ``_x11_authority_binds``). A process counts as an X
+    server when ``os.path.basename(argv[0])`` is one of
+    ``_X11_SERVER_BASENAMES`` (Xvfb, Xorg, Xvnc, Xtigervnc, Xwayland).
+    *proc_root* defaults to the real ``/proc`` and is a parameter purely so a
+    test can point it at a fake tree instead of the real, system-wide process
+    list — which would make a test's outcome depend on whatever happens to be
+    running on whatever host it executes on.
+
+    Best-effort throughout: a PID directory that disappears between the
+    listdir and the read (the process exited), or a ``cmdline`` this process
+    cannot read, is silently skipped rather than raising — the caller must
+    still get a jail even on a host whose /proc is actively changing
+    underneath it.
+    """
+    found: list[str] = []
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return found
+    for name in entries:
+        if not name.isdigit():
+            continue
+        try:
+            with open(os.path.join(proc_root, name, "cmdline"), "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        argv = [p.decode("utf-8", "replace") for p in raw.split(b"\x00") if p]
+        if not argv:
+            continue
+        if os.path.basename(argv[0]) not in _X11_SERVER_BASENAMES:
+            continue
+        for i, arg in enumerate(argv):
+            if arg == "-auth" and i + 1 < len(argv):
+                found.append(argv[i + 1])
+    return found
+
+
+def _x11_authority_binds(writable_dirs: list[str], uid: int, proc_root: str = "/proc") -> list[str]:
+    """``--bind /dev/null <path>`` for every X-authority cookie FILE this
+    jail's read-only root bind would otherwise leave readable, from THREE
+    sources: the path ``XAUTHORITY`` names in the PARENT (unjailed)
+    environment when it is set, or ``~/.Xauthority`` (the default xauth
+    falls back to when XAUTHORITY is unset); a running Bot Desktop's own
+    cookie; and the file named after ``-auth`` in the argv of any running X
+    server (``_x11_server_auth_files``, round 2 review).
+
+    The Bot Desktop source is not a special case of the first:
+    ``tools/environments/local.py``'s ``_make_run_env`` merges
+    ``tools.bot_desktop.runtime.published_env()`` into the spawned CHILD's
+    run_env only — it never touches this (or any) process's own
+    ``os.environ`` (see that module's own docstring on why: it is called
+    from every browser/cua-driver env builder and must stay a pure read) —
+    so reading ``os.environ["XAUTHORITY"]`` alone misses the Bot Desktop's
+    cookie entirely while still handing it to the jailed command's
     environment. Two more candidates cover it: ``published_env()``'s own
     XAUTHORITY value (the live path, when a desktop is actually running) and
     ``tools.bot_desktop.runtime.state_dir() / "Xauthority"`` directly (the
@@ -735,24 +798,38 @@ def _x11_authority_binds(writable_dirs: list[str], uid: int) -> list[str]:
     it fails for any other reason) simply contributes no extra candidate,
     same as every other optional integration point in this file.
 
+    The X-server-argv source covers the case the other two both miss: a
+    display started with an explicit, non-default ``-auth <file>`` whose
+    cookie sits at neither the env-named path, ``~/.Xauthority``, nor any Bot
+    Desktop location — the live case the round 2 review measured (a host
+    with no Bot Desktop and no XAUTHORITY set, where a real X server still
+    listens with its own ``-auth`` cookie). The jail shares the host's PID
+    namespace (no --unshare-pid), so a jailed ``ps`` already shows that
+    server's argv; reading ``/proc/<pid>/cmdline`` here only to hide the FILE
+    it names, not the argv itself.
+
     ``_base_args`` already strips DISPLAY/XAUTHORITY/WAYLAND_DISPLAY/
     DBUS_SESSION_BUS_ADDRESS from the JAILED command's own environment — that
     takes away the HANDLE a program reads to find the cookie by name; this
     takes away the COOKIE FILE itself, so a command that already knows (or
     guesses) a display's socket cannot still authenticate against it by
-    reading the file straight off disk. It does not and cannot close the
-    display's abstract-namespace socket itself (module docstring) — an
-    unauthenticated display, or one with no cookie check at all, is still
-    reachable by display number regardless of this bind.
+    reading the file straight off disk. What this still leaves open, even
+    with all three sources covered: a cookie COPY at a path none of the
+    three names; a cookie inside this invocation's own writable allow-list
+    (excluded below on purpose — not this function's business); the X
+    server's argv itself, still visible to a jailed ``ps`` because this jail
+    has no PID namespace; and the display's abstract-namespace socket itself
+    for a display with no authentication at all, or one whose number a
+    jailed command guesses (module docstring) — none of that is something
+    this filesystem-only jail can close.
 
-    Same shape as ``_docker_socket_binds``, with the two exclusions
-    ``_hidden_unix_socket_binds`` already needs for the same reasons: a path
-    already inside this invocation's own writable allow-list is left alone
-    (not this function's business), and a path already under the private
-    /tmp, /var/tmp, /run/user/<uid> tmpfs ``_base_args`` mounts earlier in the
-    argv is skipped — that tmpfs has already emptied it, and binding onto a
-    path that no longer exists there would fail to build the jailed spawn at
-    all, not just this one bind.
+    Same two exclusions as ``_hidden_unix_socket_binds``: a path already
+    inside this invocation's own writable allow-list is left alone (not this
+    function's business), and a path already under the private /tmp,
+    /var/tmp, /run/user/<uid> tmpfs ``_base_args`` mounts earlier in the argv
+    is skipped — that tmpfs has already emptied it, and binding onto a path
+    that no longer exists there would fail to build the jailed spawn at all,
+    not just this one bind.
     """
     candidates: list[str] = []
     xauth_env = os.environ.get("XAUTHORITY", "")
@@ -767,6 +844,7 @@ def _x11_authority_binds(writable_dirs: list[str], uid: int) -> list[str]:
         candidates.append(str(state_dir() / "Xauthority"))
     except Exception:
         pass  # no Bot Desktop integration on this install: no extra candidate
+    candidates.extend(_x11_server_auth_files(proc_root))
     hidden_roots = ("/tmp", "/var/tmp", f"/run/user/{uid}")
     seen: set[str] = set()
     args: list[str] = []
