@@ -112,11 +112,14 @@ class TestJailSharesTheNetworkNamespace:
     def test_goes_red_with_unshare_net_added(self, rig):
         """Mutation proof for the test above: with --unshare-net inserted into
         the real jail argv (the guard the paragraph says is absent), the same
-        connect to the host's own loopback listener must fail -- an unshared
-        network namespace has no route to 127.0.0.1 at all (bwrap does not
-        bring the new namespace's lo interface up), so the previous test's
-        "reachable" assertion is not a test that passes regardless of whether
-        the jail actually shares the network."""
+        connect to the host's own loopback listener must fail -- not because
+        the unshared namespace's lo is down (it is up: bwrap still brings its
+        own fresh loopback up inside --unshare-net), but because that fresh
+        loopback is a different interface than the host's; the listener in
+        this test sits on the HOST's 127.0.0.1, which the jail's own network
+        namespace has no route to.  So the previous test's "reachable"
+        assertion is not a test that passes regardless of whether the jail
+        actually shares the network."""
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.bind(("127.0.0.1", 0))
