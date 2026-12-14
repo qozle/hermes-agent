@@ -566,7 +566,8 @@ def test_x11_authority_binds_skips_path_already_in_writable_allowlist(monkeypatc
     """A path inside THIS invocation's own writable allow-list is left alone --
     not this function's business (mirrors _hidden_unix_socket_binds's identical
     writable_dirs exclusion). Not tmp_path -- see the first test in this
-    section for why."""
+    section for why.
+    """
     base = Path(tempfile.mkdtemp(prefix="worker_jail_xauth_allowlist_unit_probe_", dir=os.getcwd()))
     try:
         fake_home = base / "home"
@@ -578,6 +579,64 @@ def test_x11_authority_binds_skips_path_already_in_writable_allowlist(monkeypatc
         binds = wj._x11_authority_binds(writable_dirs=[str(base.resolve())], uid=4242)
         targets = {binds[i + 2] for i, a in enumerate(binds) if a == "--bind" and binds[i + 1] == "/dev/null"}
         assert str(env_cookie.resolve()) not in targets
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_x11_authority_binds_hides_bot_desktop_cookie_from_published_env(monkeypatch):
+    """Round-1-review red: the Bot Desktop's XAUTHORITY never reaches
+    os.environ at all -- tools/environments/local.py's _make_run_env merges
+    tools.bot_desktop.runtime.published_env() into the spawned CHILD's
+    run_env only (that module's own docstring says so), so a fixture built
+    from os.environ cannot exercise this path -- it has to come from the
+    real source of the value, a stubbed published_env(), the same shape a
+    live Bot Desktop session actually publishes. No XAUTHORITY in the
+    process environment and no ~/.Xauthority on disk; the only cookie that
+    exists is the one published_env() names.
+    """
+    base = Path(tempfile.mkdtemp(prefix="worker_jail_xauth_botdesktop_env_probe_", dir=os.getcwd()))
+    try:
+        fake_home = base / "home_without_xauthority"
+        fake_home.mkdir()
+        monkeypatch.setattr(Path, "home", lambda: fake_home)
+        monkeypatch.delenv("XAUTHORITY", raising=False)
+        cookie = base / "bot_desktop_published_xauthority"
+        cookie.write_text("bot-desktop-cookie")
+        monkeypatch.setattr(
+            "tools.bot_desktop.runtime.published_env",
+            lambda: {"DISPLAY": ":77", "XAUTHORITY": str(cookie)})
+        monkeypatch.setattr("tools.bot_desktop.runtime.state_dir", lambda: fake_home / "no-such-state-dir")
+        binds = wj._x11_authority_binds(writable_dirs=[], uid=4242)
+        targets = {binds[i + 2] for i, a in enumerate(binds) if a == "--bind" and binds[i + 1] == "/dev/null"}
+        assert str(cookie.resolve()) in targets
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_x11_authority_binds_hides_bot_desktop_cookie_at_its_fixed_state_dir_path(monkeypatch):
+    """Round-1-review red, the second candidate: the probe that found this gap
+    (card comment) stubbed published_env() directly, but a real Bot Desktop's
+    cookie also sits at a fixed, predictable path -- state_dir() / "Xauthority"
+    -- regardless of what published_env() currently reports (a stale cookie
+    surviving after the desktop stopped is the concrete case). published_env()
+    here reports no XAUTHORITY at all (as it does once the desktop is down),
+    so only the fixed-path candidate can catch this cookie.
+    """
+    base = Path(tempfile.mkdtemp(prefix="worker_jail_xauth_botdesktop_statedir_probe_", dir=os.getcwd()))
+    try:
+        fake_home = base / "home_without_xauthority"
+        fake_home.mkdir()
+        monkeypatch.setattr(Path, "home", lambda: fake_home)
+        monkeypatch.delenv("XAUTHORITY", raising=False)
+        bot_state_dir = base / "bot-desktop-state"
+        bot_state_dir.mkdir()
+        cookie = bot_state_dir / "Xauthority"
+        cookie.write_text("stale-bot-desktop-cookie")
+        monkeypatch.setattr("tools.bot_desktop.runtime.published_env", lambda: {})
+        monkeypatch.setattr("tools.bot_desktop.runtime.state_dir", lambda: bot_state_dir)
+        binds = wj._x11_authority_binds(writable_dirs=[], uid=4242)
+        targets = {binds[i + 2] for i, a in enumerate(binds) if a == "--bind" and binds[i + 1] == "/dev/null"}
+        assert str(cookie.resolve()) in targets
     finally:
         shutil.rmtree(base, ignore_errors=True)
 

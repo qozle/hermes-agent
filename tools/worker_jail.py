@@ -38,12 +38,17 @@ this filesystem-only jail CAN still do about that: unset the jailed command's
 own DISPLAY/XAUTHORITY/WAYLAND_DISPLAY/DBUS_SESSION_BUS_ADDRESS (the HANDLE a
 program reads to find the display and its cookie — see ``_base_args``), and
 replace the X-authority cookie FILE itself with ``/dev/null`` wherever
-XAUTHORITY or ``~/.Xauthority`` names it (see ``_x11_authority_binds``).
-Neither closes the abstract socket itself: a command that already knows or
-guesses the display number can still connect to an unauthenticated display
-over it (X11 access control is opt-in per display) — a host configuration
-question (turn on real authentication for that display, or stop publishing
-it), not something this module can fix.
+XAUTHORITY or ``~/.Xauthority`` names it, OR wherever a running Bot Desktop's
+own cookie sits — ``tools.bot_desktop.runtime.published_env()``'s XAUTHORITY
+and ``tools.bot_desktop.runtime.state_dir() / "Xauthority"`` directly, because
+that cookie reaches a terminal-tool command's run_env (``tools/environments/
+local.py``'s ``_make_run_env``) without ever touching this (or any) process's
+own ``os.environ`` (see ``_x11_authority_binds``). Neither closes the abstract
+socket itself: a command that already knows or guesses the display number can
+still connect to an unauthenticated display over it (X11 access control is
+opt-in per display) — a host configuration question (turn on real
+authentication for that display, or stop publishing it), not something this
+module can fix.
 """
 from __future__ import annotations
 
@@ -712,8 +717,25 @@ def _x11_authority_binds(writable_dirs: list[str], uid: int) -> list[str]:
     """``--bind /dev/null <path>`` for every X-authority cookie FILE on disk
     this jail's read-only root bind would otherwise leave readable: the path
     ``XAUTHORITY`` names in the PARENT (unjailed) environment when it is set,
-    and ``~/.Xauthority`` (the default xauth falls back to when XAUTHORITY is
-    unset). ``_base_args`` already strips DISPLAY/XAUTHORITY/WAYLAND_DISPLAY/
+    ``~/.Xauthority`` (the default xauth falls back to when XAUTHORITY is
+    unset), and a running Bot Desktop's own cookie. That last one is not a
+    special case of the first: ``tools/environments/local.py``'s
+    ``_make_run_env`` merges ``tools.bot_desktop.runtime.published_env()``
+    into the spawned CHILD's run_env only — it never touches this (or any)
+    process's own ``os.environ`` (see that module's own docstring on why: it
+    is called from every browser/cua-driver env builder and must stay a pure
+    read) — so reading ``os.environ["XAUTHORITY"]`` alone misses the Bot
+    Desktop's cookie entirely while still handing it to the jailed command's
+    environment. Two more candidates cover it: ``published_env()``'s own
+    XAUTHORITY value (the live path, when a desktop is actually running) and
+    ``tools.bot_desktop.runtime.state_dir() / "Xauthority"`` directly (the
+    cookie file by its fixed location, covering a stale cookie left on disk
+    after the desktop has stopped publishing). Both imports are best-effort:
+    an installation without the Bot Desktop feature (or one where importing
+    it fails for any other reason) simply contributes no extra candidate,
+    same as every other optional integration point in this file.
+
+    ``_base_args`` already strips DISPLAY/XAUTHORITY/WAYLAND_DISPLAY/
     DBUS_SESSION_BUS_ADDRESS from the JAILED command's own environment — that
     takes away the HANDLE a program reads to find the cookie by name; this
     takes away the COOKIE FILE itself, so a command that already knows (or
@@ -737,6 +759,14 @@ def _x11_authority_binds(writable_dirs: list[str], uid: int) -> list[str]:
     if xauth_env:
         candidates.append(xauth_env)
     candidates.append(str(Path.home() / ".Xauthority"))
+    try:
+        from tools.bot_desktop.runtime import published_env, state_dir
+        bot_xauth = published_env().get("XAUTHORITY", "")
+        if bot_xauth:
+            candidates.append(bot_xauth)
+        candidates.append(str(state_dir() / "Xauthority"))
+    except Exception:
+        pass  # no Bot Desktop integration on this install: no extra candidate
     hidden_roots = ("/tmp", "/var/tmp", f"/run/user/{uid}")
     seen: set[str] = set()
     args: list[str] = []
