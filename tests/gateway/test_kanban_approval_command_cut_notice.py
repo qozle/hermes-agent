@@ -59,3 +59,25 @@ def test_flatten_command_with_cut_notice_still_scrubs_control_characters():
     flat = kwn._flatten_command_with_cut_notice("echo hi\nrm -rf /\necho done", 600)
     assert "\n" not in flat
     assert "echo hi" in flat and "rm -rf /" in flat and "echo done" in flat
+
+
+def test_flatten_command_with_cut_notice_uses_true_length_to_report_the_real_total_dropped():
+    """Round 2 of finding 12: ``text`` handed in may already be a truncated stored copy (the
+    card's own storage-length cut), so the dropped count computed from ITS length alone
+    understates what the whole chain actually hid. Passing the command's true original length
+    fixes the count to what was really dropped overall -- these are the reviewer's exact probe
+    numbers: a 21,030-char command, stored-cut to 20,000, must report 20,430 dropped here (not
+    19,400, which is what counting only the already-cut 20,000-char copy would give)."""
+    already_cut_stored_copy = "y" * 20000
+    flat = kwn._flatten_command_with_cut_notice(already_cut_stored_copy, 600, true_length=21030)
+    assert flat.startswith("y" * 600)
+    assert "20430 more characters not shown" in flat
+    assert "19400 more characters not shown" not in flat
+
+
+def test_flatten_command_with_cut_notice_true_length_never_undercounts_the_visible_text():
+    """A true_length smaller than what's actually in hand must not mask characters that ARE
+    being cut from the text passed in -- the dropped count is never less than what's visibly
+    missing from ``text`` itself."""
+    flat = kwn._flatten_command_with_cut_notice("z" * 1000, 50, true_length=10)
+    assert "950 more characters not shown" in flat

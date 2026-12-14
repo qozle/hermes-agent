@@ -42,7 +42,7 @@ def test_request_and_approve_round_trip(kanban_home, monkeypatch):
     _cfg(monkeypatch, kanban_mode="coordinator", timeout=60)
     with kbc.connect() as conn:
         tid = _running_card(conn)
-        token = ak.post_request(conn, tid, command="sudo systemctl restart etc-dashboard-dev",
+        token, _hmac_key = ak.post_request(conn, tid, command="sudo systemctl restart etc-dashboard-dev",
                                 description="Aim: serve the new template", pattern_key="service restart",
                                 profile="sonnet-high")
         ev = conn.execute(
@@ -65,7 +65,7 @@ def test_wait_returns_the_decision_and_heartbeats(kanban_home, monkeypatch):
     _cfg(monkeypatch, kanban_mode="coordinator")
     with kbc.connect() as conn:
         tid = _running_card(conn)
-        token = ak.post_request(conn, tid, command="rm -rf build", description="clean",
+        token, _hmac_key = ak.post_request(conn, tid, command="rm -rf build", description="clean",
                                 pattern_key="rm -rf", profile=None)
         beats = []
         polls = {"n": 0}
@@ -91,7 +91,7 @@ def test_wait_times_out_as_timeout(kanban_home, monkeypatch):
     _cfg(monkeypatch, kanban_mode="coordinator")
     with kbc.connect() as conn:
         tid = _running_card(conn)
-        token = ak.post_request(conn, tid, command="x", description="y", pattern_key="z", profile=None)
+        token, _hmac_key = ak.post_request(conn, tid, command="x", description="y", pattern_key="z", profile=None)
         clock = [0.0]
 
         def mono():

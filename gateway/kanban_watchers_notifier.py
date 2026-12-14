@@ -485,7 +485,7 @@ def _fmt_timed_out(ev, n) -> tuple:
     return t("gateway.kanban.ping.timed_out", head=n.head, span=span), None, None
 
 
-def _flatten_command_with_cut_notice(text: str, limit: int) -> str:
+def _flatten_command_with_cut_notice(text: str, limit: int, *, true_length: Optional[int] = None) -> str:
     """Like :func:`_flatten_one_line` (same control/invisible-character scrub and whitespace
     collapse) but for the one field here a reader could mistake a silent cut for the whole
     truth: the worker's own ``command``. ``_flatten_one_line``'s bare trailing ``…`` reads as
@@ -493,12 +493,24 @@ def _flatten_command_with_cut_notice(text: str, limit: int) -> str:
     decisive part sits past the cut (finding 12, security-scan-hermes-fork-2026-12-11.md). When
     display must drop characters this instead names how many were dropped, so nobody can answer
     an approval request believing they have seen the whole command when they have not.
+
+    ``true_length`` is the command's true, uncut length before any EARLIER truncation already
+    applied to ``text`` (for example the card's own storage cut,
+    ``tools/approval_kanban.py::_mark_stored_cut``). Without it the dropped count can only
+    measure what THIS function cuts from whatever (possibly already-cut) text it was handed,
+    which understates the true total for a command long enough to hit both cuts: a
+    21,030-character command, stored-cut to 20,000, used to report "19400 more characters not
+    shown" here when 20,430 characters had actually never reached this display at all. Passing
+    the original length fixes the count without needing the original text. The count never goes
+    below what is visibly missing from ``text`` itself, so a caller is never told less was cut
+    than actually was.
     """
     scrubbed = "".join(" " if unicodedata.category(ch) in ("Cc", "Cf") else ch for ch in text)
     collapsed = " ".join(scrubbed.split())
-    if len(collapsed) <= limit:
+    total = max(true_length, len(collapsed)) if true_length is not None else len(collapsed)
+    if total <= limit:
         return collapsed
-    dropped = len(collapsed) - limit
+    dropped = total - limit
     return f"{collapsed[:limit].rstrip()} …[{dropped} more characters not shown]"
 
 
@@ -529,7 +541,13 @@ def _fmt_approval_requested(ev, n) -> tuple:
     payload = ev.payload or {}
     token = str(payload.get("token") or "")
     aim = _flatten_one_line(str(payload.get("aim") or ""), 400)
-    command = _flatten_command_with_cut_notice(str(payload.get("command") or ""), 600)
+    raw_length = payload.get("command_length")
+    try:
+        true_length = int(raw_length) if raw_length is not None else None
+    except (TypeError, ValueError):
+        true_length = None
+    command = _flatten_command_with_cut_notice(
+        str(payload.get("command") or ""), 600, true_length=true_length)
     msg = t("gateway.kanban.ping.approval_requested", head=n.head, aim=aim, command=command,
             task_id=n.task_id, token=token)
     handoff = t("gateway.kanban.wake.approval_handoff", task_id=n.task_id, token=token,

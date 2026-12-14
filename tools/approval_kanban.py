@@ -75,33 +75,72 @@ def coordinator_relay_active() -> bool:
     return worker_task_id() is not None and kanban_mode() == "coordinator"
 
 
+def _mark_stored_cut(command: str, limit: int) -> tuple[str, int]:
+    """Cut ``command`` to ``limit`` characters for storage, returning ``(stored, true_length)``.
+
+    When the command is longer than ``limit`` the stored copy is not a bare truncation: it ends
+    with its own cut-notice marker naming how many characters were dropped, so a card reader
+    looking at the raw stored ``command`` field sees it is incomplete instead of mistaking the
+    cut for the whole command (the earlier version of this cut had no marker at all, which was
+    finding 12 again with the cut moved from 2,000 to 20,000 characters). This is a different
+    cut from the gateway's own 600-character display truncation
+    (``gateway/kanban_watchers_notifier.py::_flatten_command_with_cut_notice``); ``true_length``
+    is returned so that layer can report how much was dropped from the ORIGINAL command, not
+    just from this already-cut stored copy (compounding the two produced an undercount: a
+    21,030-character command showed "19400 more characters not shown" when 20,430 had actually
+    been dropped).
+    """
+    true_length = len(command)
+    if true_length <= limit:
+        return command, true_length
+    dropped = true_length - limit
+    marker = f"\n…[{dropped} more characters not shown -- over the {limit}-character card storage limit]"
+    return command[:limit] + marker, true_length
+
+
 def post_request(conn: Any, task_id: str, *, command: str, description: str,
-                 pattern_key: str, profile: Optional[str], exec_command: Optional[str] = None) -> str:
-    """Append the ``approval_requested`` event; returns its token.
+                 pattern_key: str, profile: Optional[str], exec_command: Optional[str] = None
+                 ) -> tuple[str, bytes]:
+    """Append the ``approval_requested`` event; returns ``(token, hmac_key)``.
 
     ``exec_command`` is the exact string that will actually run if this request is approved —
-    for :func:`coordinator_decision` that is the RAW (unredacted) command, distinct from the
+    for :func:`decision_matches_command` that is the RAW (unredacted) command, distinct from the
     redacted/truncated copy stored here for display; it defaults to ``command`` for direct
-    callers (and tests) that have nothing more precise to bind. Its sha256 digest is stored as
-    ``command_digest`` and never the string itself, so later code (and anyone reading the card)
-    can confirm what will run still matches what was asked about, without a second copy of the
-    command — possibly past the display cut — sitting in the event a second time.
+    callers (and tests) that have nothing more precise to bind.
+
+    The binding digest (``command_digest``) is an HMAC-SHA256 of ``exec_command``, keyed with a
+    fresh random ``hmac_key`` generated here and returned alongside the token — never written to
+    the card. The worker process checks it before running the command
+    (:func:`decision_matches_command`); nobody else can, and nobody else needs to. An earlier
+    version stored a plain, unkeyed sha256 of the raw command next to its redacted display copy;
+    that let anyone who could read the card brute-force a short masked secret (a 4-digit
+    ``PGPASSWORD``, say) against the published hash offline in well under a second. Keying the
+    digest with a secret that stays only in this process's memory removes that: the stored value
+    alone, with no key, cannot be tested against candidate commands.
+
+    The stored ``command`` text is capped at ``_STORED_COMMAND_LIMIT`` characters
+    (:func:`_mark_stored_cut`); the event also carries ``command_length`` — the command's true,
+    uncut length — so the display layer can report how much was dropped from the ORIGINAL
+    command rather than compounding two cuts into an undercount.
     """
     from hermes_cli import kanban_db as kb
     token = secrets.token_hex(4)
     digest_source = command if exec_command is None else exec_command
-    command_digest = hashlib.sha256(digest_source.encode("utf-8")).hexdigest()
+    hmac_key = secrets.token_bytes(32)
+    command_digest = hmac.new(hmac_key, digest_source.encode("utf-8"), hashlib.sha256).hexdigest()
+    stored_command, true_length = _mark_stored_cut(command, _STORED_COMMAND_LIMIT)
     with kb.write_txn(conn):
         kb._append_event(conn, task_id, APPROVAL_REQUESTED, {
             "token": token,
-            "command": command[:_STORED_COMMAND_LIMIT],
+            "command": stored_command,
+            "command_length": true_length,
             "command_digest": command_digest,
             "aim": description[:600],
             "pattern_key": pattern_key,
             "profile": profile,
             "run_id": _current_run_id(conn, task_id),
         })
-    return token
+    return token, hmac_key
 
 
 def _current_run_id(conn: Any, task_id: str) -> Optional[int]:
@@ -124,8 +163,12 @@ def read_decision(conn: Any, task_id: str, token: str) -> Optional[dict]:
 
 
 def request_command_digest(conn: Any, task_id: str, token: str) -> Optional[str]:
-    """The sha256 digest recorded on the ``approval_requested`` event for ``token``, or None
-    when no matching request exists on this card (an unknown or already-superseded token)."""
+    """The HMAC-SHA256 digest recorded on the ``approval_requested`` event for ``token``, or
+    None when no matching request exists on this card (an unknown or already-superseded
+    token). The digest alone proves nothing: it is keyed with a per-request secret that lives
+    only in the requesting process's memory (:func:`post_request`'s ``hmac_key``), never on the
+    card, so recomputing or comparing it needs that key too (:func:`decision_matches_command`).
+    """
     from hermes_cli import kanban_db as kb
     rows = conn.execute(
         "SELECT payload FROM task_events WHERE task_id = ? AND kind = ? ORDER BY id DESC LIMIT 50",
@@ -139,16 +182,21 @@ def request_command_digest(conn: Any, task_id: str, token: str) -> Optional[str]
     return None
 
 
-def decision_matches_command(conn: Any, task_id: str, token: str, command: str) -> bool:
-    """True only when ``command`` still hashes to the digest recorded on the request event for
-    ``token``. An approval token names a REQUEST, not the exact command by itself, so a caller
-    about to treat a decision as consent must recompute and compare this digest first — a
-    missing or mismatched digest means the record no longer speaks for ``command`` and the
-    decision must not be read as approval of it."""
+def decision_matches_command(conn: Any, task_id: str, token: str, command: str, hmac_key: bytes) -> bool:
+    """True only when ``command``, HMAC'd with the SAME per-request ``hmac_key`` returned by
+    :func:`post_request`, matches the digest recorded on the request event for ``token``. An
+    approval token names a REQUEST, not the exact command by itself, so a caller about to treat
+    a decision as consent must recompute and compare this digest first — a missing or mismatched
+    digest means the record no longer speaks for ``command`` and the decision must not be read
+    as approval of it. ``hmac_key`` must be the exact key ``post_request`` generated for this
+    same request: only the process that made the request can run this check from the card
+    alone, by design.
+    """
     digest = request_command_digest(conn, task_id, token)
     if not digest:
         return False
-    return hmac.compare_digest(digest, hashlib.sha256(command.encode("utf-8")).hexdigest())
+    recomputed = hmac.new(hmac_key, command.encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(digest, recomputed)
 
 
 def post_decision(conn: Any, task_id: str, token: str, *, decision: str,
@@ -202,10 +250,12 @@ def coordinator_decision(*, command: str, description: str, pattern_key: str) ->
     ``(decision, note)``. Any board failure reads as ``deny`` with the error as note.
 
     An approval covers the EXACT command recorded at request time, never just the token: before
-    an ``approve`` decision is trusted, this recomputes ``command``'s sha256 and compares it to
-    the digest the request event carries (:func:`decision_matches_command`). A mismatch — the
-    record no longer speaks for this exact command — is read as a denial, the same as an
-    explicit deny, so nothing can run on an approval that was given to a different command.
+    an ``approve`` decision is trusted, this recomputes an HMAC of ``command`` — keyed with the
+    same per-request key :func:`post_request` generated and handed back here, held only in this
+    process's memory, never written to the card — and compares it to the digest the request
+    event carries (:func:`decision_matches_command`). A mismatch — the record no longer speaks
+    for this exact command — is read as a denial, the same as an explicit deny, so nothing can
+    run on an approval that was given to a different command.
     """
     task_id = worker_task_id()
     assert task_id is not None
@@ -215,7 +265,7 @@ def coordinator_decision(*, command: str, description: str, pattern_key: str) ->
         from agent.redact import redact_sensitive_text
         conn = kbc.connect()
         redacted_description = redact_sensitive_text(description)
-        token = post_request(
+        token, hmac_key = post_request(
             conn, task_id, command=redact_sensitive_text(command),
             description=redacted_description, pattern_key=pattern_key,
             profile=os.environ.get("HERMES_PROFILE") or None,
@@ -239,7 +289,7 @@ def coordinator_decision(*, command: str, description: str, pattern_key: str) ->
         )
         decision, note = wait_for_decision(
             conn, task_id, token, timeout_s=approval_timeout_seconds(), heartbeat=_beat)
-        if decision == "approve" and not decision_matches_command(conn, task_id, token, command):
+        if decision == "approve" and not decision_matches_command(conn, task_id, token, command, hmac_key):
             # Never log `token` itself here -- see the no-token-in-logs note above.
             logger.warning(
                 "kanban approval relay: %s (handle %s) approved but the request event no "
