@@ -728,25 +728,117 @@ def _hidden_unix_socket_binds(writable_dirs: list[str], uid: int) -> list[str]:
 _X11_SERVER_BASENAMES = ("Xvfb", "Xorg", "Xvnc", "Xtigervnc", "Xwayland")
 
 
+def _parses_as_xauthority_entry(data: bytes) -> bool:
+    """Cheap shape check, not a real Xau(3) parser: true when *data* opens
+    with at least one well-formed length-prefixed entry (family, address,
+    display number, auth name, auth data — each of the latter four is a
+    16-bit big-endian length followed by that many bytes). It deliberately
+    does not validate the family value itself (new address families get
+    added over time and this has no business rejecting one) — only that the
+    length fields are internally consistent and fit inside the data, which
+    an arbitrary file named by an attacker essentially never satisfies by
+    chance (a directory can't even reach this far — see
+    ``_is_regular_xauth_like_file``), while a genuine cookie xauth itself
+    wrote always does.
+    """
+    offset = 0
+
+    def read_u16() -> int:
+        nonlocal offset
+        if offset + 2 > len(data):
+            raise ValueError("short")
+        value = int.from_bytes(data[offset:offset + 2], "big")
+        offset += 2
+        return value
+
+    def skip_field() -> None:
+        nonlocal offset
+        length = read_u16()
+        if offset + length > len(data):
+            raise ValueError("short")
+        offset += length
+
+    try:
+        read_u16()  # family
+        skip_field()  # address
+        skip_field()  # display number
+        skip_field()  # auth name
+        skip_field()  # auth data
+    except ValueError:
+        return False
+    return True
+
+
+def _is_regular_xauth_like_file(path: str) -> bool:
+    """True only when *path* (after resolving symlinks) names a REGULAR file
+    whose content parses as an X-authority entry. Both checks exist because
+    the only caller passes in a value taken straight from a process's own
+    argv (see ``_x11_server_auth_files``'s docstring: that value is chosen
+    by whoever started the process, i.e. the party this jail exists to
+    confine) — a directory, device node or fifo named there must never
+    reach bwrap's ``--bind`` (binding one onto an unrelated path breaks
+    every LATER jailed spawn that path's identity check would otherwise have
+    protected, not just this one bind), and a regular file that is not even
+    shaped like a cookie is refused outright as the cheapest guard against
+    naming some arbitrary readable file (a card's own source file, say) as
+    the thing to hide.
+    """
+    try:
+        real = os.path.realpath(path)
+        st = os.stat(real)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    try:
+        with open(real, "rb") as f:
+            data = f.read(4096)
+    except OSError:
+        return False
+    return _parses_as_xauthority_entry(data)
+
+
 def _x11_server_auth_files(proc_root: str = "/proc") -> list[str]:
     """The file named after ``-auth`` in the argv of every running X server
     process, read straight from ``<proc_root>/<pid>/cmdline`` (the NUL-
     separated argv Linux exposes per process — the same source a jailed
     ``ps`` already reads, since this jail shares the host's PID namespace;
     this function exists only to hide the FILE that argv names, never the
-    argv itself — see ``_x11_authority_binds``). A process counts as an X
-    server when ``os.path.basename(argv[0])`` is one of
-    ``_X11_SERVER_BASENAMES`` (Xvfb, Xorg, Xvnc, Xtigervnc, Xwayland).
+    argv itself — see ``_x11_authority_binds``).
+
+    Both the process's identity and the ``-auth`` value itself are input
+    THE PROCESS BEING SCANNED CHOSE, not a fact this jail can trust on its
+    own: ``argv[0]`` is one `exec -a NAME` away from reading ``Xvfb`` for a
+    process that is nothing of the kind, and the ``-auth`` argument is free
+    text that needs no file on disk at all (round 3 security review — a
+    command running INSIDE a jail is one shell line away from starting such
+    a process, because this jail shares the host's PID namespace by design).
+    So a process counts as an X server only when BOTH
+    ``os.path.basename(argv[0])`` AND ``os.path.basename(os.readlink(.../exe))``
+    are one of ``_X11_SERVER_BASENAMES`` (Xvfb, Xorg, Xvnc, Xtigervnc,
+    Xwayland) — ``argv[0]`` is forgeable, ``/proc/<pid>/exe`` names the real
+    binary the kernel executed and is not — and a candidate ``-auth`` value
+    is kept only when it is an absolute path AND
+    ``_is_regular_xauth_like_file`` accepts it (a regular file whose content
+    parses as an X-authority entry). A relative value is dropped rather than
+    resolved against this (the builder's) cwd, which would let a forged
+    process cover an unrelated file there.
+
     *proc_root* defaults to the real ``/proc`` and is a parameter purely so a
     test can point it at a fake tree instead of the real, system-wide process
     list — which would make a test's outcome depend on whatever happens to be
     running on whatever host it executes on.
 
     Best-effort throughout: a PID directory that disappears between the
-    listdir and the read (the process exited), or a ``cmdline`` this process
-    cannot read, is silently skipped rather than raising — the caller must
-    still get a jail even on a host whose /proc is actively changing
-    underneath it.
+    listdir and the read (the process exited), or a ``cmdline``/``exe`` this
+    process cannot read, is silently skipped rather than raising — the
+    caller must still get a jail even on a host whose /proc is actively
+    changing underneath it. What these checks do NOT close: a forger that
+    controls a real X-server binary's PID (none of these processes run as
+    this jail's confined party in the first place) still passes every check
+    here, and the argv of a genuine or forged candidate alike stays visible
+    to a jailed ``ps`` regardless (no --unshare-pid) — see the module and
+    ``_x11_authority_binds`` docstrings for the full residual.
     """
     found: list[str] = []
     try:
@@ -756,8 +848,9 @@ def _x11_server_auth_files(proc_root: str = "/proc") -> list[str]:
     for name in entries:
         if not name.isdigit():
             continue
+        pid_dir = os.path.join(proc_root, name)
         try:
-            with open(os.path.join(proc_root, name, "cmdline"), "rb") as f:
+            with open(os.path.join(pid_dir, "cmdline"), "rb") as f:
                 raw = f.read()
         except OSError:
             continue
@@ -766,9 +859,20 @@ def _x11_server_auth_files(proc_root: str = "/proc") -> list[str]:
             continue
         if os.path.basename(argv[0]) not in _X11_SERVER_BASENAMES:
             continue
+        try:
+            exe_target = os.readlink(os.path.join(pid_dir, "exe"))
+        except OSError:
+            continue
+        if os.path.basename(exe_target) not in _X11_SERVER_BASENAMES:
+            continue
         for i, arg in enumerate(argv):
-            if arg == "-auth" and i + 1 < len(argv):
-                found.append(argv[i + 1])
+            if arg != "-auth" or i + 1 >= len(argv):
+                continue
+            candidate = argv[i + 1]
+            if not os.path.isabs(candidate):
+                continue
+            if _is_regular_xauth_like_file(candidate):
+                found.append(candidate)
     return found
 
 
@@ -806,7 +910,15 @@ def _x11_authority_binds(writable_dirs: list[str], uid: int, proc_root: str = "/
     listens with its own ``-auth`` cookie). The jail shares the host's PID
     namespace (no --unshare-pid), so a jailed ``ps`` already shows that
     server's argv; reading ``/proc/<pid>/cmdline`` here only to hide the FILE
-    it names, not the argv itself.
+    it names, not the argv itself. Unlike the other two, THIS source is input
+    a process running inside a jail can choose (round 3 security review: one
+    ``exec -a Xvfb ... -auth <anything>`` line, no file on disk required) —
+    ``_x11_server_auth_files`` is where that is handled, by requiring
+    ``/proc/<pid>/exe`` (not just the forgeable ``argv[0]``) to name a real
+    X-server binary and the ``-auth`` value to be an absolute path to an
+    existing regular file that parses as an X-authority entry; a directory,
+    device, fifo or relative path never reaches this function's own
+    candidate list at all, so it can never reach bwrap's ``--bind``.
 
     ``_base_args`` already strips DISPLAY/XAUTHORITY/WAYLAND_DISPLAY/
     DBUS_SESSION_BUS_ADDRESS from the JAILED command's own environment — that
@@ -814,14 +926,16 @@ def _x11_authority_binds(writable_dirs: list[str], uid: int, proc_root: str = "/
     takes away the COOKIE FILE itself, so a command that already knows (or
     guesses) a display's socket cannot still authenticate against it by
     reading the file straight off disk. What this still leaves open, even
-    with all three sources covered: a cookie COPY at a path none of the
-    three names; a cookie inside this invocation's own writable allow-list
-    (excluded below on purpose — not this function's business); the X
-    server's argv itself, still visible to a jailed ``ps`` because this jail
-    has no PID namespace; and the display's abstract-namespace socket itself
-    for a display with no authentication at all, or one whose number a
-    jailed command guesses (module docstring) — none of that is something
-    this filesystem-only jail can close.
+    with all three sources covered and the round 3 shape checks in place: a
+    cookie COPY at a path none of the three names; a cookie inside this
+    invocation's own writable allow-list (excluded below on purpose — not
+    this function's business); a GENUINE X server's own real cookie file can
+    still be named by a forged process and gets hidden (working as intended,
+    not a gap); the X server's argv itself, still visible to a jailed ``ps``
+    because this jail has no PID namespace; and the display's
+    abstract-namespace socket itself for a display with no authentication at
+    all, or one whose number a jailed command guesses (module docstring) —
+    none of that is something this filesystem-only jail can close.
 
     Same two exclusions as ``_hidden_unix_socket_binds``: a path already
     inside this invocation's own writable allow-list is left alone (not this

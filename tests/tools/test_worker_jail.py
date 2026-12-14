@@ -650,27 +650,61 @@ def test_x11_authority_binds_hides_bot_desktop_cookie_at_its_fixed_state_dir_pat
 # --- X server -auth argv scanning (round 2 review item 1): the cookie file
 # source the other two miss -- a display started with an explicit,
 # non-default -auth path (the live case the card measured on this host: no
-# Bot Desktop, no XAUTHORITY, yet a real Xvfb listens with its own cookie) ---
+# Bot Desktop, no XAUTHORITY, yet a real Xvfb listens with its own cookie).
+# Round 3 security review: the candidate PID's identity (argv0 alone is
+# forgeable via `exec -a Xvfb`) and the -auth value itself (free text, no
+# file required) are both chosen by the process being scanned -- the tests
+# below also cover the round-3 checks that stop a forged candidate reaching
+# bwrap's --bind: an absolute-path requirement, a regular-file + X-authority
+# shape check on the named file, and an /proc/<pid>/exe basename check. ---
+
+def _write_fake_xauthority(path: Path, auth_name: bytes = b"MIT-MAGIC-COOKIE-1",
+                            data: bytes = b"\x11" * 16) -> None:
+    """Write bytes shaped like one real Xau(3) entry (a 16-bit family
+    followed by four 16-bit-length-prefixed fields) so
+    wj._is_regular_xauth_like_file's shape check accepts it -- the same
+    shape a real ``xauth`` binary writes, without needing one installed."""
+    def field(b: bytes) -> bytes:
+        return len(b).to_bytes(2, "big") + b
+    family = (256).to_bytes(2, "big")  # FamilyLocal
+    path.write_bytes(family + field(b"localhost") + field(b"99") + field(auth_name) + field(data))
+
+
+def _make_fake_x_server_proc(proc_root: Path, pid: str, argv: list[str],
+                              exe_basename: str = "Xvfb") -> None:
+    """Build one fake ``/proc/<pid>/{cmdline,exe}`` pair: cmdline carries the
+    literal (forgeable) argv, and exe is a symlink whose BASENAME is
+    *exe_basename* -- round 3 requires this to independently agree with
+    argv[0] before counting the process as a real X server at all. The
+    symlink's target need not exist; os.readlink only reads the link's own
+    text, it never resolves or stats the target."""
+    pid_dir = proc_root / pid
+    pid_dir.mkdir()
+    (pid_dir / "cmdline").write_bytes(b"\x00".join(a.encode() for a in argv) + b"\x00")
+    (pid_dir / "exe").symlink_to(f"/usr/bin/{exe_basename}")
+
 
 def test_x11_server_auth_files_reads_auth_arg_from_fake_proc_cmdline():
     """Pure-parsing test for the helper itself, no monkeypatching of real
     /proc needed: a fake proc tree with one Xvfb entry (started with
-    -auth <cookie>), one unrelated process, and one non-numeric entry (the
-    shape /proc actually has -- "self", "net", ...). Only the Xvfb's -auth
-    target comes back."""
+    -auth <cookie>, argv0 AND /proc/<pid>/exe both naming Xvfb, the cookie a
+    real regular file shaped like an X-authority entry), one unrelated
+    process, and one non-numeric entry (the shape /proc actually has --
+    "self", "net", ...). Only the Xvfb's -auth target comes back.
+    """
     base = Path(tempfile.mkdtemp(prefix="worker_jail_x11_proc_parse_probe_", dir=os.getcwd()))
     try:
         proc_root = base / "fake_proc"
         proc_root.mkdir()
-        xvfb_dir = proc_root / "4321"
-        xvfb_dir.mkdir()
-        xvfb_argv = ["/usr/bin/Xvfb", ":99", "-screen", "0", "1920x1080x24", "-auth", "/some/cookie/path"]
-        (xvfb_dir / "cmdline").write_bytes(b"\x00".join(a.encode() for a in xvfb_argv) + b"\x00")
+        cookie = base / "cookie_file"
+        _write_fake_xauthority(cookie)
+        xvfb_argv = ["/usr/bin/Xvfb", ":99", "-screen", "0", "1920x1080x24", "-auth", str(cookie)]
+        _make_fake_x_server_proc(proc_root, "4321", xvfb_argv)
         bash_dir = proc_root / "17"
         bash_dir.mkdir()
         (bash_dir / "cmdline").write_bytes(b"/usr/bin/bash\x00-c\x00true\x00")
         (proc_root / "self").mkdir()  # non-numeric: must not raise or match
-        assert wj._x11_server_auth_files(proc_root=str(proc_root)) == ["/some/cookie/path"]
+        assert wj._x11_server_auth_files(proc_root=str(proc_root)) == [str(cookie)]
     finally:
         shutil.rmtree(base, ignore_errors=True)
 
@@ -689,13 +723,86 @@ def test_x11_server_auth_files_empty_for_fake_proc_with_no_x_server():
         shutil.rmtree(base, ignore_errors=True)
 
 
+def test_x11_server_auth_files_drops_non_absolute_auth_value():
+    """Round 3 requirement (a): a relative -auth value is dropped outright,
+    never resolved against the builder's own cwd (which a forged process
+    could use to cover an unrelated file there)."""
+    base = Path(tempfile.mkdtemp(prefix="worker_jail_x11_proc_relative_probe_", dir=os.getcwd()))
+    try:
+        proc_root = base / "fake_proc"
+        proc_root.mkdir()
+        xvfb_argv = ["/usr/bin/Xvfb", ":99", "-auth", "relative/cookie/path"]
+        _make_fake_x_server_proc(proc_root, "4321", xvfb_argv)
+        assert wj._x11_server_auth_files(proc_root=str(proc_root)) == []
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_x11_server_auth_files_drops_directory_auth_value():
+    """Round 3 requirement (b), the measured break-everything case: -auth
+    naming a DIRECTORY (e.g. /usr) must never be returned as a bind target --
+    binding /dev/null onto a directory fails to build every later jailed
+    spawn, not just this one."""
+    base = Path(tempfile.mkdtemp(prefix="worker_jail_x11_proc_dir_probe_", dir=os.getcwd()))
+    try:
+        proc_root = base / "fake_proc"
+        proc_root.mkdir()
+        a_directory = base / "looks_like_a_cookie_but_is_a_dir"
+        a_directory.mkdir()
+        xvfb_argv = ["/usr/bin/Xvfb", ":99", "-auth", str(a_directory)]
+        _make_fake_x_server_proc(proc_root, "4321", xvfb_argv)
+        assert wj._x11_server_auth_files(proc_root=str(proc_root)) == []
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_x11_server_auth_files_drops_when_exe_basename_does_not_match():
+    """Round 3 requirement (c), the live attack verbatim: argv0 can be
+    forged to read Xvfb via `exec -a Xvfb ...` with no real X server behind
+    it at all. /proc/<pid>/exe (not forgeable the same way) must also agree
+    before the process counts as an X server -- here it points at a plain
+    shell, so the candidate must never be returned even though the file it
+    names is a perfectly real, valid-shaped cookie."""
+    base = Path(tempfile.mkdtemp(prefix="worker_jail_x11_proc_forged_exe_probe_", dir=os.getcwd()))
+    try:
+        proc_root = base / "fake_proc"
+        proc_root.mkdir()
+        cookie = base / "cookie_file"
+        _write_fake_xauthority(cookie)
+        forged_argv = ["Xvfb", "-c", "sleep 30", "dummy", "-auth", str(cookie)]
+        _make_fake_x_server_proc(proc_root, "4321", forged_argv, exe_basename="sh")
+        assert wj._x11_server_auth_files(proc_root=str(proc_root)) == []
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_x11_server_auth_files_drops_file_that_does_not_parse_as_xauthority():
+    """Round 3 requirement (c)'s second half: even a genuine Xvfb process
+    (argv0 and exe both agree) naming a REGULAR, EXISTING file is refused
+    when that file's content is not shaped like an X-authority entry -- the
+    cheap guard against naming some arbitrary readable file (a card's own
+    source file, say) as the cookie to hide."""
+    base = Path(tempfile.mkdtemp(prefix="worker_jail_x11_proc_badshape_probe_", dir=os.getcwd()))
+    try:
+        proc_root = base / "fake_proc"
+        proc_root.mkdir()
+        not_a_cookie = base / "not_a_cookie.txt"
+        not_a_cookie.write_text("just some arbitrary readable text, not an Xauthority file")
+        xvfb_argv = ["/usr/bin/Xvfb", ":99", "-auth", str(not_a_cookie)]
+        _make_fake_x_server_proc(proc_root, "4321", xvfb_argv)
+        assert wj._x11_server_auth_files(proc_root=str(proc_root)) == []
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def test_x11_authority_binds_hides_auth_file_named_in_fake_x_server_argv(monkeypatch):
     """Red at 36a26fe4 (round 2 head): _x11_authority_binds had no proc-
     scanning candidate at all, so a display started with an explicit,
     non-default -auth path -- neither XAUTHORITY nor ~/.Xauthority nor any
     Bot Desktop location names it -- was never hidden. XAUTHORITY unset, no
     ~/.Xauthority, no Bot Desktop; a fake proc tree is the only source that
-    can find this cookie."""
+    can find this cookie. The genuine cookie (argv0 and exe agree, absolute
+    path, real X-authority shape) is still bound after the round 3 checks."""
     base = Path(tempfile.mkdtemp(prefix="worker_jail_xauth_x11_proc_probe_", dir=os.getcwd()))
     try:
         fake_home = base / "home_without_xauthority"
@@ -706,13 +813,11 @@ def test_x11_authority_binds_hides_auth_file_named_in_fake_x_server_argv(monkeyp
         monkeypatch.setattr("tools.bot_desktop.runtime.state_dir", lambda: fake_home / "no-such-state-dir")
 
         cookie = base / "display_auth_cookie"
-        cookie.write_text("x-server-cookie")
+        _write_fake_xauthority(cookie)
         proc_root = base / "fake_proc"
         proc_root.mkdir()
-        xvfb_dir = proc_root / "4242"
-        xvfb_dir.mkdir()
         xvfb_argv = ["/usr/bin/Xvfb", ":99", "-screen", "0", "1280x1024x24", "-auth", str(cookie)]
-        (xvfb_dir / "cmdline").write_bytes(b"\x00".join(a.encode() for a in xvfb_argv) + b"\x00")
+        _make_fake_x_server_proc(proc_root, "4242", xvfb_argv)
 
         binds = wj._x11_authority_binds(writable_dirs=[], uid=4242, proc_root=str(proc_root))
         targets = {binds[i + 2] for i, a in enumerate(binds) if a == "--bind" and binds[i + 1] == "/dev/null"}
@@ -735,13 +840,11 @@ def test_x11_authority_binds_fake_x_server_cookie_skips_writable_allowlist(monke
         monkeypatch.setattr("tools.bot_desktop.runtime.state_dir", lambda: fake_home / "no-such-state-dir")
 
         cookie = base / "workspace_display_auth_cookie"
-        cookie.write_text("x-server-cookie")
+        _write_fake_xauthority(cookie)
         proc_root = base / "fake_proc"
         proc_root.mkdir()
-        xvfb_dir = proc_root / "4242"
-        xvfb_dir.mkdir()
         xvfb_argv = ["/usr/bin/Xvfb", ":99", "-auth", str(cookie)]
-        (xvfb_dir / "cmdline").write_bytes(b"\x00".join(a.encode() for a in xvfb_argv) + b"\x00")
+        _make_fake_x_server_proc(proc_root, "4242", xvfb_argv)
 
         binds = wj._x11_authority_binds(
             writable_dirs=[str(base.resolve())], uid=4242, proc_root=str(proc_root))
@@ -1017,6 +1120,35 @@ class TestLiveJailProbe:
         result = self._run(f"echo ok > {rig['workspace']}/probe.txt && cat {rig['workspace']}/probe.txt")
         assert result.returncode == 0, result.stdout + result.stderr
         assert result.stdout.strip() == "ok"
+
+    # --- round 3 security finding: a forged X-server argv must not break other jails ---
+
+    def test_forged_xvfb_argv_auth_value_cannot_break_other_jailed_spawns(self, rig):
+        """Reproduces the round 3 security review's live attack verbatim:
+        `exec -a Xvfb /bin/sh -c 'sleep 30' dummy -auth <path>` makes a plain
+        shell's argv0 read "Xvfb", with -auth naming a directory (/usr, the
+        card's own measured break-everything case) -- needing no file on
+        disk, and no real X server at all. Before the round 3 fix this
+        process alone made `_x11_authority_binds` emit `--bind /dev/null
+        /usr`, which fails EVERY later jailed spawn ("Can't create file at
+        /usr: Is a directory"), not just one. With the fix (argv0 forgeable,
+        /proc/<pid>/exe is not, and only a regular existing file ever
+        reaches bwrap), the forged process must have no effect at all: a
+        jailed `true` still returns 0 while it is alive.
+        """
+        forged = subprocess.Popen(
+            ["bash", "-c", "exec -a Xvfb /bin/sh -c 'sleep 30' dummy -auth /usr"])
+        try:
+            time.sleep(0.3)  # let the forged process's argv actually land before scanning /proc
+            result = self._run("true")
+            assert result.returncode == 0, result.stdout + result.stderr
+        finally:
+            forged.terminate()
+            try:
+                forged.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                forged.kill()
+                forged.wait(timeout=5)
 
     # --- item 2: worktrees ---
 
