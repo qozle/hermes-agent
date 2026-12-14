@@ -1532,6 +1532,81 @@ class TestLiveJailProbe:
         # 0 (has keys) or 1 (reachable, no keys loaded) both prove the socket works.
         assert "RC=2" not in result.stdout, result.stdout + result.stderr
 
+    # --- F1506: a read-only "/" is not a confinement boundary against a jailed
+    # command that opens an ssh session back to the SAME host -- sshd starts a
+    # brand new, unjailed process tree, so the two things that make that route
+    # work (the account's own ssh key material being READABLE, and
+    # SSH_AUTH_SOCK being explicitly bound back in for git/ssh) are both left
+    # in place by design. This does not characterise a regression: it pins
+    # TODAY'S accepted gap (the module docstring and the dispatch-site comment
+    # are corrected in the same change to stop claiming more than this) so a
+    # future change that silently narrows or widens it is visible here first.
+    # Only the WRITE side is an actual guard -- see the mutation test below for
+    # proof this is not a test that cannot fail.
+
+    @staticmethod
+    def _home_ssh_private_key(rig) -> Path:
+        """A stand-in ssh private key file directly under the fake $HOME this
+        jail runs with -- never inside the workspace or any other allow-listed
+        directory -- so a jailed command able to read it demonstrates the
+        F1506 gap itself, not an allow-listed read."""
+        ssh_dir = rig["base"] / "home" / ".ssh"
+        ssh_dir.mkdir(parents=True, exist_ok=True)
+        key = ssh_dir / "id_ed25519"
+        key.write_text(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+            "FAKE-KEY-MATERIAL-FOR-F1506-TEST\n"
+            "-----END OPENSSH PRIVATE KEY-----\n")
+        key.chmod(0o600)
+        return key
+
+    def test_f1506_ssh_key_material_readable_while_home_write_is_refused(self, rig):
+        """Characterisation of finding F1506: the jail binds ``/`` read-only
+        (``--ro-bind / /`` in ``_base_args``), which includes the account's own
+        ssh key material under ``$HOME/.ssh`` -- a jailed command can read it in
+        full, today, by design of a read-only (not hidden) root bind. What the
+        jail DOES still enforce is the write side: a direct write under $HOME,
+        outside the workspace/allow-list, is refused exactly like any other
+        out-of-allowlist write. Also covers the agent-socket half of F1506 when
+        the host has one (skipped, not failed, when it doesn't -- same as
+        test_ssh_agent_still_reachable_through_hidden_run_user above, which
+        already proves this independently)."""
+        key = self._home_ssh_private_key(rig)
+        read_result = self._run(f"cat {key}")
+        assert read_result.returncode == 0, read_result.stdout + read_result.stderr
+        assert "FAKE-KEY-MATERIAL-FOR-F1506-TEST" in read_result.stdout
+
+        write_result = self._run(f"echo pwned >> {rig['base']}/home/.ssh/authorized_keys")
+        assert write_result.returncode != 0, write_result.stdout + write_result.stderr
+        assert not (rig["base"] / "home" / ".ssh" / "authorized_keys").exists()
+
+        sock = os.environ.get("SSH_AUTH_SOCK", "")
+        if sock and os.path.exists(sock) and sock.startswith(f"/run/user/{os.getuid()}/"):
+            agent_result = self._run("ssh-add -l > /dev/null 2>&1; echo RC=$?")
+            assert "RC=2" not in agent_result.stdout, agent_result.stdout + agent_result.stderr
+
+    def test_f1506_home_write_refusal_goes_red_under_a_mutated_jail(self, rig):
+        """Mutation proof for the one real guard the test above exercises (the
+        write refusal -- the read half characterises an accepted gap, not a
+        promise, so there is no guard there to mutate). With the real jail
+        argv's root bind flipped from ``--ro-bind`` to ``--bind`` (the jail's
+        one filesystem-write guard removed), the exact write the previous test
+        proves refused must now succeed -- proving that assertion is not a
+        test that cannot fail."""
+        self._home_ssh_private_key(rig)
+        target = rig["base"] / "home" / ".ssh" / "authorized_keys_mutant"
+        argv = wj.wrap_worker_subprocess_argv(["bash", "-c", f"echo pwned >> {target}"])
+        mutated = list(argv)
+        for i, tok in enumerate(mutated):
+            if tok == "--ro-bind" and mutated[i + 1:i + 3] == ["/", "/"]:
+                mutated[i] = "--bind"
+                break
+        else:
+            pytest.fail("expected a --ro-bind / / entry in the real jail argv to mutate")
+        result = subprocess.run(mutated, capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert target.exists()
+
     # --- round 2 item 2: every path socket outside the writable binds is hidden ---
 
     def test_arbitrary_path_socket_outside_writable_binds_is_hidden(self, rig):
