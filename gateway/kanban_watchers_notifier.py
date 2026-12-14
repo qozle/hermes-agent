@@ -485,6 +485,35 @@ def _fmt_timed_out(ev, n) -> tuple:
     return t("gateway.kanban.ping.timed_out", head=n.head, span=span), None, None
 
 
+def _flatten_command_with_cut_notice(text: str, limit: int, *, true_length: Optional[int] = None) -> str:
+    """Like :func:`_flatten_one_line` (same control/invisible-character scrub and whitespace
+    collapse) but for the one field here a reader could mistake a silent cut for the whole
+    truth: the worker's own ``command``. ``_flatten_one_line``'s bare trailing ``…`` reads as
+    ordinary truncation styling; an approver who does not notice it can approve a command whose
+    decisive part sits past the cut (finding 12, security-scan-hermes-fork-2026-12-11.md). When
+    display must drop characters this instead names how many were dropped, so nobody can answer
+    an approval request believing they have seen the whole command when they have not.
+
+    ``true_length`` is the command's true, uncut length before any EARLIER truncation already
+    applied to ``text`` (for example the card's own storage cut,
+    ``tools/approval_kanban.py::_mark_stored_cut``). Without it the dropped count can only
+    measure what THIS function cuts from whatever (possibly already-cut) text it was handed,
+    which understates the true total for a command long enough to hit both cuts: a
+    21,030-character command, stored-cut to 20,000, used to report "19400 more characters not
+    shown" here when 20,430 characters had actually never reached this display at all. Passing
+    the original length fixes the count without needing the original text. The count never goes
+    below what is visibly missing from ``text`` itself, so a caller is never told less was cut
+    than actually was.
+    """
+    scrubbed = "".join(" " if unicodedata.category(ch) in ("Cc", "Cf") else ch for ch in text)
+    collapsed = " ".join(scrubbed.split())
+    total = max(true_length, len(collapsed)) if true_length is not None else len(collapsed)
+    if total <= limit:
+        return collapsed
+    dropped = total - limit
+    return f"{collapsed[:limit].rstrip()} …[{dropped} more characters not shown]"
+
+
 # archived / unblocked are claimed (so the cursor advances past them) but
 # intentionally silent (no formatter), and excluded from _WAKE_KINDS so they
 # never wake the creator.
@@ -495,17 +524,30 @@ def _fmt_approval_requested(ev, n) -> tuple:
 
     SECURITY: ``aim`` (and ``command``) are the WORKER'S OWN unverified claim about what it is
     doing — model-authored text, never operator policy — so they must never be rendered in a
-    way that can extend or impersonate this instruction. Both are flattened to one bounded line
-    (``_flatten_one_line``: newlines and other control/invisible characters stripped) before
-    interpolation, so an aim containing its own newlines cannot add fake lines that read as
-    more of the handoff; the locale strings then place them under a heading that marks them as
-    the worker's own claim, quoted, with the "decide now" / "answer" instruction fixed ABOVE
-    that heading so appended text can never masquerade as part of the instruction itself.
+    way that can extend or impersonate this instruction. ``aim`` is flattened to one bounded
+    line (``_flatten_one_line``: newlines and other control/invisible characters stripped)
+    before interpolation, so an aim containing its own newlines cannot add fake lines that read
+    as more of the handoff; ``command`` gets the same scrub plus a stated cut marker
+    (``_flatten_command_with_cut_notice``) naming how much was dropped, since silently cutting
+    the one field an approval is actually about is what let a worker hide the part that
+    mattered past the 600th character. The locale strings place both under a heading that marks
+    them as the worker's own claim, quoted, with the "decide now" / "answer" instruction fixed
+    ABOVE that heading so appended text can never masquerade as part of the instruction itself.
+    An approval is still bound to the exact command by its digest
+    (``tools/approval_kanban.py::decision_matches_command``), never by whatever this display
+    happens to show — the marker here is so a reader never mistakes a short view for the whole
+    command, not the thing that actually enforces the binding.
     """
     payload = ev.payload or {}
     token = str(payload.get("token") or "")
     aim = _flatten_one_line(str(payload.get("aim") or ""), 400)
-    command = _flatten_one_line(str(payload.get("command") or ""), 600)
+    raw_length = payload.get("command_length")
+    try:
+        true_length = int(raw_length) if raw_length is not None else None
+    except (TypeError, ValueError):
+        true_length = None
+    command = _flatten_command_with_cut_notice(
+        str(payload.get("command") or ""), 600, true_length=true_length)
     msg = t("gateway.kanban.ping.approval_requested", head=n.head, aim=aim, command=command,
             task_id=n.task_id, token=token)
     handoff = t("gateway.kanban.wake.approval_handoff", task_id=n.task_id, token=token,
