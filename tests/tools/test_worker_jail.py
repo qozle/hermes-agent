@@ -490,6 +490,98 @@ def test_ssh_auth_sock_bind_scopes_to_run_user(monkeypatch):
     assert wj._ssh_auth_sock_bind(uid=4242) == []
 
 
+# --- GUI display handle hiding (F1362): DISPLAY/XAUTHORITY/WAYLAND_DISPLAY/
+# DBUS_SESSION_BUS_ADDRESS unset in the jailed command's own env, plus the
+# X-authority cookie FILE replaced with /dev/null wherever it sits on disk.
+# Neither closes the display's abstract-namespace socket -- see the module
+# docstring and _x11_authority_binds's own docstring for the residual.
+
+def test_base_args_unsets_gui_display_handle_env_vars():
+    """Red at the pre-fix head: _base_args carried no --unsetenv entries at
+    all, so a jailed command inherited DISPLAY/XAUTHORITY/WAYLAND_DISPLAY/
+    DBUS_SESSION_BUS_ADDRESS from the Bot Desktop environment unchanged."""
+    args = wj._base_args()
+    unset_targets = [args[i + 1] for i, a in enumerate(args) if a == "--unsetenv"]
+    assert set(unset_targets) == {"DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"}
+    # Each is its own --unsetenv VAR pair, never comma/colon-joined into one.
+    assert len(unset_targets) == 4
+
+
+def test_x11_authority_binds_hides_both_env_and_home_cookie_files(monkeypatch):
+    """Not tmp_path: on this runner pytest's own tmp_path resolves under
+    /var/tmp (TMPDIR), one of this function's own hidden-tmpfs-root
+    exclusions -- using it here would make the test pass for the wrong
+    reason (hidden-root skip, not a real existence check). Same workaround
+    TestLiveJailProbe.rig already uses."""
+    base = Path(tempfile.mkdtemp(prefix="worker_jail_xauth_unit_probe_", dir=os.getcwd()))
+    try:
+        fake_home = base / "home"
+        fake_home.mkdir()
+        home_cookie = fake_home / ".Xauthority"
+        home_cookie.write_text("home-cookie")
+        env_cookie = base / "env_xauth_file"
+        env_cookie.write_text("env-cookie")
+        monkeypatch.setattr(Path, "home", lambda: fake_home)
+        monkeypatch.setenv("XAUTHORITY", str(env_cookie))
+        binds = wj._x11_authority_binds(writable_dirs=[], uid=4242)
+        targets = {binds[i + 2] for i, a in enumerate(binds) if a == "--bind" and binds[i + 1] == "/dev/null"}
+        assert str(home_cookie.resolve()) in targets
+        assert str(env_cookie.resolve()) in targets
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_x11_authority_binds_empty_when_neither_file_exists(monkeypatch):
+    """Red at the pre-fix head in the opposite sense: a naive implementation
+    that always emits a bind (never checking existence) would hand bwrap a
+    --bind target for a path that is not there, which build_jail_argv's own
+    comment on the docker-socket/symlink case notes breaks the WHOLE spawn,
+    not just this one bind. Not tmp_path -- see the sibling test above."""
+    base = Path(tempfile.mkdtemp(prefix="worker_jail_xauth_absent_unit_probe_", dir=os.getcwd()))
+    try:
+        fake_home = base / "home_without_xauthority"
+        fake_home.mkdir()
+        monkeypatch.setattr(Path, "home", lambda: fake_home)
+        monkeypatch.delenv("XAUTHORITY", raising=False)
+        assert wj._x11_authority_binds(writable_dirs=[], uid=4242) == []
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_x11_authority_binds_skips_path_already_hidden_by_private_tmpfs(monkeypatch):
+    """An XAUTHORITY under /tmp, /var/tmp or /run/user/<uid> is already emptied
+    by the private tmpfs _base_args mounts earlier in the argv -- binding
+    /dev/null onto a path that no longer exists there would fail to build the
+    jailed spawn at all (same failure mode _hidden_unix_socket_binds documents
+    for socket files under those roots), so it is skipped here instead."""
+    hidden_path = "/run/user/4242/xauth-fake-for-test"
+    monkeypatch.setattr(Path, "home", lambda: Path("/nonexistent-fake-home-for-test"))
+    monkeypatch.setenv("XAUTHORITY", hidden_path)
+    monkeypatch.setattr(os.path, "realpath", lambda p: p)
+    monkeypatch.setattr(os.path, "exists", lambda p: p == hidden_path)
+    assert wj._x11_authority_binds(writable_dirs=[], uid=4242) == []
+
+
+def test_x11_authority_binds_skips_path_already_in_writable_allowlist(monkeypatch):
+    """A path inside THIS invocation's own writable allow-list is left alone --
+    not this function's business (mirrors _hidden_unix_socket_binds's identical
+    writable_dirs exclusion). Not tmp_path -- see the first test in this
+    section for why."""
+    base = Path(tempfile.mkdtemp(prefix="worker_jail_xauth_allowlist_unit_probe_", dir=os.getcwd()))
+    try:
+        fake_home = base / "home"
+        fake_home.mkdir()
+        env_cookie = base / "workspace_xauth"
+        env_cookie.write_text("cookie")
+        monkeypatch.setattr(Path, "home", lambda: fake_home)
+        monkeypatch.setenv("XAUTHORITY", str(env_cookie))
+        binds = wj._x11_authority_binds(writable_dirs=[str(base.resolve())], uid=4242)
+        targets = {binds[i + 2] for i, a in enumerate(binds) if a == "--bind" and binds[i + 1] == "/dev/null"}
+        assert str(env_cookie.resolve()) not in targets
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
 # --- generic path-socket hiding (round 2 item 2): pure parsing, no real sockets ---
 
 _PROC_NET_UNIX_SAMPLE = (
@@ -554,6 +646,54 @@ def test_build_jail_argv_shape(monkeypatch, tmp_path):
     assert (str(workspace.resolve()), str(workspace.resolve())) in bound_pairs
     assert argv[-4] == "--"
     assert argv[-3:] == ["bash", "-c", "true"]
+
+
+@pytest.mark.allow_real_home_io
+def test_build_jail_argv_unsets_gui_env_vars_and_hides_xauthority_cookies(monkeypatch):
+    """Item 1 + item 2 together, through the real build_jail_argv path the card
+    asks for: --unsetenv for all four GUI handle vars, and a --bind /dev/null
+    over both the XAUTHORITY-named file and ~/.Xauthority when they exist; with
+    neither present, build_jail_argv emits no argv for a path that is not
+    there (a bind target bwrap cannot find breaks the whole jailed spawn, not
+    just the one bind -- see the docker-socket/symlink case below)."""
+    wj.reset_probe_cache()
+    monkeypatch.setattr(wj, "_bwrap_usable", lambda: (True, ""))
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+    # tempfile.mkdtemp(dir=os.getcwd()) rather than tmp_path: this must not sit
+    # under /tmp, /var/tmp or TMPDIR (either of which this jail's own hidden-root
+    # exclusion would otherwise treat as already-covered) -- same reasoning
+    # TestLiveJailProbe.rig documents for its own base dir.
+    base = Path(tempfile.mkdtemp(prefix="worker_jail_xauth_argv_probe_", dir=os.getcwd()))
+    try:
+        workspace = base / "workspace"
+        workspace.mkdir()
+        fake_home = base / "home"
+        fake_home.mkdir()
+        home_cookie = fake_home / ".Xauthority"
+        home_cookie.write_text("home-cookie")
+        env_cookie = base / "env_xauth_file"
+        env_cookie.write_text("env-cookie")
+        monkeypatch.setattr(Path, "home", lambda: fake_home)
+        monkeypatch.setenv("XAUTHORITY", str(env_cookie))
+        monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", str(workspace))
+        monkeypatch.delenv("HERMES_KANBAN_SANDBOX_RW", raising=False)
+
+        argv = wj.build_jail_argv(["true"])
+        unset_targets = {argv[i + 1] for i, a in enumerate(argv) if a == "--unsetenv"}
+        assert unset_targets == {"DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"}
+        devnull_targets = {argv[i + 2] for i, a in enumerate(argv)
+                            if a == "--bind" and argv[i + 1] == "/dev/null"}
+        assert str(home_cookie.resolve()) in devnull_targets
+        assert str(env_cookie.resolve()) in devnull_targets
+
+        # Neither file present: no argv naming either path at all.
+        home_cookie.unlink()
+        env_cookie.unlink()
+        argv2 = wj.build_jail_argv(["true"])
+        assert str(home_cookie.resolve()) not in argv2
+        assert str(env_cookie.resolve()) not in argv2
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
 
 
 def test_build_jail_argv_raises_when_bwrap_missing(monkeypatch):
@@ -1022,6 +1162,23 @@ class TestLiveJailProbe:
         assert result.returncode != 0, result.stdout + result.stderr
         assert not (main_repo / ".git" / "hooks").exists()
         assert not target.exists()
+
+    # --- GUI display handle hiding (F1362): behavioural, not argv-shape ---
+
+    def test_jailed_command_env_omits_display_and_xauthority(self, rig, monkeypatch):
+        """Behavioural counterpart to the argv-shape unit tests: set DISPLAY and
+        XAUTHORITY in the (unjailed) parent process's own environment -- the
+        exact shape a live Bot Desktop session publishes into every
+        terminal-tool command (tools/environments/local.py's published_env()
+        block) -- and prove the JAILED command's own printed environment
+        carries neither. Mutant: delete the ``--unsetenv`` loop in
+        ``_base_args`` and this goes red (both names print)."""
+        monkeypatch.setenv("DISPLAY", ":0")
+        monkeypatch.setenv("XAUTHORITY", "/nonexistent-xauth-for-test")
+        result = self._run("env")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "DISPLAY=" not in result.stdout, result.stdout
+        assert "XAUTHORITY=" not in result.stdout, result.stdout
 
     # --- item 1: socket-based jail escapes ---
 

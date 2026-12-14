@@ -22,10 +22,28 @@ already uses for the receipt-poller wrapper, so one switch covers both jails.
 A read-only root bind does not stop a jailed command from CONNECTING to a socket
 FILE under it (the user's systemd bus, a tmux server's socket, the docker socket,
 the live gateway's control socket, ...): see ``_hidden_unix_socket_binds`` for the
-generic fix (every currently-open AF_UNIX path socket outside the writable binds
+generic fix (every currently-open AF_UNIX PATH socket outside the writable binds
 is replaced with ``/dev/null``), on top of the explicit ``/tmp``+``/var/tmp``+
 ``/run/user/<uid>`` private tmpfs and the docker-socket-specific bind kept as a
-belt-and-braces check.
+belt-and-braces check. That fix covers PATH-bound sockets only. An
+ABSTRACT-namespace AF_UNIX socket (its name starts with a NUL byte instead of
+naming a filesystem path) lives in the kernel's NETWORK namespace, not the
+filesystem a read-only root bind controls, and this jail never passes
+``--unshare-net`` (card work needs the network) — so an abstract socket stays
+reachable from inside the jail exactly as if there were no jail at all. A
+local X11 display is the concrete case: it listens on both a path socket under
+``/tmp/.X11-unix/`` (hidden by the private ``/tmp`` tmpfs above) AND an
+abstract socket of the same name (not hidden by anything here). The two things
+this filesystem-only jail CAN still do about that: unset the jailed command's
+own DISPLAY/XAUTHORITY/WAYLAND_DISPLAY/DBUS_SESSION_BUS_ADDRESS (the HANDLE a
+program reads to find the display and its cookie — see ``_base_args``), and
+replace the X-authority cookie FILE itself with ``/dev/null`` wherever
+XAUTHORITY or ``~/.Xauthority`` names it (see ``_x11_authority_binds``).
+Neither closes the abstract socket itself: a command that already knows or
+guesses the display number can still connect to an unauthenticated display
+over it (X11 access control is opt-in per display) — a host configuration
+question (turn on real authentication for that display, or stop publishing
+it), not something this module can fix.
 """
 from __future__ import annotations
 
@@ -562,6 +580,9 @@ def _ssh_auth_sock_bind(uid: int) -> list[str]:
     return []
 
 
+_GUI_HANDLE_ENV_VARS = ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS")
+
+
 def _base_args() -> list[str]:
     """Built fresh each call: cheap stat/env checks, and the PTY controlling-
     terminal decision depends on the live kernel sysctl, so this must not be a
@@ -585,6 +606,13 @@ def _base_args() -> list[str]:
         "--tmpfs", "/tmp",
         "--tmpfs", "/var/tmp",
     ]
+    # Take away the HANDLE a jailed command would otherwise use to find a local
+    # GUI display and its auth cookie by name (module docstring: this does not
+    # close the display's abstract-namespace socket, only the discoverable
+    # name/cookie-path pair a program normally reads from its own environment;
+    # _x11_authority_binds below takes away the cookie FILE on top of this).
+    for var in _GUI_HANDLE_ENV_VARS:
+        args += ["--unsetenv", var]
     args += _ssh_auth_sock_bind(uid)
     args += _docker_socket_binds()
     if not _tiocsti_hardened():
@@ -631,6 +659,16 @@ def _hidden_unix_socket_binds(writable_dirs: list[str], uid: int) -> list[str]:
     (redundant there, and that tmpfs is mounted earlier in the argv, so the
     real path wouldn't even exist inside it to bind onto).
 
+    PATH sockets only, by construction: ``_parse_unix_socket_paths`` reads the
+    8th ``/proc/net/unix`` field, present only for a socket bound to a
+    filesystem path. An ABSTRACT-namespace AF_UNIX socket (name starts with a
+    NUL byte) has no path to read there and lives in the NETWORK namespace,
+    not the filesystem — this function (and the read-only root bind it
+    patches around) cannot see or hide it, with or without the exclusions
+    above; only ``--unshare-net`` would, and this jail never takes that
+    (module docstring). A local X11 display's abstract twin of its
+    ``/tmp/.X11-unix/`` path socket is the running example.
+
     Resolved to its real path before use (same reasoning as the docker-socket
     check below): ``/var/run`` is conventionally a symlink to ``/run``, and a
     socket the kernel reports through that symlinked prefix (fail2ban's
@@ -664,6 +702,54 @@ def _hidden_unix_socket_binds(writable_dirs: list[str], uid: int) -> list[str]:
         except OSError:
             continue
         if not stat.S_ISSOCK(st.st_mode):
+            continue
+        seen.add(real)
+        args += ["--bind", "/dev/null", real]
+    return args
+
+
+def _x11_authority_binds(writable_dirs: list[str], uid: int) -> list[str]:
+    """``--bind /dev/null <path>`` for every X-authority cookie FILE on disk
+    this jail's read-only root bind would otherwise leave readable: the path
+    ``XAUTHORITY`` names in the PARENT (unjailed) environment when it is set,
+    and ``~/.Xauthority`` (the default xauth falls back to when XAUTHORITY is
+    unset). ``_base_args`` already strips DISPLAY/XAUTHORITY/WAYLAND_DISPLAY/
+    DBUS_SESSION_BUS_ADDRESS from the JAILED command's own environment — that
+    takes away the HANDLE a program reads to find the cookie by name; this
+    takes away the COOKIE FILE itself, so a command that already knows (or
+    guesses) a display's socket cannot still authenticate against it by
+    reading the file straight off disk. It does not and cannot close the
+    display's abstract-namespace socket itself (module docstring) — an
+    unauthenticated display, or one with no cookie check at all, is still
+    reachable by display number regardless of this bind.
+
+    Same shape as ``_docker_socket_binds``, with the two exclusions
+    ``_hidden_unix_socket_binds`` already needs for the same reasons: a path
+    already inside this invocation's own writable allow-list is left alone
+    (not this function's business), and a path already under the private
+    /tmp, /var/tmp, /run/user/<uid> tmpfs ``_base_args`` mounts earlier in the
+    argv is skipped — that tmpfs has already emptied it, and binding onto a
+    path that no longer exists there would fail to build the jailed spawn at
+    all, not just this one bind.
+    """
+    candidates: list[str] = []
+    xauth_env = os.environ.get("XAUTHORITY", "")
+    if xauth_env:
+        candidates.append(xauth_env)
+    candidates.append(str(Path.home() / ".Xauthority"))
+    hidden_roots = ("/tmp", "/var/tmp", f"/run/user/{uid}")
+    seen: set[str] = set()
+    args: list[str] = []
+    for candidate in candidates:
+        try:
+            real = os.path.realpath(candidate)
+        except OSError:
+            real = candidate
+        if real in seen:
+            continue
+        if _under_any(real, hidden_roots) or _under_any(real, tuple(writable_dirs)):
+            continue
+        if not os.path.exists(real):
             continue
         seen.add(real)
         args += ["--bind", "/dev/null", real]
@@ -744,6 +830,7 @@ def build_jail_argv(command: list[str], *, extra_writable: list[str] | None = No
                 args += ["--bind", real, literal]
             writable_dirs.append(real)
     args += _hidden_unix_socket_binds(writable_dirs, os.getuid())
+    args += _x11_authority_binds(writable_dirs, os.getuid())
     args += ["--", *command]
     return args
 
