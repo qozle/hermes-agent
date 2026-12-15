@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 MAX_FRAME = 4 * 1024 * 1024
 BOOTSTRAP_FIELDS = {'version', 'home', 'scope', 'policy', 'api_key', 'text', 'route', 'user_id', 'chat_id',
-                    'turn_author', 'safe_mode', 'ignore_user_config'}
+                    'turn_author', 'safe_mode', 'ignore_user_config', 'gateway_worker_scope_owner'}
 # The bounded run_conversation fields a turn receipt keeps (outcome, exit reason, tokens, cost,
 # model): what the in-process projection commits and ``-z --usage-file`` reads.
 RESULT_FIELDS = ('final_response', 'failed', 'interrupted', 'completed', 'partial', 'error', 'turn_exit_reason',
@@ -115,7 +115,8 @@ def validate_bootstrap(frame):
     if (not isinstance(scope, dict) or set(scope) != fields or scope['pid'] != os.getpid()
             or scope['profile_id'] != frame['home'] or not Path(frame['home']).is_absolute()
             or not isinstance(frame['policy'], dict)
-            or any(not isinstance(frame[k], str) for k in ('text', 'route', 'user_id', 'chat_id'))
+            or any(not isinstance(frame[k], str) for k in ('text', 'route', 'user_id', 'chat_id',
+                                                            'gateway_worker_scope_owner'))
             or type(frame['safe_mode']) is not bool or type(frame['ignore_user_config']) is not bool
             or (frame['safe_mode'] and not frame['ignore_user_config'])
             or (frame['api_key'] is not None and not isinstance(frame['api_key'], str))):
