@@ -168,7 +168,8 @@ def test_default_spawn_with_sandbox_workers_false_launches_bare(monkeypatch, tmp
     Red if the gate's ``if not (...).get("sandbox_workers", True):`` is ever inverted to
     ``if (...).get("sandbox_workers", True):`` -- with the config explicitly False that flips
     to ``if False:``, falling through to the wrapper/bwrap checks and wrapping the command
-    anyway. See ``mut_fixcard.py``'s ``sandbox_gate`` mutant for the red/green proof."""
+    anyway: proven by a mutation run that inverts this gate's condition (the ``sandbox_gate``
+    mutant) -- this test fails red there and passes here."""
     kb, kbd, root, workspace = _rig(monkeypatch, tmp_path)
     _set_sandbox_config(monkeypatch, sandbox_workers=False)
     _make_executable_wrapper(root)  # present and executable: the only reason to skip is the config gate

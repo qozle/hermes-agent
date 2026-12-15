@@ -3734,25 +3734,23 @@ class TestRunConversation:
         ok_resp = _mock_response(content="Final ok response.", finish_reason="stop")
         agent.client.chat.completions.create.side_effect = [empty_resp, ok_resp]
 
-        from agent import conversation_loop as _conv_loop
         from agent import retry_utils as _retry_utils
+        from agent import turn_recovery as _turn_recovery
 
         monkeypatch.setattr(_retry_utils, "jittered_backoff", lambda *a, **k: 7.5)
 
-        # Fake clock: the retry loop gates on real time.time() < sleep_end, so
-        # a no-op sleep alone busy-spins 7.5 wall-clock seconds. Advance a fake
-        # clock by each sleep amount instead (established pattern:
-        # test_session_activity_persist.py patches run_agent.time.time).
+        # Fake clock, scoped to turn_recovery's own `time` name (not the global `time`
+        # module -- conversation_loop.time IS that same object, so patching through it
+        # patches it everywhere, including the env-probe thread's subprocess wait, which
+        # shares this stub's call budget and trips the bound below on the passing path).
         clock = {"t": time.time()}
-        monkeypatch.setattr(_conv_loop.time, "time", lambda: clock["t"])
-
         sleep_calls = []
         # Bounded: interruptible_backoff_sleep's own time.time() deadline is what ends this
         # wait; removing it would let this stub spin unboundedly (F1444 shape, test_worker_pause.py).
         _fake_sleep = bounded_fake_sleep(sleep_calls, clock, "t", label="interruptible_backoff_sleep")
-
-        monkeypatch.setattr(time, "sleep", _fake_sleep)
-        monkeypatch.setattr(_conv_loop.time, "sleep", _fake_sleep)
+        monkeypatch.setattr(
+            _turn_recovery, "time", SimpleNamespace(time=lambda: clock["t"], sleep=_fake_sleep)
+        )
 
         status_messages = []
         monkeypatch.setattr(agent, "_buffer_status", lambda status: status_messages.append(status))
@@ -3767,7 +3765,9 @@ class TestRunConversation:
         assert result["completed"] is True
         assert result["final_response"] == "Final ok response."
 
-        assert sum(sleep_calls) >= 7.5
+        # Bound both sides: >= 7.5 alone can't tell this wait from a runaway one once the
+        # deadline guard is gone (the stub's own safety net used to swallow that silently).
+        assert 7.5 <= sum(sleep_calls) < 8.0
 
 
     def test_partial_stream_recovery_on_empty_stub(self, agent):
