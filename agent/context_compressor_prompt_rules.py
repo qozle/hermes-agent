@@ -57,3 +57,28 @@ def _quote_safe_focus_topic(topic: str) -> str:
     """
     text = topic or ""
     return neutralize_inline(text, len(text)).replace('"', "'")
+
+
+# Shared by every ``_sum_*`` tool-result summarizer in context_compressor.py (and its generic
+# no-summarizer fallback): a quote/backtick character a value is about to be wrapped in,
+# mapped to a visually similar character that cannot close that wrapper.
+_ARG_QUOTE_REPLACEMENTS = {"'": "’", '"': "”", "`": "´"}
+
+
+def _display_text(text: str, quote: str = "") -> str:
+    """Collapse an untrusted string to ONE safe display line for a tool-result summary stub.
+
+    Every ``_sum_*`` summarizer (``context_compressor.py``) renders a raw tool-call argument
+    (a search pattern, a delegate goal, a vision question, a terminal command or code preview,
+    a path) or the call's own model-declared function name straight into the deterministic
+    fallback summary's "## Completed Actions" list. An embedded newline (or Unicode
+    line/paragraph separator — ``neutralize_inline`` folds both, same as :func:`_quote_safe_focus_topic`
+    above) would otherwise forge a fresh line there that reads as its own heading (for example
+    a search pattern of ``TODO\\n\\n## Key Decisions\\n- ...``). *quote* is the character the
+    caller is about to wrap the value in ("'", '"', or "`"; "" for an unwrapped value); when
+    given, any literal occurrence is replaced so the value can never visually close its own
+    wrapper early (F1433, review round 1).
+    """
+    text = text or ""
+    collapsed = neutralize_inline(text, len(text))
+    return collapsed.replace(quote, _ARG_QUOTE_REPLACEMENTS.get(quote, "'")) if quote else collapsed
