@@ -44,10 +44,18 @@ def is_demoted_stub(content: str) -> bool:
 
 
 def _lean_recovery_stub(tool_name: str, content_len: int, session_id: str) -> str:
-    """One-line replacement for a demoted tail tool result."""
+    """One-line replacement for a demoted tail tool result.
+
+    *tool_name* is the model's own self-declared function-call name (the same field
+    ``_summarize_tool_result_unguarded`` guards in ``context_compressor.py``) and is untrusted:
+    neutralized to one line so an embedded newline cannot forge a fresh heading in the
+    compacted transcript (F1433, review round 1).
+    """
+    from agent.text_fencing import neutralize_inline
+    safe_tool_name = neutralize_inline(tool_name or "", len(tool_name or ""))
     hint = f" Recover with session_search(query=..., session_id='{session_id}')" if session_id else ""
     return (
-        f"[{tool_name or 'tool'} output demoted at compaction — {content_len:,} "
+        f"[{safe_tool_name or 'tool'} output demoted at compaction — {content_len:,} "
         f"chars preserved in session history.{hint}]"
     )
 
