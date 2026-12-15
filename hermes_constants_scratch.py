@@ -244,8 +244,11 @@ def _write_downtime_ledger(root: Path, data: dict) -> None:
     forever waiting for a reader that will never come (what the old fixed ``.tmp`` name let a
     planted FIFO do to every single pass). Same approach
     ``hermes_constants_scratch_stuck.py``'s ``_write`` already uses for its own state file.
-    The temp is removed on every failure path: a dangling one left after an aborted write would
-    otherwise sit there as the next pass's own stale-but-harmless entry.
+    The temp is removed on every failure path, not only an ``OSError`` one: a non-``OSError``
+    raised after ``mkstemp`` (an unserialisable payload, a parse/encode failure) would otherwise
+    leave the temp behind too, so the cleanup catches ``BaseException`` and only ``OSError`` is
+    swallowed (logged, fire-and-forget, matching every other reader/writer in this module);
+    anything else is a programming error and is re-raised once the temp is gone.
     """
     try:
         fd, tmp = tempfile.mkstemp(dir=root, prefix=DOWNTIME_LEDGER_NAME + ".", suffix=".tmp")
@@ -260,6 +263,10 @@ def _write_downtime_ledger(root: Path, data: dict) -> None:
         logger.debug("scratch prune: could not write the downtime ledger in %s: %s", root, exc)
         with contextlib.suppress(OSError):
             os.unlink(tmp)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 def _bound_gaps(gaps: list[tuple[float, float]], now: float) -> list[tuple[float, float]]:
