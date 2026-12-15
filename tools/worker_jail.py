@@ -538,20 +538,89 @@ def _looks_like_git_dir(path: Path) -> bool:
         return False
 
 
-def _git_dir_writable_binds(git_dir: Path) -> list[str]:
+def _git_dir_writable_binds(git_dir: Path, *, create: bool = True) -> list[str]:
     """Every subdir inside *git_dir* a commit or `git worktree add` actually
-    writes, creating one that doesn't exist yet (a fresh repo has no ``logs/``
-    before its first commit, no ``worktrees/`` before its first `worktree
-    add`) so bwrap has a real directory to bind onto. Never ``config``/
-    ``hooks``/``HEAD``/``index``/``info``/``packed-refs``."""
+    writes: with *create* (the default — ``build_jail_argv``'s own use, which
+    needs a real mountpoint to ``--bind`` onto), creates one that doesn't exist
+    yet (a fresh repo has no ``logs/`` before its first commit, no ``worktrees/``
+    before its first `worktree add`); with ``create=False`` (the confinement-CHECK
+    path — see ``_confinement_roots_for_entry``), returns the identical candidate
+    paths without touching the filesystem, because a check only needs to know
+    WHERE the boundary is, never to materialize it (``writable_allowlist_pairs``'s
+    own docstring: evaluating the allow-list "must stay side-effect-free" — true
+    of that function in isolation, broken one call away from it when the mkdir
+    ran on every check too; round 2 security review, non-blocking note 1). Never
+    ``config``/``hooks``/``HEAD``/``index``/``info``/``packed-refs`` either way."""
     out: list[str] = []
     for name in _GIT_DIR_WRITABLE_SUBDIRS:
         sub = git_dir / name
-        try:
-            sub.mkdir(exist_ok=True)
-        except OSError:
-            continue
+        if create:
+            try:
+                sub.mkdir(exist_ok=True)
+            except OSError:
+                continue
         out.append(str(sub))
+    return out
+
+
+def _confinement_roots_for_entry(
+        real: str, git_dir_only: bool, looks_like_git: Optional[bool] = None,
+        *, create: bool = True) -> list[str]:
+    """The directory (or directories) ONE ``writable_allowlist_pairs()`` entry
+    *(real, _literal, git_dir_only)* actually contributes to "may write here",
+    by the identical per-entry rule ``build_jail_argv`` already applies when it
+    decides what to ``--bind``: a ``git_dir_only`` entry that is not a real git
+    dir (``_looks_like_git_dir``) contributes nothing — round 4 security
+    finding 1 says this entry must never fall through to a full writable root,
+    even if a future change to ``_worktree_common_gitdir``'s own validation let
+    a non-git-dir path slip past it; a real git dir (``git_dir_only`` or not —
+    an entry named by ``kanban.sandbox_repo_copies``/``HERMES_KANBAN_SANDBOX_RW``
+    gets the identical restriction, same as the workspace's own worktree common
+    dir) contributes only its ``objects``/``refs``/``logs``/``worktrees``
+    subdirs (``_git_dir_writable_binds`` — never ``config``/``hooks``/``HEAD``/
+    ``index``/``info``/``packed-refs``: a writable hooks dir runs code on the
+    coordinator's next unjailed git command, see the module docstring);
+    anything else contributes the whole directory.
+
+    *looks_like_git* lets a caller that already computed it (``build_jail_argv``)
+    skip a second stat; left None, this stats *real* itself. *create* is forwarded
+    to ``_git_dir_writable_binds`` unchanged — True (the default, ``build_jail_argv``'s
+    own call) actually creates the git-dir subdirs bwrap needs to bind onto; False
+    (every ``_confinement_roots`` call, i.e. every confinement CHECK) only reads
+    candidate paths, never the filesystem — see that function's docstring.
+
+    ``build_jail_argv`` (per entry, directly) and ``confined_write_refusal``
+    (every entry flattened, via ``_confinement_roots``) both derive their
+    writable-path decision from this ONE function, so the jailed command's own
+    bind set and the in-process write-tool confinement can never drift apart —
+    the bug this closes: the confinement check used to compare against
+    ``writable_allowlist()``, which names a git folder's WHOLE directory as
+    in-scope (that function's own docstring: "this list only decides WHICH
+    directories are in scope, not how much of each is actually bound
+    writable"), so a write into a writable-allow-listed git folder's own
+    ``hooks``/``config`` — read-only to every jailed subprocess spawn — was
+    refused by no file tool at all.
+    """
+    if looks_like_git is None:
+        looks_like_git = _looks_like_git_dir(Path(real))
+    if looks_like_git:
+        return _git_dir_writable_binds(Path(real), create=create)
+    if git_dir_only:
+        return []
+    return [real]
+
+
+def _confinement_roots(pairs: list[tuple[str, Optional[str], bool]]) -> list[str]:
+    """Every directory the in-process file tools (``confined_write_refusal``)
+    may write to: each ``writable_allowlist_pairs()`` entry flattened through
+    ``_confinement_roots_for_entry`` — see that function for the per-entry
+    rule shared with ``build_jail_argv``. ``create=False``: a confinement CHECK
+    never creates a git dir's subdirs as a side effect of being asked whether a
+    path is in scope — only ``build_jail_argv`` (which needs a real mountpoint)
+    does that."""
+    out: list[str] = []
+    for real, _literal, git_dir_only in pairs:
+        out.extend(_confinement_roots_for_entry(real, git_dir_only, create=False))
     return out
 
 
@@ -693,6 +762,77 @@ def _parse_unix_socket_paths(proc_net_unix_text: str) -> list[str]:
 
 def _under_any(path: str, roots: tuple[str, ...]) -> bool:
     return any(path == r or path.startswith(r.rstrip("/") + "/") for r in roots)
+
+
+# --- in-process file-tool write confinement (write_file / patch) ---
+
+def confined_write_refusal(path: str) -> Optional[str]:
+    """None when a dispatcher-owned worker's in-process file tools (``write_file``/
+    ``patch``, via ``tools.file_operations``) may write *path*; otherwise a plain
+    error string naming the path, for the caller to return as an ordinary tool
+    error (never a traceback, never a silent no-op).
+
+    This is the file-write half of what ``wrap_worker_subprocess_argv`` already
+    gives every spawned COMMAND: ``tools/file_operations.py``'s write path never
+    went near this module at all (``atomic_write`` writes through a symlink by
+    design, and ``_native_path`` only joins a relative path against cwd — neither
+    checks against anything), so a dispatched worker's ``write_file``/``patch``
+    could create or replace any file the account owns.
+
+    Gating mirrors ``jail_required()`` exactly (same escape hatch, same
+    ``kanban.sandbox_workers`` switch, same Linux-only reach — bwrap, and so this
+    confinement, do not exist elsewhere): outside a dispatcher-owned worker
+    process, or with the switch off/escaped, this always returns None and the
+    file tools behave exactly as they did before this function existed.
+
+    Confinement is derived from ``writable_allowlist_pairs()`` through
+    ``_confinement_roots`` — the SAME per-entry rule ``build_jail_argv`` applies
+    when it decides what a jailed command's subprocess spawn may ``--bind``
+    (skip a ``git_dir_only`` entry that isn't a real git dir; for a real git dir
+    allow only its ``objects``/``refs``/``logs``/``worktrees`` subdirs, never
+    ``config``/``hooks``; otherwise the whole directory) — never the plain
+    ``writable_allowlist()`` list, which names a git folder's WHOLE directory as
+    in-scope (that function's own docstring) and would let this check pass a
+    write into a git folder's own ``hooks``/``config``, directories read-only to
+    every jailed subprocess spawn. *path* is expected already resolved against
+    the caller's own cwd
+    (``_native_path``'s job for the native write path; the shell-script write
+    path's own cwd-join is equivalent); this function resolves the REMAINING
+    symlink chain itself (``os.path.realpath`` — the exact operation
+    ``file_operations_native.atomic_write`` performs on its own target, see that
+    function's docstring: "a symlink target is written through") before comparing
+    against the allow-list, so a symlink planted inside the workspace that points
+    outside it is judged by where it actually points, never by the link's own
+    on-allowlist location; a ``..`` component is collapsed the same way.
+    Resolution always happens before the check, never the reverse — checking the
+    literal (pre-resolution) path first would let exactly this escape through.
+
+    Called TWICE per native write, by design, as the one source of truth for
+    "is this path in scope" (round 2 security finding): once as a cheap early
+    gate in ``tools.file_operations.ShellFileOperations._atomic_write`` (also the
+    only gate the shell-script write path gets), and again, unmodified, as the
+    ``confine`` callback ``file_operations_native.atomic_write`` invokes AFTER it
+    has already opened the target directory as a descriptor — so the second call
+    judges the descriptor's OWN canonical path (read back from ``/proc/self/fd``),
+    never the original argument, and the write that follows addresses that same
+    descriptor by basename only. A directory component swapped between the two
+    calls can therefore never separate "approved" from "written": the second
+    call's answer is never stale by the time the bytes land, because nothing
+    about the write's target can change after that descriptor was opened.
+    """
+    if not jail_required():
+        return None
+    try:
+        real = os.path.realpath(path)
+    except OSError:
+        real = path
+    if _under_any(real, tuple(_confinement_roots(writable_allowlist_pairs()))):
+        return None
+    return (
+        f"Write refused: '{path}' resolves outside this card's writable "
+        "workspace (a dispatcher-owned worker's file tools are confined to its "
+        "own workspace/temp/worktree directories, the same allow-list a spawned "
+        "command's jail already uses).")
 
 
 def _hidden_unix_socket_binds(writable_dirs: list[str], uid: int) -> list[str]:
@@ -1059,19 +1199,20 @@ def build_jail_argv(command: list[str], *, extra_writable: list[str] | None = No
     for real, literal, git_dir_only in pairs:
         real_path = Path(real)
         looks_like_git = _looks_like_git_dir(real_path)
-        if git_dir_only and not looks_like_git:
-            # Round 4 security finding 1, second barrier: a workspace-derived
-            # entry (the worktree common git dir — see writable_allowlist_pairs)
-            # must NEVER fall through to the full --bind branch below, even if
-            # a future change to _worktree_common_gitdir's own validation let a
-            # non-git-dir path slip past it. Skip it outright rather than bind
-            # anything for it.
+        # _confinement_roots_for_entry carries the per-entry rule (round 4
+        # security finding 1's git_dir_only skip, and the git-dir subdir-only
+        # restriction) — the SAME function confined_write_refusal applies to
+        # the in-process file tools, so the two can never drift apart.
+        roots = _confinement_roots_for_entry(real, git_dir_only, looks_like_git)
+        if not roots:
+            # Either a rejected git_dir_only entry, or (impossible today, since
+            # a real dir always yields at least [real]) an empty result.
             continue
         if looks_like_git:
             # Only the subdirs a commit/`worktree add` actually write — never
             # the whole git dir (config/hooks/HEAD/index/info/packed-refs stay
             # read-only; see _git_dir_writable_binds).
-            for sub in _git_dir_writable_binds(real_path):
+            for sub in roots:
                 args += ["--bind", sub, sub]
             writable_dirs.append(real)
         else:
