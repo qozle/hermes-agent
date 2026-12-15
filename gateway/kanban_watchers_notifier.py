@@ -406,8 +406,9 @@ def _flatten_one_line(text: str, limit: int) -> str:
     ``neutralize_inline(text, limit)`` caps the TOTAL rendered length at ``limit`` (content capped
     to ``limit - 1`` chars plus the ellipsis); this function's original contract instead capped
     the CONTENT at ``limit`` chars before appending the ellipsis (total length up to
-    ``limit + 1``) — passing ``limit + 1`` through preserves that original cap exactly, so every
-    existing caller and test keeps seeing the same bound.
+    ``limit + 1``) — passing ``limit + 1`` through preserves the same bound, not an exact replay:
+    a value of exactly ``limit + 1`` characters now shows whole where the old code would have cut
+    it and added an ellipsis. Every existing caller and test still sees the same bound.
     """
     return neutralize_inline(text, limit + 1)
 
