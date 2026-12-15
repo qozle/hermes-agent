@@ -1277,6 +1277,16 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         pty_env = self._spawn_env(env_vars)
         if session.systemd_unit:
             pty_env = systemd_user_bus_env(pty_env)
+        # A dispatcher-owned worker's argv may ALSO be wrapped in its own per-command
+        # memory-capped systemd-run scope (tools.worker_jail.wrap_worker_subprocess_argv,
+        # called unconditionally inside self._scope_argv above) even when
+        # session.systemd_unit stays unset -- that field only ever gets set for the
+        # separate, OLDER in_supervised_gateway background-executor scope above, which
+        # a kanban worker (not the supervised gateway process itself) never takes. Without
+        # this, the per-command scope's OWN systemd-run invocation had no bus to register
+        # against under a sanitized env ("Failed to connect to bus"), round 1 review finding.
+        from tools.worker_jail import worker_subprocess_scope_env
+        pty_env = worker_subprocess_scope_env(pty_env)
         # A PTY is a real TTY, so pager-happy tools (git log/diff, man) WILL page and
         # hang waiting for `q` — default them to cat, honoring any pager the user set.
         pty_env.setdefault("GIT_PAGER", "cat")
@@ -1331,6 +1341,11 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         spawn_env = self._spawn_env(env_vars)
         if session.systemd_unit:
             spawn_env = systemd_user_bus_env(spawn_env)
+        # See _spawn_local_pty's identical comment just above: the per-command
+        # memory-capped scope wrap_worker_subprocess_argv may have added (inside
+        # self._scope_argv above) needs this regardless of session.systemd_unit.
+        from tools.worker_jail import worker_subprocess_scope_env
+        spawn_env = worker_subprocess_scope_env(spawn_env)
         # start_new_session is REQUIRED with systemd-run --scope too: the scope does not
         # give the worker a new session, so from an interactive TUI the worker would
         # share the foreground process group and background spawns would stop the whole

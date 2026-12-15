@@ -1762,6 +1762,21 @@ class GatewayShutdownMixin(GatewaySessionEndMixin):
                 "Shutdown (%s): killed %d tool subprocess(es)",
                 lambda: process_registry.kill_all(source="gateway_shutdown"))
 
+        def _stop_worker_command_scopes() -> None:
+            # Belt-and-braces net for a dispatcher-owned worker's per-command
+            # systemd scope that never ran its own exit hook (SIGKILLed,
+            # OOM-killed, crashed): ManagedWorker.close() already stops a single
+            # reaped worker's own scopes as it goes, so this is the wider sweep
+            # for one that was never reaped at all. Scoped to THIS gateway's own
+            # owner token (gateway_worker_scope_owner_token()) -- Hermes runs one
+            # gateway PER PROFILE, all sharing one user systemd manager, so a
+            # bare host-wide glob here used to stop every OTHER profile's
+            # in-flight worker commands too the instant this one stopped or
+            # restarted (round 1 review finding). See
+            # tools.worker_jail.stop_all_worker_command_scopes's own docstring.
+            from tools.worker_jail import gateway_worker_scope_owner_token, stop_all_worker_command_scopes
+            stop_all_worker_command_scopes(gateway_worker_scope_owner_token())
+
         def _mark_cron_interrupted() -> list:
             # kill_all() is global: a cron job mid-dispatch lost its tool subprocess and its agent thread may
             # still emit a plausible response from truncated output — mark it interrupted, never success.
@@ -1787,6 +1802,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin):
             )
 
         _step("process_registry.kill_all", _kill_processes)
+        _step("stop_all_worker_command_scopes", _stop_worker_command_scopes)
         _marked_cron_jobs = _step("mark_running_jobs_interrupted", _mark_cron_interrupted) or []
         _step("async interrupt_all", _interrupt_delegations)
         def _cleanup_environments() -> None:

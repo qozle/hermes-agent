@@ -1723,9 +1723,39 @@ class GatewayStartupMixin:
             # diagnostic snapshot once, instead of flushing at each return.
             await self._start_flush_runtime_status()
 
+    async def _start_sweep_worker_command_scopes(self) -> None:
+        """Stop any ``hermes-worker-cmd-*`` scope THIS gateway's own earlier run left
+        running, BEFORE the kanban dispatcher watcher spawns its first worker (see
+        ``_PRE_RECONNECT_WATCHERS``/``_kanban_dispatcher_watcher``, started later in
+        ``_start_impl`` by ``_start_spawn_background_watchers``) -- so no fresh
+        worker's own in-flight command scope can ever be swept here by mistake.
+
+        A crash, the shutdown watchdog's ``os._exit``, or a SIGKILL past
+        ``TimeoutStopSec`` all skip ``_stop_finalize_agents_and_adapters`` (the
+        graceful-stop sweep in ``gateway/run_shutdown.py``), and this unit is
+        ``Restart=always``, so those leftovers would otherwise outlive the restart
+        (round 1 review finding) -- before PR #23 they died with the cgroup instead.
+        Scoped to this gateway's own owner token
+        (``tools.worker_jail.gateway_worker_scope_owner_token``), never another
+        profile's gateway sharing the same user systemd manager.
+
+        Off the event loop like the shutdown-path sweep
+        (``GatewayShutdownMixin._stop_kill_tool_subprocesses_off_loop``): the
+        ``systemctl`` call is blocking subprocess work. Best-effort: never blocks or
+        fails startup.
+        """
+        def _sweep() -> None:
+            try:
+                from tools.worker_jail import gateway_worker_scope_owner_token, stop_all_worker_command_scopes
+                stop_all_worker_command_scopes(gateway_worker_scope_owner_token())
+            except Exception:
+                logger.debug("Startup worker-command-scope sweep failed", exc_info=True)
+        await asyncio.to_thread(_sweep)
+
     async def _start_impl(self) -> bool:
         logger.info("Starting Hermes Gateway...")
         self._start_install_faulthandler()
+        await self._start_sweep_worker_command_scopes()
         await self._start_log_startup_environment()
         if await self._abort_startup_if_shutdown_requested():
             return True
