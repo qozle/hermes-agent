@@ -121,10 +121,10 @@ def test_an_artifact_name_carrying_the_own_hostname_or_a_tailnet_ip_is_redacted(
     monkeypatch.setattr("socket.gethostname", lambda: "devbox")
     _l, _t, body = centre.build(
         ev("completed", summary="s",
-           artifacts=["/tmp/x/devbox.png", "/tmp/x/run-100.101.7.42.log"]),
+           artifacts=["/tmp/x/devbox.png", "/tmp/x/run-100.99.12.34.log"]),
         task(), "t_host")
     assert "devbox.png" not in body
-    assert "100.101.7.42" not in body
+    assert "100.99.12.34" not in body
 
 
 def test_a_blocked_notification_carries_the_reason():
