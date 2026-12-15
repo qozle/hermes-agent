@@ -226,8 +226,8 @@ def test_stop_all_worker_command_scopes_sweeps_by_this_gateways_own_glob(monkeyp
     THIS gateway's own ``hermes-worker-cmd-<owner_token>-*`` glob directly through
     _stop_systemd_unit, never a single worker's own recorded list (that would miss a
     crashed worker's leftovers entirely, the exact gap this function exists to
-    close) -- and never a BARE host-wide glob either (round 1 review finding: that
-    reached every OTHER profile's gateway sharing the same user systemd manager)."""
+    close) -- and never a BARE host-wide glob either (that would reach every OTHER
+    profile's gateway sharing the same user systemd manager)."""
     calls = []
     monkeypatch.setattr("tools.process_registry._stop_systemd_unit", lambda unit: calls.append(unit) or True)
     assert wj.stop_all_worker_command_scopes("hermes-gateway-profa") is True
@@ -237,7 +237,7 @@ def test_stop_all_worker_command_scopes_sweeps_by_this_gateways_own_glob(monkeyp
 def test_stop_all_worker_command_scopes_glob_differs_per_gateway_owner_token():
     """Item 4: two different gateways (profiles) must never compute the same sweep
     glob -- otherwise one profile's gateway restarting would still reach another's
-    in-flight workers, exactly the bug the round 1 review found."""
+    in-flight workers."""
     glob_a = wj._worker_command_scope_glob("hermes-gateway-profa")
     glob_b = wj._worker_command_scope_glob("hermes-gateway-profb")
     assert glob_a != glob_b
@@ -246,13 +246,13 @@ def test_stop_all_worker_command_scopes_glob_differs_per_gateway_owner_token():
 
 
 def test_default_owner_token_never_prefix_matches_a_profile_gateways_in_either_direction(monkeypatch):
-    """Round 2 review finding 1: round 1's own test above only ever compared two
-    PROFILE names against each other (``profa``/``profb``), never the bare DEFAULT
-    install's name against a profile's -- the exact live collision Probe A found:
-    ``hermes-gateway`` (default) is a literal string prefix of
+    """This test checks round-trip prefix-safety in both directions, not just two
+    PROFILE names against each other (``profa``/``profb``) as above: never the bare DEFAULT
+    install's name against a profile's -- a real collision: ``hermes-gateway`` (default)
+    is a literal string prefix of
     ``hermes-gateway-zzrev319`` (profile), so a real
     ``systemctl --user list-units 'hermes-worker-cmd-hermes-gateway-*'`` (the default
-    gateway's own sweep glob) also selected a profile gateway's worker-command scope.
+    gateway's own sweep glob) also selects a profile gateway's worker-command scope.
     Drives the real ``gateway_worker_scope_owner_token()`` (not a hand-picked string)
     under each service name and checks BOTH directions -- the sweep glob (task_token=None)
     and the narrower per-task glob -- with fnmatch against a unit name shaped exactly like
@@ -274,7 +274,7 @@ def test_default_owner_token_never_prefix_matches_a_profile_gateways_in_either_d
     profile_unit = f"hermes-worker-cmd-{owner_profile}-{task}-079712d9dc07.scope"
 
     # Direction 1: the DEFAULT gateway's sweep/per-task glob must never reach a
-    # PROFILE gateway's worker-command scope (the live collision Probe A hit).
+    # PROFILE gateway's worker-command scope (the real collision above).
     assert not fnmatch.fnmatch(profile_unit, wj._worker_command_scope_glob(owner_default))
     assert not fnmatch.fnmatch(profile_unit, wj._worker_command_scope_glob(owner_default, task))
     # Direction 2: a PROFILE gateway's glob must never reach the DEFAULT's scope either.
