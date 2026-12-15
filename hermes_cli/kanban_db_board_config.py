@@ -6,7 +6,10 @@ the only place that reads ``kanban_home()/config.yaml`` outside the active confi
 """
 from __future__ import annotations
 
-from typing import Optional
+import logging
+from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
 
 # Hard ceiling on bytes read from the board's config.yaml in board_kanban_config(). The path
 # is writable by any local process of the same user (same class of risk as the WORKER_PAUSE
@@ -15,6 +18,58 @@ from typing import Optional
 # JSON sentinel — 1 MiB is generous for that (observed installs run a few KB) while still
 # bounding a read that would otherwise have no cap at all.
 MAX_BOARD_CONFIG_BYTES = 1_048_576
+
+
+class _BoardConfigAliasRefused(Exception):
+    """Raised by ``_board_config_safe_load`` when the document uses a YAML alias (``*name``)
+    anywhere — defined or dangling. Caught locally in ``board_kanban_config`` and treated
+    exactly like an unreadable file; never escapes this module."""
+
+
+def _board_config_safe_load(text: str) -> Any:
+    """Parse *text* as YAML with alias (``*name``) resolution refused outright.
+
+    A YAML merge key (``<<: *anchor``) re-flattens its referenced mapping at every place it is
+    referenced, and PyYAML/ruamel both cache the *parsed node*, not the *merged result* — so N
+    nested levels of ``<<: [*prev, *prev]`` cost roughly O(2**N) construction time and memory.
+    Measured on this parser: 23 levels, a 631-byte document, several seconds and climbing
+    exponentially with each added level — comfortably inside ``MAX_BOARD_CONFIG_BYTES`` (1 MiB),
+    so the byte cap alone does not bound it: it bounds what is read, not what parsing turns it
+    into. Refusing any alias NODE at composition time — before any value is ever expanded or
+    merged — keeps board config parsing O(document size) regardless of what anchors it defines;
+    an anchor with no alias referencing it is untouched, only the ``*name`` use site is refused.
+
+    Composition (not construction) is where PyYAML/ruamel decide whether to honour an alias, so
+    the refusal is wired into a ``ruamel.yaml.composer.Composer`` subclass, matching the usual
+    "SafeLoader that forbids aliases" shape. This always runs with ``pure=True``: ruamel's
+    optional C-accelerated parser (``ruamel.yaml.clib``, installed on most platforms — see
+    ``pyproject.toml``) composes mapping/sequence nodes itself in C and never calls back into a
+    Python ``Composer`` subclass at all, so ``pure=False`` here would silently skip this check
+    on exactly the hosts most likely to have the accelerator installed. Verified by hand: the
+    same nested-alias document that raises ``_BoardConfigAliasRefused`` under ``pure=True``
+    parses straight through, uninspected, under ``pure=False``.
+
+    Any other malformed board config.yaml (bad syntax, an unresolvable tag, ...) still raises a
+    plain ``ruamel.yaml.YAMLError`` here, unchanged from before this function existed; only an
+    alias reference raises ``_BoardConfigAliasRefused``.
+    """
+    from ruamel.yaml import YAML
+    from ruamel.yaml.composer import Composer
+    from ruamel.yaml.events import AliasEvent
+
+    class _NoAliasComposer(Composer):
+        def compose_node(self, parent: Any, index: Any) -> Any:
+            if self.parser.check_event(AliasEvent):
+                event = self.parser.get_event()
+                raise _BoardConfigAliasRefused(
+                    f"alias {event.anchor!r} at line {event.start_mark.line + 1}",
+                )
+            return super().compose_node(parent, index)
+
+    yaml_ = YAML(typ="safe", pure=True)  # pure=True is load-bearing — see the docstring above
+    yaml_.version = (1, 1)
+    yaml_.Composer = _NoAliasComposer
+    return yaml_.load(text)
 
 
 def board_kanban_config() -> dict:
@@ -37,6 +92,15 @@ def board_kanban_config() -> dict:
     I/O, a non-regular file at the path, invalid-UTF-8 content, or one over
     ``MAX_BOARD_CONFIG_BYTES``) is treated the same as a missing one — fall through to the
     active config — rather than discarding all kanban policy over a transient read failure.
+
+    The board config is also parsed WITHOUT YAML alias expansion
+    (``_board_config_safe_load``): an alias (``*name``) is refused outright rather than
+    resolved, so a file well inside the byte cap can never make the parser do unbounded work. A
+    refusal is treated exactly like an unreadable file — fall through to the active config —
+    rather than raising. A future change to this function must keep parsing the board config
+    through ``_board_config_safe_load``, never ``fast_safe_load``/``yaml.safe_load`` directly,
+    or it reintroduces the alias-expansion gap this guards against.
+
     Never raises.
     """
     try:
@@ -60,14 +124,16 @@ def board_kanban_config() -> dict:
                 text = None
             if text is not None:
                 try:
-                    from utils import fast_safe_load as _safe_load
-                except ImportError:  # pragma: no cover
-                    import yaml
-                    _safe_load = yaml.safe_load
-                data = _safe_load(text) or {}
-                kan = data.get("kanban") if isinstance(data, dict) else None
-                if isinstance(kan, dict):
-                    return kan
+                    data = _board_config_safe_load(text)
+                except _BoardConfigAliasRefused as exc:
+                    logger.debug("board config.yaml %s rejected: %s", board_cfg, exc)
+                    data = None
+                else:
+                    data = data or {}
+                if data is not None:
+                    kan = data.get("kanban") if isinstance(data, dict) else None
+                    if isinstance(kan, dict):
+                        return kan
         kan = (load_config_readonly() or {}).get("kanban", {})
         return kan if isinstance(kan, dict) else {}
     except Exception:
