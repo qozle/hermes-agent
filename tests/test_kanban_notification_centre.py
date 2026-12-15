@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import urllib.error
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -102,6 +103,28 @@ def test_attachment_paths_are_never_passed_off_as_links():
         ev("completed", artifacts=["/home/user/secret/path/report.pdf"]),
         task(), "t_abc")
     assert "/home/user" not in body
+
+
+def test_a_credential_shaped_artifact_name_is_redacted():
+    """F1400 round 2: `build` used to return `_redact(body)` as a whole; the clip-order fix
+    (round 1) moved to redacting only the summary before the clip and returning `body` raw, so
+    the `Attached:` line -- artifact names, worker-supplied -- skipped both scrubs even though a
+    credential in the summary right above it was still caught."""
+    _l, _t, body = centre.build(
+        ev("completed", summary="s",
+           artifacts=["/tmp/x/ghp_abcdefghij1234567890.txt"]),
+        task(), "t_tok")
+    assert "ghp_abcdefghij1234567890" not in body
+
+
+def test_an_artifact_name_carrying_the_own_hostname_or_a_tailnet_ip_is_redacted(monkeypatch):
+    monkeypatch.setattr("socket.gethostname", lambda: "devbox")
+    _l, _t, body = centre.build(
+        ev("completed", summary="s",
+           artifacts=["/tmp/x/devbox.png", "/tmp/x/run-100.101.7.42.log"]),
+        task(), "t_host")
+    assert "devbox.png" not in body
+    assert "100.101.7.42" not in body
 
 
 def test_a_blocked_notification_carries_the_reason():
@@ -241,3 +264,84 @@ def test_post_sends_the_token_as_a_header_and_never_on_the_url():
     assert "test-token" not in captured["url"]
     assert captured["body"] == {"level": "red", "source": "kanban",
                                 "title": "T", "body": "B", "link": None}
+
+
+# ── _redact: host names, home folders, paths and credentials (F1400) ───────
+#
+# gateway/kanban_notification_redact.py covers host names / the home folder / other filesystem
+# paths; tests/gateway/test_kanban_notification_redact.py exercises that module on its own.
+# These tests prove the composed `_redact` (used by `build`, exercised above) actually applies
+# both scrubs to real worker-written card titles and bodies.
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    fake_home = tmp_path / "home-dir"
+    fake_home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+    return fake_home
+
+
+def test_redact_strips_home_folder_abs_path_and_tailnet_host_from_title_and_body(home):
+    reason = (
+        f"see {home}/.hermes/private/notes for context, pulled config from "
+        "/opt/secrets/app.yaml on build-07.tail9c2e1f.ts.net"
+    )
+    _l, title, body = centre.build(
+        ev("blocked", kind="needs_input", reason=reason),
+        task(f"Fix the deploy at {home}/etc_dash_dev"), "t_priv")
+    assert str(home) not in title
+    assert str(home) not in body
+    assert "/opt/secrets" not in body
+    assert "build-07.tail9c2e1f.ts.net" not in body
+
+
+def test_redact_still_removes_a_credential_from_the_title_and_body():
+    """The pre-existing scrub (`_redact_cron_payload` -> `redact_sensitive_text`) is unaffected."""
+    _l, title, body = centre.build(
+        ev("blocked", kind="needs_input",
+           reason="failed with ghp_abcdefghij0123456789 in the log"),
+        task("rotate ghp_abcdefghij0123456789 now"), "t_cred")
+    assert "ghp_abcdefghij0123456789" not in title
+    assert "ghp_abcdefghij0123456789" not in body
+
+
+def test_redact_leaves_an_ordinary_title_and_summary_unchanged():
+    _l, title, body = centre.build(
+        ev("completed", summary="Shipped PR #21, head 92f337616d9b."),
+        task("Notification centre part 2"), "t_abc")
+    assert title == "Done: Notification centre part 2"
+    assert "Shipped PR #21, head 92f337616d9b." in body
+
+
+def test_redact_runs_before_clipping_so_a_cut_cannot_split_a_path(home):
+    """F1400 round 1: ``build`` used to clip the RAW reason (``BODY_CLIP`` = 1200) before
+    ``_redact`` ever ran, so a cut that landed inside the home path left a readable prefix of
+    the login behind the ellipsis (``.../alic...``). The fix is: redact first, so anything
+    sensitive is already collapsed to a short marker well before the clip boundary is reached.
+    The prefix length is computed, not guessed, so the clip boundary (index 1199) is placed at
+    every possible offset into the login name -- one of them is guaranteed to replicate the
+    exact pre-fix repro regardless of how long this box's tmp_path happens to be."""
+    login = home.name
+    home_parent_str = str(home.parent)
+    suffix = f"{home}/secretproj/file.txt"
+    tried = 0
+    for offset_into_login in range(1, len(login)):
+        # Solve for the prefix length that puts index 1199 exactly `offset_into_login`
+        # characters into `login`: start_of_login = prefix_len + len(" ") + len(home_parent_str)
+        # + len("/"), and we want start_of_login + offset_into_login == 1199.
+        start_of_login = 1199 - offset_into_login
+        prefix_len = start_of_login - 1 - len(home_parent_str) - 1
+        if prefix_len <= 0:
+            continue
+        reason = ("x" * prefix_len) + " " + suffix
+        assert len(reason) > 1200, "the clip must actually trigger for this probe to mean anything"
+        tried += 1
+        _l, _t, body = centre.build(
+            ev("blocked", kind="needs_input", reason=reason), task(), "t_cut")
+        assert str(home) not in body
+        for cut in range(2, len(login) + 1):
+            assert login[:cut] not in body, (
+                f"offset_into_login={offset_into_login} prefix_len={prefix_len} "
+                f"leaked {login[:cut]!r}"
+            )
+    assert tried > 0, "no probe produced a positive prefix length -- widen the search"
