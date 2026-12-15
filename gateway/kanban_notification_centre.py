@@ -148,13 +148,24 @@ def _redact(text: str) -> str:
 
     Guard 3: the card title and the block reason / completion summary below are written by
     workers and routinely name host names, home folders and file paths -- and occasionally a
-    stray credential. ``cron/wake_origin.py`` scrubs its own outward text for exactly this
-    reason (``_redact_cron_payload``); this lane rode along unscrubbed until now. Lazy import:
-    same reasoning as ``wake_origin.py`` -- avoids a module-load cycle between ``gateway`` and
-    ``cron``, and keeps this module importable without the cron package present.
+    stray credential. Two scrubs cover the two classes, in sequence, because neither covers the
+    other (F1400 -- a single scrubber was claimed to cover both and only did the first):
+
+    * ``cron.scheduler_delivery._redact_cron_payload`` -- the shared, fail-closed CREDENTIAL
+      scrubber every outward cron/kanban lane uses (``agent.redact.redact_sensitive_text
+      (force=True)``). ``cron/wake_origin.py`` scrubs its own outward text the same way.
+    * ``gateway.kanban_notification_redact.redact_hosts_and_paths`` -- host names, the home
+      folder and other filesystem paths are not credential-shaped, so the scrubber above lets
+      every one of them through; this second pass covers exactly that class (see its own
+      docstring and tests).
+
+    Lazy imports: same reasoning as ``wake_origin.py`` -- avoids a module-load cycle between
+    ``gateway`` and ``cron``, and keeps this module importable without the cron package present.
     """
     from cron.scheduler_delivery import _redact_cron_payload
-    return _redact_cron_payload(text, "kanban notify centre payload")
+    from gateway.kanban_notification_redact import redact_hosts_and_paths
+    text = _redact_cron_payload(text, "kanban notify centre payload")
+    return redact_hosts_and_paths(text)
 
 
 def build(ev: Any, task: Any, task_id: str) -> tuple[str, str, str] | None:

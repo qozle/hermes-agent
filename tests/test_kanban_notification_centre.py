@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import urllib.error
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -241,3 +242,50 @@ def test_post_sends_the_token_as_a_header_and_never_on_the_url():
     assert "test-token" not in captured["url"]
     assert captured["body"] == {"level": "red", "source": "kanban",
                                 "title": "T", "body": "B", "link": None}
+
+
+# ── _redact: host names, home folders, paths and credentials (F1400) ───────
+#
+# gateway/kanban_notification_redact.py covers host names / the home folder / other filesystem
+# paths; tests/gateway/test_kanban_notification_redact.py exercises that module on its own.
+# These tests prove the composed `_redact` (used by `build`, exercised above) actually applies
+# both scrubs to real worker-written card titles and bodies.
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    fake_home = tmp_path / "home-dir"
+    fake_home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+    return fake_home
+
+
+def test_redact_strips_home_folder_abs_path_and_tailnet_host_from_title_and_body(home):
+    reason = (
+        f"see {home}/.hermes/private/notes for context, pulled config from "
+        "/opt/secrets/app.yaml on build-07.tail9c2e1f.ts.net"
+    )
+    _l, title, body = centre.build(
+        ev("blocked", kind="needs_input", reason=reason),
+        task(f"Fix the deploy at {home}/etc_dash_dev"), "t_priv")
+    assert str(home) not in title
+    assert str(home) not in body
+    assert "/opt/secrets" not in body
+    assert "build-07.tail9c2e1f.ts.net" not in body
+
+
+def test_redact_still_removes_a_credential_from_the_title_and_body():
+    """The pre-existing scrub (`_redact_cron_payload` -> `redact_sensitive_text`) is unaffected."""
+    _l, title, body = centre.build(
+        ev("blocked", kind="needs_input",
+           reason="failed with ghp_abcdefghij0123456789 in the log"),
+        task("rotate ghp_abcdefghij0123456789 now"), "t_cred")
+    assert "ghp_abcdefghij0123456789" not in title
+    assert "ghp_abcdefghij0123456789" not in body
+
+
+def test_redact_leaves_an_ordinary_title_and_summary_unchanged():
+    _l, title, body = centre.build(
+        ev("completed", summary="Shipped PR #21, head 92f337616d9b."),
+        task("Notification centre part 2"), "t_abc")
+    assert title == "Done: Notification centre part 2"
+    assert "Shipped PR #21, head 92f337616d9b." in body
