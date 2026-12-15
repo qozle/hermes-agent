@@ -245,6 +245,43 @@ def test_stop_all_worker_command_scopes_glob_differs_per_gateway_owner_token():
     assert glob_b.startswith(wj._WORKER_COMMAND_SCOPE_PREFIX)
 
 
+def test_default_owner_token_never_prefix_matches_a_profile_gateways_in_either_direction(monkeypatch):
+    """Round 2 review finding 1: round 1's own test above only ever compared two
+    PROFILE names against each other (``profa``/``profb``), never the bare DEFAULT
+    install's name against a profile's -- the exact live collision Probe A found:
+    ``hermes-gateway`` (default) is a literal string prefix of
+    ``hermes-gateway-zzrev319`` (profile), so a real
+    ``systemctl --user list-units 'hermes-worker-cmd-hermes-gateway-*'`` (the default
+    gateway's own sweep glob) also selected a profile gateway's worker-command scope.
+    Drives the real ``gateway_worker_scope_owner_token()`` (not a hand-picked string)
+    under each service name and checks BOTH directions -- the sweep glob (task_token=None)
+    and the narrower per-task glob -- with fnmatch against a unit name shaped exactly like
+    ``_memory_capped_scope_argv`` builds one. Goes red on the pre-fix naming (the raw
+    sanitized service name used bare as the owner token), since the default's glob then
+    matches the profile's unit in the default-reaches-profile direction."""
+    import fnmatch
+    wj._reset_gateway_worker_scope_owner_token_cache_for_tests()
+    monkeypatch.setattr("hermes_cli.gateway.get_service_name", lambda: "hermes-gateway")
+    owner_default = wj.gateway_worker_scope_owner_token()
+    wj._reset_gateway_worker_scope_owner_token_cache_for_tests()
+    monkeypatch.setattr("hermes_cli.gateway.get_service_name", lambda: "hermes-gateway-zzrev319")
+    owner_profile = wj.gateway_worker_scope_owner_token()
+    wj._reset_gateway_worker_scope_owner_token_cache_for_tests()
+    assert owner_default != owner_profile
+
+    task = "t_rev319a"
+    default_unit = f"hermes-worker-cmd-{owner_default}-{task}-079712d9dc07.scope"
+    profile_unit = f"hermes-worker-cmd-{owner_profile}-{task}-079712d9dc07.scope"
+
+    # Direction 1: the DEFAULT gateway's sweep/per-task glob must never reach a
+    # PROFILE gateway's worker-command scope (the live collision Probe A hit).
+    assert not fnmatch.fnmatch(profile_unit, wj._worker_command_scope_glob(owner_default))
+    assert not fnmatch.fnmatch(profile_unit, wj._worker_command_scope_glob(owner_default, task))
+    # Direction 2: a PROFILE gateway's glob must never reach the DEFAULT's scope either.
+    assert not fnmatch.fnmatch(default_unit, wj._worker_command_scope_glob(owner_profile))
+    assert not fnmatch.fnmatch(default_unit, wj._worker_command_scope_glob(owner_profile, task))
+
+
 def test_stop_worker_command_scopes_for_task_glob_is_narrower_than_the_gateway_sweep(monkeypatch):
     """Item 2's owner-side per-worker stop must never reach a SIBLING worker of the
     same gateway still legitimately running its own commands: its glob carries both

@@ -92,6 +92,7 @@ bwrap's mount namespace, exactly as the ssh paragraph above describes.
 from __future__ import annotations
 
 import atexit
+import hashlib
 import logging
 import os
 import re
@@ -1285,6 +1286,31 @@ GATEWAY_WORKER_SCOPE_OWNER_ENV = "HERMES_GATEWAY_WORKER_SCOPE_OWNER"
 _gateway_worker_scope_owner_token_cache: Optional[str] = None
 
 
+_OWNER_TOKEN_HASH_HEXLEN = 16  # hex chars (64 bits) -- see _owner_token_from_service_name
+
+
+def _owner_token_from_service_name(raw: str) -> str:
+    """Fixed-length hex digest of *raw* (``hermes_cli.gateway.get_service_name()``'s value)
+    that can never prefix-match a DIFFERENT raw name's digest -- unlike embedding the
+    sanitized service name verbatim, which round 2 review Probe A caught live: the default
+    install's name (``hermes-gateway``) is a literal string prefix of every profile's
+    (``hermes-gateway-<profile>``), so the default gateway's own
+    ``hermes-worker-cmd-hermes-gateway-*`` sweep/close() glob also matched a PROFILE
+    gateway's worker-command scopes in a real ``systemctl --user list-units`` probe. Round 1
+    only ever compared two profile names against each other (never the bare default against
+    a profile), so that collision shipped unnoticed.
+
+    A hex digest at one FIXED length can never be a literal prefix of a DIFFERENT digest of
+    the same fixed length: two equal-length strings where one starts with the other must be
+    the same string. Hashing removes the whole class of collision (any one owner's name
+    being a substring-from-the-start of another's), not just the instance a test happens to
+    construct -- a separator character could still collide on a token embedding its own
+    separator post-sanitize, a fixed-length hash cannot.
+    """
+    cleaned = _sanitize_scope_token(raw, "default")
+    return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:_OWNER_TOKEN_HASH_HEXLEN]
+
+
 def gateway_worker_scope_owner_token() -> str:
     """This GATEWAY PROCESS's own identity token for worker-command-scope naming --
     called by the OWNER side only (gateway startup/shutdown sweeps, ManagedWorker.close(),
@@ -1292,12 +1318,17 @@ def gateway_worker_scope_owner_token() -> str:
 
     Derived from ``hermes_cli.gateway.get_service_name()`` (``hermes-gateway`` for the
     default install, ``hermes-gateway-<profile>``/``-<hash>`` otherwise -- see that
-    function's own docstring): stable across this gateway's restarts (so a STARTUP sweep
-    can still find a crashed previous run's leftovers by the same token) and distinct
-    per profile (round 1 review finding: a shared ``hermes-worker-cmd-*`` glob reached
-    every OTHER profile's gateway too, since Hermes runs one gateway per profile but they
-    all share one user systemd manager). Cached for the life of this process -- the
-    service name cannot change without a restart.
+    function's own docstring) via ``_owner_token_from_service_name``: stable across this
+    gateway's restarts (so a STARTUP sweep can still find a crashed previous run's leftovers
+    by the same token) and -- because it is a FIXED-LENGTH hash, never the raw name itself --
+    unable to prefix-match any other install's token, whether that is another PROFILE's
+    gateway or the bare default install (round 2 review finding: round 1's fix only separated
+    two profiles from each other, never the default install's name from a profile's, and the
+    default's name is a literal prefix of every profile's). Hermes runs one gateway per
+    profile but they all share one user systemd manager, so without this a sweep/close()
+    glob built from one install's token could still reach another's in-flight worker
+    commands. Cached for the life of this process -- the service name cannot change without
+    a restart.
     """
     global _gateway_worker_scope_owner_token_cache
     if _gateway_worker_scope_owner_token_cache is None:
@@ -1306,7 +1337,7 @@ def gateway_worker_scope_owner_token() -> str:
             raw = get_service_name()
         except Exception:
             raw = ""
-        _gateway_worker_scope_owner_token_cache = _sanitize_scope_token(raw, "default")
+        _gateway_worker_scope_owner_token_cache = _owner_token_from_service_name(raw)
     return _gateway_worker_scope_owner_token_cache
 
 
@@ -1389,11 +1420,15 @@ def stop_all_worker_command_scopes(owner_token: str) -> bool:
     the restart unless startup sweeps them too).
 
     *owner_token* -- always this gateway's own (``gateway_worker_scope_owner_token()``)
-    -- keeps the glob from reaching another profile's gateway: Hermes runs one gateway
+    -- keeps the glob from reaching another install's gateway: Hermes runs one gateway
     PER PROFILE, all sharing one user systemd manager, so a bare ``hermes-worker-cmd-*``
     glob used to stop every OTHER profile's in-flight worker commands too the instant any
-    one profile's gateway stopped or restarted (round 1 review finding). A gateway
-    stop/restart/startup only ever needs to interrupt the workers IT spawned.
+    one profile's gateway stopped or restarted (round 1 review finding). The owner token
+    itself is a fixed-length hash, never the raw service name embedded verbatim, so the
+    DEFAULT install's token can never prefix-match a PROFILE's either (round 2 review
+    finding: ``hermes-gateway`` is a literal string prefix of ``hermes-gateway-<profile>``,
+    so the unhashed default token's own glob used to reach a profile gateway's scopes too).
+    A gateway stop/restart/startup only ever needs to interrupt the workers IT spawned.
 
     True when the sweep landed (stopped something, or there was nothing to stop);
     False only when ``systemctl`` itself is unavailable.
