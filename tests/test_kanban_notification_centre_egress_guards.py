@@ -134,7 +134,10 @@ def test_a_completion_summary_carrying_host_and_home_path_text_is_redacted():
     """Realistic worker-written free text: it names a host and a home folder (exactly what
     finding 5 describes workers routinely doing) AND happens to carry a leaked credential.
     The credential must not survive into the notification body; the surrounding prose,
-    which is the whole point of a completion summary, must."""
+    which is the whole point of a completion summary, must -- but the embedded path is
+    another user's home folder (``/home/alice/...``), so it is shortened to its last
+    component rather than surviving whole (F1400 round 3's boundary: a path, not a credential,
+    still must not carry a login/home prefix off the box)."""
     summary = (
         f"Deployed to host db-prod-7.internal.example.com. Found a stray key "
         f"{FAKE_SECRET} under /home/alice/project/.env and rotated it.")
@@ -144,7 +147,9 @@ def test_a_completion_summary_carrying_host_and_home_path_text_is_redacted():
     assert FAKE_SECRET not in body, "the leaked credential reached the notification body"
     assert "Deployed to host" in body, "ordinary text was over-redacted into nothing"
     assert "db-prod-7.internal.example.com" in body
-    assert "/home/alice/project/.env" in body
+    assert "/home/alice/project/.env" not in body, "the full path survived the path scrub"
+    assert "/home/alice" not in body, "the embedded home-folder prefix survived the path scrub"
+    assert ".env" in body, "the file's own name was over-redacted away along with the path"
 
 
 def test_a_block_reason_carrying_a_credential_is_redacted():
