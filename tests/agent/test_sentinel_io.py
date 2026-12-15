@@ -167,3 +167,24 @@ def test_reason_ordinary_non_ascii_text_survives_the_widened_filter():
     points and must come back byte-for-byte."""
     raw = "café naïve déjà vu — 日本語のテスト文章"
     assert sio.normalize_reason_text(raw, max_chars=200) == raw
+
+
+def test_reason_other_space_separators_become_a_plain_space():
+    """F-space: a category-Zs separator other than the ASCII space (NBSP U+00A0, the CJK
+    ideographic space U+3000) must not vanish — ``str.isprintable()`` alone treats both as
+    non-printable and the naive fix (drop everything it rejects) runs the words either side
+    together ("quota\\u00a0reached" -> "quotareached"). Red at cc67e59033."""
+    assert sio.normalize_reason_text("quota\u00a0reached 10\u00a0000", max_chars=120) == (
+        "quota reached 10 000"
+    )
+    assert sio.normalize_reason_text("日本\u3000語", max_chars=120) == "日本 語"
+
+
+def test_reason_zero_width_joiner_still_dropped():
+    """The Zs-to-space carve-out must not widen to other format characters: ZWJ/ZWNJ (category
+    Cf, not Zs) still has to be dropped outright, exactly as plain ``isprintable()`` already
+    dropped it — this is what splits an emoji ZWJ sequence or changes a Persian spelling, and
+    the fix must not accidentally turn it into a space too."""
+    out = sio.normalize_reason_text("left\u200dright", max_chars=120)
+    assert out == "leftright"
+    assert "\u200d" not in out
