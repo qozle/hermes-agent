@@ -2252,6 +2252,50 @@ class TestSystemdCgroupIsolation:
         assert argv == ["/bin/bash", "-lic", "set +m; echo hello"], argv
         assert captured["start_new_session"] is True
 
+    @pytest.mark.allow_real_home_io
+    def test_dispatcher_owned_workers_background_command_gets_a_memory_cap_too(
+        self, registry, monkeypatch
+    ):
+        """A background command issued from INSIDE a kanban worker process is
+        never "the supervised gateway's own PID" (in_supervised_gateway stays
+        False — no _gateway_identity fixture here), so THIS class's own
+        pre-existing scope wrap never fires for it. The memory cap a worker's
+        background command now gets instead comes from
+        tools.worker_jail.wrap_worker_subprocess_argv (#114892), reached
+        through the SAME _scope_argv call site that already jails it —
+        proving the two wraps never stack (one systemd-run token, not two).
+        """
+        fake_popen, captured = self._fake_popen_capture()
+
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_test")
+        monkeypatch.delenv("HERMES_KANBAN_NO_SANDBOX", raising=False)
+        monkeypatch.delenv("_HERMES_GATEWAY", raising=False)
+        monkeypatch.delenv("HERMES_SUPERVISED_CHILD", raising=False)
+        monkeypatch.delenv("INVOCATION_ID", raising=False)
+        monkeypatch.setattr("tools.worker_jail._sandbox_switch_enabled", lambda: True)
+        monkeypatch.setattr("tools.worker_jail._bwrap_usable", lambda: (True, ""))
+        monkeypatch.setattr("tools.process_registry._find_shell", lambda: "/bin/bash")
+        monkeypatch.setattr(
+            "tools.process_registry._systemd_run_user_scope_available", lambda: True,
+        )
+        monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
+
+        with (
+            patch("subprocess.Popen", side_effect=fake_popen),
+            patch("threading.Thread", return_value=MagicMock()),
+            patch.object(registry, "_write_checkpoint"),
+        ):
+            session = registry.spawn_local("echo hello", cwd="/tmp")
+
+        argv = captured["argv"]
+        assert argv.count("/usr/bin/systemd-run") == 1, argv
+        unit_idx = argv.index("--unit")
+        assert argv[unit_idx + 1].startswith("hermes-worker-cmd-"), argv
+        # The OLD in_supervised_gateway branch never fires here — never stamps
+        # session.systemd_unit, even though the command IS scoped now, via the
+        # new jail-level path.
+        assert session.systemd_unit == ""
+
     def test_falls_back_when_not_under_supervisor(self, registry, monkeypatch):
         """CLI mode (no supervisor) must NOT wrap in a systemd scope even if
         systemd-run is available — isolation is a gateway concern."""
