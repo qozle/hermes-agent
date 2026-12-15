@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import threading
 
 import pytest
 
@@ -67,6 +69,56 @@ def test_corrupt_sentinel_still_engages(hermes_home):
     state = estop.get_state()
     assert state is not None
     assert state.get("reason") is None
+
+
+@pytest.mark.platforms("posix")
+def test_get_state_fifo_at_the_sentinel_path_does_not_block(hermes_home):
+    """F1443-class: ``is_engaged()`` reports True for ANY filesystem entry at the sentinel
+    path, FIFOs included (a bare ``stat`` never blocks), so a plain ``read_text()`` right after
+    that check blocks forever with no writer present. Run ``get_state()`` on a background
+    thread with a hard join deadline so a regression fails fast instead of hanging the whole
+    test process."""
+    os.mkfifo(hermes_home / "ESTOP")
+
+    result: dict = {}
+
+    def _call():
+        result["state"] = estop.get_state()
+
+    thread = threading.Thread(target=_call, daemon=True)
+    thread.start()
+    thread.join(timeout=5.0)
+    assert not thread.is_alive(), "get_state blocked on a FIFO ESTOP sentinel instead of returning"
+    assert result["state"] is not None  # is_engaged() still sees it and reports engaged
+    assert result["state"]["reason"] is None
+
+
+def test_oversized_sentinel_is_unreadable_but_still_fails_safe_engaged(hermes_home):
+    """F1443 (the size half): a sentinel over MAX_SENTINEL_BYTES must not be loaded into memory
+    whole; engagement must still hold (fail safe) with both fields defaulted to None."""
+    (hermes_home / "ESTOP").write_text("x" * (estop.MAX_SENTINEL_BYTES + 1000), encoding="utf-8")
+    assert estop.is_engaged() is True
+    state = estop.get_state()
+    assert state is not None
+    assert state == {"reason": None, "engaged_at": None}
+
+
+def test_long_multiline_json_reason_is_capped_through_paused_reply(hermes_home):
+    """F1442-class: a crafted multi-line/oversized ``reason`` in the ESTOP sentinel must not
+    reach ``paused_reply()`` (shown on every new gateway/CLI/TUI turn while paused) whole."""
+    long_reason = ("line one\nline two\u2028line three\r\n" * 50) + ("x" * 50_000)
+    (hermes_home / "ESTOP").write_text(
+        json.dumps({"reason": long_reason, "engaged_at": "2026-01-01T00:00:00+00:00"}),
+        encoding="utf-8",
+    )
+    state = estop.get_state()
+    assert state is not None
+    assert len(state["reason"]) <= estop.MAX_REASON_CHARS
+    assert "\n" not in state["reason"] and "\r" not in state["reason"] and "\u2028" not in state["reason"]
+    notice = estop.paused_reply()
+    assert notice is not None
+    assert "\n" not in notice and "\r" not in notice and "\u2028" not in notice
+    assert len(notice) < 300  # fixed prefix/suffix + the capped reason: bounded, never unbounded
 
 
 # ── paused notice for new gateway turns ─────────────────────────────────────

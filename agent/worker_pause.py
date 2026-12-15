@@ -30,15 +30,15 @@ Only kanban workers pause (``HERMES_KANBAN_TASK`` set); the gateway's own chats 
 """
 from __future__ import annotations
 
-import errno
 import json
 import logging
 import os
-import stat
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
+
+from agent.sentinel_io import normalize_reason_text, read_bounded_regular_file
 
 logger = logging.getLogger(__name__)
 
@@ -68,10 +68,6 @@ MAX_SENTINEL_BYTES = 65536
 # converge (see _bound_reason) so no caller can receive a multi-line or unbounded reason.
 MAX_REASON_CHARS = 120
 
-# Line/paragraph breaks collapsed to a single space before the cap: LF, CR, CRLF, and the two
-# Unicode separators (U+2028/U+2029) a JSON string can carry that plain newline-stripping misses.
-_REASON_BREAKS = ("\r\n", "\n", "\r", "\u2028", "\u2029")
-
 
 def pause_path() -> Path:
     from hermes_cli.kanban_db import kanban_home
@@ -80,52 +76,20 @@ def pause_path() -> Path:
 
 
 def _read_sentinel_text(path: Any) -> str:
-    """Open *path* non-blocking and refuse anything but a regular file, bounded by
-    ``MAX_SENTINEL_BYTES``.
+    """Bounded, non-blocking read of the sentinel at *path* (see ``agent/sentinel_io.py``),
+    capped at ``MAX_SENTINEL_BYTES``.
 
     Raises ``FileNotFoundError`` when absent — callers tell that apart from every other
     failure, which they treat as ``_unreadable``. Every other outcome (permissions, I/O, a
     FIFO/device/directory at the path, or a file over the size cap) raises plain ``OSError``.
-    ``O_NONBLOCK`` is what stops a FIFO at this path from hanging the open forever: POSIX
-    returns at once for a read-only non-blocking open regardless of whether a writer exists,
-    instead of waiting for one that may never come — the platform may lack the flag (Windows),
-    in which case a plain blocking open is the best available and FIFOs are not a concern there.
     """
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
-    fd = os.open(path, flags)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise OSError(errno.EINVAL, "worker pause sentinel is not a regular file")
-        if st.st_size > MAX_SENTINEL_BYTES:
-            raise OSError(errno.EFBIG, "worker pause sentinel exceeds the read cap")
-        chunks: list = []
-        total = 0
-        while True:
-            chunk = os.read(fd, MAX_SENTINEL_BYTES - total + 1)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > MAX_SENTINEL_BYTES:
-                raise OSError(errno.EFBIG, "worker pause sentinel exceeds the read cap")
-            chunks.append(chunk)
-        return b"".join(chunks).decode("utf-8", errors="replace")
-    finally:
-        os.close(fd)
+    return read_bounded_regular_file(path, max_bytes=MAX_SENTINEL_BYTES, errors="replace")
 
 
 def _normalize_reason(raw: Any) -> str:
-    """Collapse *raw* to one line, drop control characters, cap at ``MAX_REASON_CHARS``."""
-    text = str(raw)
-    for brk in _REASON_BREAKS:
-        text = text.replace(brk, " ")
-    # Drop any remaining control character (C0 minus the ones just turned into spaces, DEL,
-    # C1); every other code point (including non-ASCII text) passes through untouched.
-    text = "".join(
-        ch for ch in text
-        if ch == " " or ("\x20" <= ch and ch != "\x7f" and not ("\x80" <= ch <= "\x9f"))
-    )
-    return text.strip()[:MAX_REASON_CHARS] or "worker pause sentinel"
+    """Collapse *raw* to one line, drop control characters, cap at ``MAX_REASON_CHARS``
+    (see ``agent/sentinel_io.py``)."""
+    return normalize_reason_text(raw, max_chars=MAX_REASON_CHARS) or "worker pause sentinel"
 
 
 def _bound_reason(data: dict) -> dict:

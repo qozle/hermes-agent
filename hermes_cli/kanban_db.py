@@ -409,36 +409,11 @@ def kanban_home() -> Path:
     return get_default_hermes_root()
 
 
-def board_kanban_config() -> dict:
-    """The ``kanban:`` section of the BOARD OWNER's ``config.yaml``
-    (``kanban_home()/config.yaml``), else the active config's.
-
-    LOCAL COMMIT (desktop): a dispatched worker runs with HERMES_HOME
-    rewritten to its tier profile, so ``load_config_readonly()`` inside it reads
-    ``profiles/<tier>/config.yaml`` — a file that carries no board policy. Board
-    policy (the review loop, its round cap, its fix assignee) is set once in the
-    config next to ``kanban.db``, so every policy reader that can run inside a
-    worker goes through here. Read from the active config only when it IS the
-    board config (no profile) or the board config has no ``kanban:`` section.
-    Never raises."""
-    try:
-        from hermes_cli.config import get_config_path, load_config_readonly
-        board_cfg = kanban_home() / "config.yaml"
-        if board_cfg.is_file() and board_cfg.resolve() != get_config_path().resolve():
-            try:
-                from utils import fast_safe_load as _safe_load
-            except ImportError:  # pragma: no cover
-                import yaml
-                _safe_load = yaml.safe_load
-            with open(board_cfg, encoding="utf-8-sig") as fh:
-                data = _safe_load(fh) or {}
-            kan = data.get("kanban") if isinstance(data, dict) else None
-            if isinstance(kan, dict):
-                return kan
-        kan = (load_config_readonly() or {}).get("kanban", {})
-        return kan if isinstance(kan, dict) else {}
-    except Exception:
-        return {}
+# board_kanban_config() lives in the sibling below (facade + siblings layout — keeps this
+# file's line count down); imported here since every call site uses this facade's dotted path
+# (``from hermes_cli.kanban_db import board_kanban_config``, including this module's own
+# review-loop-policy readers below) and tests monkeypatch it the same way.
+from hermes_cli.kanban_db_board_config import board_kanban_config
 
 
 def boards_root() -> Path:

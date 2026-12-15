@@ -20,8 +20,19 @@ from typing import Optional
 
 # Same profile-aware / fleet-root resolvers the file-safety guards use (fail-open to ~/.hermes).
 from agent.file_safety import _hermes_home_path as _hermes_home, _hermes_root_path as _canonical_root
+from agent.sentinel_io import normalize_reason_text, read_bounded_regular_file
 
 SENTINEL_NAME = "ESTOP"
+
+# Hard ceiling on bytes read from the sentinel in one shot. An ESTOP file bigger than this is
+# treated the same as unreadable (fails safe: still engaged, both fields None) rather than
+# loaded into memory whole — this sentinel is writable by any local process of the same user,
+# same as WORKER_PAUSE (agent/worker_pause.py).
+MAX_SENTINEL_BYTES = 65536
+
+# Cap on the ``reason`` get_state() returns, applied once so paused_reply() and check_paused()
+# can never surface a multi-line or unbounded reason (agent/sentinel_io.py).
+MAX_REASON_CHARS = 120
 
 # Per-component "logged already for this engagement" flags: log once per engagement, not per tick.
 _log_lock = threading.Lock()
@@ -88,24 +99,38 @@ def disengage() -> bool:
 
 def get_state() -> Optional[dict]:
     """Return ``{"reason", "engaged_at"}`` or None when not engaged; an unreadable/corrupt
-    body still reports engaged with both fields None."""
+    body still reports engaged with both fields None.
+
+    The read is bounded and non-blocking (``agent/sentinel_io.py``, capped at
+    ``MAX_SENTINEL_BYTES``) — the sentinel is writable by any local process of the same user,
+    so a FIFO or an oversized file planted at the path must not hang or balloon this call the
+    way a plain ``read_text()`` would. ``reason`` is always a single line of at most
+    ``MAX_REASON_CHARS`` (never the raw, possibly multi-line or multi-megabyte, file content),
+    since it is interpolated straight into ``paused_reply()``'s user-facing notice.
+    """
     if not is_engaged():
         return None
     state = {"reason": None, "engaged_at": None}
     found = False
     for path in _candidate_sentinel_paths():
         try:
-            if not path.exists():
-                continue
-        except OSError:
-            return state
-        except AttributeError:
+            raw_text = read_bounded_regular_file(path, max_bytes=MAX_SENTINEL_BYTES, encoding="utf-8-sig")
+        except FileNotFoundError:
+            continue
+        except (OSError, TypeError, AttributeError):
+            # Exists (is_engaged() already confirmed some candidate does) but cannot be read
+            # cleanly: permissions, I/O, a non-regular file at the path, one over the size cap,
+            # or (in tests) a non-Path double. Fails safe — still engaged, try the next
+            # candidate, default fields if none pans out.
+            found = True
             continue
         found = True
-        with suppress(OSError, ValueError, AttributeError):
-            raw = json.loads(path.read_text(encoding="utf-8-sig"))
-            if isinstance(raw, dict):
-                state = {"reason": raw.get("reason") or None, "engaged_at": raw.get("engaged_at") or None}
+        with suppress(ValueError, AttributeError):
+            parsed = json.loads(raw_text)
+            if isinstance(parsed, dict):
+                reason = parsed.get("reason")
+                normalized = normalize_reason_text(reason, max_chars=MAX_REASON_CHARS) if reason else None
+                state = {"reason": normalized or None, "engaged_at": parsed.get("engaged_at") or None}
                 break
     return state if found else None
 
