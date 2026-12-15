@@ -139,14 +139,24 @@ def test_an_ordinary_word_is_not_mistaken_for_the_box_s_own_hostname(home, monke
 
 
 def test_a_tailnet_cgnat_ipv4_address_is_masked(home):
-    out = redact_hosts_and_paths("open http://100.101.7.42:8081/dashboard now")
-    assert "100.101.7.42" not in out
+    out = redact_hosts_and_paths("open http://100.99.12.34:8081/dashboard now")
+    assert "100.99.12.34" not in out
     assert out == "open http://\u00abredacted-host\u00bb:8081/dashboard now"
 
 
 def test_an_ordinary_dotted_number_is_not_mistaken_for_a_tailnet_address(home):
     assert redact_hosts_and_paths("built with v1.2.3.4 today") == "built with v1.2.3.4 today"
     assert redact_hosts_and_paths("router is 192.168.1.5") == "router is 192.168.1.5"
+
+
+def test_both_ends_of_the_cgnat_range_are_still_masked(home):
+    """Range-membership, not just one mid-range example: the lowest and highest addresses the
+    masker's range covers must both be masked -- a future change that narrows that range would
+    leave one of these red."""
+    assert (redact_hosts_and_paths("low end 100.64.0.1 seen")
+            == "low end \u00abredacted-host\u00bb seen")
+    assert (redact_hosts_and_paths("high end 100.127.255.254 seen")
+            == "high end \u00abredacted-host\u00bb seen")
 
 
 # ── ordinary text ─────────────────────────────────────────────────────────────
