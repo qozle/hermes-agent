@@ -29,6 +29,7 @@ from __future__ import annotations
 import errno
 import os
 import stat
+import unicodedata
 from typing import Any
 
 # Line/paragraph breaks collapsed to a single space before the cap: LF, CR, CRLF, and the two
@@ -92,10 +93,17 @@ def normalize_reason_text(raw: Any, *, max_chars: int = DEFAULT_MAX_REASON_CHARS
     text = str(raw)
     for brk in REASON_BREAKS:
         text = text.replace(brk, " ")
-    # Drop any remaining control character (C0 minus the ones just turned into spaces, DEL,
-    # C1); every other code point (including non-ASCII text) passes through untouched.
+    # Drop every remaining non-printable code point: all of category C (control, format —
+    # including a bidi override such as U+202E, an isolate such as U+2066-U+2069, and
+    # ZWJ/ZWNJ, which would otherwise split an emoji sequence or change how a Persian word
+    # is spelled — plus private-use, unassigned and surrogate code points), and the Zl/Zp
+    # separators. ``str.isprintable()`` is this same test, except it also treats every
+    # category-Zs separator other than the ASCII space (NBSP, the CJK ideographic space,
+    # ...) as non-printable; dropping those outright would run the words either side
+    # together, so they are turned into a plain space instead.
     text = "".join(
-        ch for ch in text
-        if ch == " " or ("\x20" <= ch and ch != "\x7f" and not ("\x80" <= ch <= "\x9f"))
+        " " if unicodedata.category(ch) == "Zs" else ch
+        for ch in text
+        if unicodedata.category(ch) == "Zs" or ch.isprintable()
     )
     return text.strip()[:max_chars]

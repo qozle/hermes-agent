@@ -17,6 +17,7 @@ from gateway.platforms.base import (
     utf16_len,
     _prefix_within_utf16_limit,
     cache_audio_from_bytes,
+    _log_safe_path,
 )
 from gateway.platforms.base_log_safety import safe_url_for_log
 from gateway.platforms.event import MessageEvent
@@ -64,6 +65,27 @@ class TestSafeUrlForLog:
         assert "supersecret" not in result
         assert "token=abc" not in result
         assert "user:pass@" not in result
+
+
+class TestLogSafePath:
+    """gateway/platforms/base.py::_log_safe_path — a model-emitted path must not forge a log
+    line (control chars, NEL, LS, PS) or hide a reorder behind a bidi override/isolate."""
+
+    def test_control_chars_and_separators_replaced(self):
+        assert _log_safe_path("a\nb\rc\x00d\x85e\u2028f\u2029g") == "a?b?c?d?e?f?g"
+
+    def test_bidi_override_and_isolates_replaced(self):
+        """F-bidi/F-isolate on the _log_safe_path sibling: the old explicit range
+        (``[\\x00-\\x1f\\x7f\\x85\\u2028\\u2029]``) let every isolate (U+2066-U+2069) and the
+        RIGHT-TO-LEFT OVERRIDE (U+202E) straight through. Red at cc67e59033."""
+        for ch in ("\u202e", "\u2066", "\u2067", "\u2068", "\u2069"):
+            assert ch not in _log_safe_path(f"/tmp/before{ch}after"), repr(ch)
+
+    def test_ordinary_path_unchanged(self):
+        assert _log_safe_path("/home/user/My Report (final).pdf") == "/home/user/My Report (final).pdf"
+
+    def test_truncated_to_200_chars(self):
+        assert len(_log_safe_path("x" * 500)) == 200
 
 
 class TestCacheAudioFromBytes:
