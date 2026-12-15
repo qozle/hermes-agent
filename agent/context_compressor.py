@@ -1060,7 +1060,13 @@ def _build_anchor_index(turns: list[dict[str, Any]]) -> str:
         counts: dict[str, int] = {}
         last_seen: dict[str, int] = {}
         for n, m in enumerate(pattern.finditer(text)):
-            val = m.group(0).strip().rstrip(".,;:")
+            # F1433 round 3: the "errors" pattern's [^\n]{0,90} tail excludes LF only, so a
+            # harvested value can carry a lone CR/NEL/U+2028/U+2029 that forges a fake line once
+            # rendered into the "errors: ..." line below. Neutralise through the shared
+            # _display_text helper (same guard every other untrusted render in this file uses)
+            # rather than widening the regex: it folds every line-break code point the same way
+            # neutralize_inline already does, with no per-category exclusion list to keep in sync.
+            val = _display_text(m.group(0)).strip().rstrip(".,;:")
             if val.lower() in _ANCHOR_NOISE:
                 continue
             counts[val] = counts.get(val, 0) + 1
