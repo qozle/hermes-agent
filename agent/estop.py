@@ -117,11 +117,12 @@ def get_state() -> Optional[dict]:
             raw_text = read_bounded_regular_file(path, max_bytes=MAX_SENTINEL_BYTES, encoding="utf-8-sig")
         except FileNotFoundError:
             continue
-        except (OSError, TypeError, AttributeError):
+        except (OSError, TypeError, AttributeError, ValueError):
             # Exists (is_engaged() already confirmed some candidate does) but cannot be read
             # cleanly: permissions, I/O, a non-regular file at the path, one over the size cap,
-            # or (in tests) a non-Path double. Fails safe — still engaged, try the next
-            # candidate, default fields if none pans out.
+            # invalid-UTF-8 content (UnicodeDecodeError, a ValueError subclass), or (in tests) a
+            # non-Path double. Fails safe — still engaged, try the next candidate, default
+            # fields if none pans out.
             found = True
             continue
         found = True

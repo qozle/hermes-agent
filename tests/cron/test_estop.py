@@ -103,6 +103,24 @@ def test_oversized_sentinel_is_unreadable_but_still_fails_safe_engaged(hermes_ho
     assert state == {"reason": None, "engaged_at": None}
 
 
+def test_invalid_utf8_sentinel_body_still_fails_safe(hermes_home):
+    """Round-2 regression (F1443/F1442): the hardened reader's decode raises
+    ``UnicodeDecodeError`` on invalid UTF-8, and that exception is itself a ``ValueError`` —
+    not in the (OSError, TypeError, AttributeError) tuple the pre-round-2 code caught, so it
+    escaped ``get_state()``/``paused_reply()`` uncaught instead of taking the same fail-safe
+    branch a permissions/I/O/FIFO/oversize failure takes. Matches the pre-PR base's measured
+    behaviour for this exact body: still engaged, both fields defaulted, and a normal notice."""
+    (hermes_home / "ESTOP").write_bytes(b'{"reason": "\xff\xfe oops"}')
+    assert estop.is_engaged() is True
+    state = estop.get_state()
+    assert state is not None
+    assert state == {"reason": None, "engaged_at": None}
+    notice = estop.paused_reply()
+    assert notice is not None
+    assert "paused" in notice.lower()
+    assert "\ufffd" not in notice
+
+
 def test_long_multiline_json_reason_is_capped_through_paused_reply(hermes_home):
     """F1442-class: a crafted multi-line/oversized ``reason`` in the ESTOP sentinel must not
     reach ``paused_reply()`` (shown on every new gateway/CLI/TUI turn while paused) whole."""

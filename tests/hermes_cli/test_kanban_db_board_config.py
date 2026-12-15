@@ -52,6 +52,32 @@ def test_board_config_toctou_fifo_does_not_block(tmp_path, monkeypatch):
     assert isinstance(result.get("kan"), dict)
 
 
+def test_board_config_invalid_utf8_byte_falls_back_to_active_config(tmp_path, monkeypatch):
+    """Round-2 regression (F1443/F1442): a decode failure (``UnicodeDecodeError``, itself a
+    ``ValueError``) is not an ``OSError``, so the pre-fix ``except OSError: text = None``
+    let it escape to the outer ``except Exception: return {}`` — losing every kanban policy
+    key instead of the documented fall-through to the active config. Write a one-invalid-byte
+    board config at a path distinct from the active config (which carries its own ``kanban:``
+    section) and prove the active section comes back rather than ``{}``."""
+    from hermes_cli.config import get_config_path
+
+    get_config_path().parent.mkdir(parents=True, exist_ok=True)
+    get_config_path().write_text(
+        "kanban:\n  review_max_rounds: 7\n", encoding="utf-8",
+    )
+
+    board_root = tmp_path / "board_badbyte"
+    board_root.mkdir()
+    (board_root / "config.yaml").write_bytes(
+        b"kanban:\n  default_assignee: should-never-be-read\n  reason: \"\xff bad byte\"\n"
+    )
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(board_root))
+
+    kan = kb.board_kanban_config()
+    assert kan.get("review_max_rounds") == 7
+    assert kan.get("default_assignee") != "should-never-be-read"
+
+
 def test_board_config_oversized_falls_back_to_active_config(tmp_path, monkeypatch):
     """F1443 (the size half): a board config.yaml over MAX_BOARD_CONFIG_BYTES is dropped as
     unreadable — never loaded into memory whole — and the function falls back to the active

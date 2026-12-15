@@ -34,9 +34,10 @@ def board_kanban_config() -> dict:
     (``agent/sentinel_io.py``) rather than a ``path.is_file()`` check followed by a plain
     ``open()`` — that pair leaves a gap where the path can be swapped for a FIFO between the
     two, and the read would otherwise hang forever. An unreadable board config (permissions,
-    I/O, a non-regular file at the path, or one over ``MAX_BOARD_CONFIG_BYTES``) is treated the
-    same as a missing one — fall through to the active config — rather than discarding all
-    kanban policy over a transient read failure. Never raises.
+    I/O, a non-regular file at the path, invalid-UTF-8 content, or one over
+    ``MAX_BOARD_CONFIG_BYTES``) is treated the same as a missing one — fall through to the
+    active config — rather than discarding all kanban policy over a transient read failure.
+    Never raises.
     """
     try:
         from hermes_cli.config import get_config_path, load_config_readonly
@@ -51,7 +52,11 @@ def board_kanban_config() -> dict:
                 text = read_bounded_regular_file(
                     board_cfg, max_bytes=MAX_BOARD_CONFIG_BYTES, encoding="utf-8-sig",
                 )
-            except OSError:
+            except (OSError, ValueError):
+                # Permissions, I/O, a non-regular file, one over the size cap, or invalid-UTF-8
+                # content (UnicodeDecodeError, a ValueError subclass) — same as a missing board
+                # config: fall through to the active config below rather than losing every
+                # kanban policy key over a transient/malformed read.
                 text = None
             if text is not None:
                 try:
