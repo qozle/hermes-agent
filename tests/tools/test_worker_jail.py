@@ -997,6 +997,199 @@ def test_wrap_worker_subprocess_argv_refuses_when_unavailable(monkeypatch):
     wj.reset_probe_cache()
 
 
+# --- memory-cap scope: give every worker command its own cgroup (#114892) ---
+
+def _stub_jail(monkeypatch):
+    """A fast, real-bwrap-free jail: these tests only care about the OUTER
+    systemd-run wrap wrap_worker_subprocess_argv adds, not the inner bwrap
+    argv itself, so build_jail_argv's own probe is stubbed to succeed."""
+    monkeypatch.setattr(wj, "_bwrap_usable", lambda: (True, ""))
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+
+
+def _worker_env(monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_test")
+    monkeypatch.delenv("HERMES_KANBAN_NO_SANDBOX", raising=False)
+    monkeypatch.setattr(wj, "_sandbox_switch_enabled", lambda: True)
+    wj.reset_probe_cache()
+    _stub_jail(monkeypatch)
+
+
+@pytest.mark.allow_real_home_io
+def test_memory_scope_wraps_jailed_argv_when_systemd_run_available(monkeypatch):
+    """Point 1: once jailed, a dispatcher-owned worker's command is wrapped a
+    SECOND time in its own systemd-run --user --scope with a MemoryMax cap --
+    systemd-run outermost, the bwrap jail argv intact as its tail (the same
+    order ProcessRegistry._scope_argv documents). On a host whose systemd
+    accepts OOMPolicy=continue on a transient scope, that property is added
+    too (round 1 review fix, #114892 follow-up) -- see
+    test_memory_scope_omits_oompolicy_when_host_rejects_it for the opposite
+    probe verdict."""
+    _worker_env(monkeypatch)
+    monkeypatch.setattr("tools.process_registry._systemd_run_user_scope_available", lambda: True)
+    monkeypatch.setattr("tools.process_registry._systemd_scope_oompolicy_continue_available", lambda: True)
+
+    argv = wj.wrap_worker_subprocess_argv(["true"])
+
+    assert argv[0] == "/usr/bin/systemd-run", argv
+    assert "--user" in argv and "--scope" in argv
+    unit_idx = argv.index("--unit")
+    assert argv[unit_idx + 1].startswith("hermes-worker-cmd-"), argv
+    properties = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "--property"]
+    assert "MemoryAccounting=yes" in properties
+    assert "OOMPolicy=continue" in properties, properties
+    memory_max = next(p for p in properties if p.startswith("MemoryMax="))
+    assert int(memory_max.split("=", 1)[1]) > 0
+    # The bwrap-jailed command is the tail, after systemd-run's own "--".
+    assert argv[-1] == "true"
+    assert "/usr/bin/bwrap" in argv
+    wj.reset_probe_cache()
+
+
+@pytest.mark.allow_real_home_io
+def test_memory_scope_omits_oompolicy_when_host_rejects_it(monkeypatch):
+    """The complementary case: when this host's systemd-run refuses
+    OOMPolicy= on a transient scope (every systemd before 253, #102486), the
+    per-command scope must still be built -- just without that one property,
+    never a refusal."""
+    _worker_env(monkeypatch)
+    monkeypatch.setattr("tools.process_registry._systemd_run_user_scope_available", lambda: True)
+    monkeypatch.setattr("tools.process_registry._systemd_scope_oompolicy_continue_available", lambda: False)
+
+    argv = wj.wrap_worker_subprocess_argv(["true"])
+
+    assert argv[0] == "/usr/bin/systemd-run", argv
+    properties = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "--property"]
+    assert "MemoryAccounting=yes" in properties
+    assert not any(p.startswith("OOMPolicy=") for p in properties), properties
+    assert argv[-1] == "true"
+    wj.reset_probe_cache()
+
+
+@pytest.mark.allow_real_home_io
+def test_memory_scope_each_call_gets_a_distinct_unit(monkeypatch):
+    """A worker running two commands back to back must not collide on the
+    scope unit name — unlike the background path (keyed on a ProcessSession
+    id), each call here mints its own via uuid4."""
+    _worker_env(monkeypatch)
+    monkeypatch.setattr("tools.process_registry._systemd_run_user_scope_available", lambda: True)
+    monkeypatch.setattr("tools.process_registry._systemd_scope_oompolicy_continue_available", lambda: True)
+
+    argv1 = wj.wrap_worker_subprocess_argv(["true"])
+    argv2 = wj.wrap_worker_subprocess_argv(["true"])
+
+    assert argv1[argv1.index("--unit") + 1] != argv2[argv2.index("--unit") + 1]
+    wj.reset_probe_cache()
+
+
+@pytest.mark.allow_real_home_io
+def test_memory_scope_falls_back_when_systemd_run_unavailable(monkeypatch):
+    """Point 3: no systemd-run --user --scope reachable -- the command still
+    runs, jailed but unscoped, never a refusal."""
+    _worker_env(monkeypatch)
+    monkeypatch.setattr("tools.process_registry._systemd_run_user_scope_available", lambda: False)
+    monkeypatch.setattr(wj, "_memory_scope_unavailable_logged", False)
+
+    argv = wj.wrap_worker_subprocess_argv(["true"])
+
+    assert argv[0] != "/usr/bin/systemd-run", argv
+    assert argv[-1] == "true"
+    assert "/usr/bin/bwrap" in argv
+    wj.reset_probe_cache()
+
+
+@pytest.mark.allow_real_home_io
+def test_memory_scope_degrades_on_scope_builder_error(monkeypatch):
+    """Any error from the reused scope helpers degrades exactly like
+    unavailable -- never propagates, never refuses the command."""
+    _worker_env(monkeypatch)
+    monkeypatch.setattr("tools.process_registry._systemd_run_user_scope_available", lambda: True)
+    monkeypatch.setattr("tools.process_registry._systemd_scope_oompolicy_continue_available", lambda: False)
+
+    def _boom(*a, **k):
+        raise RuntimeError("systemd-run vanished mid-probe")
+
+    monkeypatch.setattr("tools.process_registry._build_systemd_scope_argv", _boom)
+    monkeypatch.setattr(wj, "_memory_scope_unavailable_logged", False)
+
+    argv = wj.wrap_worker_subprocess_argv(["true"])
+
+    assert argv[-1] == "true"
+    assert "/usr/bin/bwrap" in argv
+    wj.reset_probe_cache()
+
+
+@pytest.mark.allow_real_home_io
+def test_memory_scope_degrades_when_oompolicy_probe_errors(monkeypatch):
+    """The new OOMPolicy probe is just as best-effort as every other scope
+    helper here: an error from it must not propagate or refuse the command --
+    the scope is still built, just without that one property."""
+    _worker_env(monkeypatch)
+    monkeypatch.setattr("tools.process_registry._systemd_run_user_scope_available", lambda: True)
+
+    def _boom(*a, **k):
+        raise RuntimeError("probe scope could not be created")
+
+    monkeypatch.setattr("tools.process_registry._systemd_scope_oompolicy_continue_available", _boom)
+    monkeypatch.setattr(wj, "_memory_scope_unavailable_logged", False)
+
+    argv = wj.wrap_worker_subprocess_argv(["true"])
+
+    assert argv[0] == "/usr/bin/systemd-run", argv
+    properties = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "--property"]
+    assert not any(p.startswith("OOMPolicy=") for p in properties), properties
+    assert argv[-1] == "true"
+    wj.reset_probe_cache()
+
+
+def test_memory_scope_untouched_when_jail_not_required(monkeypatch):
+    """Mirrors test_escape_hatch_runs_bare / test_not_jailed_outside_worker_process:
+    the memory-cap wrap only ever applies on TOP of a real jail -- with no
+    HERMES_KANBAN_TASK at all, wrap_worker_subprocess_argv must still be a
+    complete no-op, with no systemd-run call attempted (would crash the test if
+    _systemd_run_user_scope_available were reached: not stubbed here)."""
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    command = ["true"]
+    assert wj.wrap_worker_subprocess_argv(command) == command
+
+
+def test_worker_subprocess_scope_env_adds_bus_pair_only_for_a_jailed_worker(monkeypatch):
+    """worker_subprocess_scope_env is the companion every call site applies to
+    its own env alongside wrap_worker_subprocess_argv's argv: a no-op outside a
+    worker process, and a no-op when jailing itself is not required (escape
+    hatch, sandbox off) -- in both cases nothing in the paired argv will ever
+    be a systemd-run invocation needing the bus pair."""
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    base_env = {"PATH": "/usr/bin"}
+    assert wj.worker_subprocess_scope_env(base_env) is base_env or \
+        wj.worker_subprocess_scope_env(base_env) == base_env
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_test")
+    monkeypatch.setenv("HERMES_KANBAN_NO_SANDBOX", "1")
+    assert wj.worker_subprocess_scope_env(dict(base_env)) == base_env
+
+    monkeypatch.delenv("HERMES_KANBAN_NO_SANDBOX", raising=False)
+    monkeypatch.setattr(wj, "_sandbox_switch_enabled", lambda: True)
+    import socket as _socket
+    # tempfile.mkdtemp() (not pytest's tmp_path, which nests deep under this
+    # card's workspace) -- an AF_UNIX path has a ~108-byte kernel limit.
+    runtime_dir = Path(tempfile.mkdtemp(prefix="wj_bus_", dir="/tmp"))
+    try:
+        bus = runtime_dir / "bus"
+        sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        sock.bind(str(bus))
+        try:
+            monkeypatch.setattr("tools.process_registry._default_user_runtime_dir", lambda: runtime_dir)
+            augmented = wj.worker_subprocess_scope_env(dict(base_env))
+            assert augmented["XDG_RUNTIME_DIR"] == str(runtime_dir)
+            assert augmented["DBUS_SESSION_BUS_ADDRESS"] == f"unix:path={bus}"
+            assert augmented["PATH"] == "/usr/bin"
+        finally:
+            sock.close()
+    finally:
+        shutil.rmtree(runtime_dir, ignore_errors=True)
+
+
 # --- live probe: real bwrap, temp board, temp home, through the real spawn path ---
 
 def _bwrap_really_usable() -> bool:
@@ -1008,6 +1201,15 @@ def _bwrap_really_usable() -> bool:
 
 requires_real_bwrap = pytest.mark.skipif(
     not _bwrap_really_usable(), reason="bwrap/unprivileged user namespaces not usable on this host")
+
+
+def _systemd_scope_really_usable() -> bool:
+    from tools.process_registry import _systemd_run_user_scope_available
+    return bool(_systemd_run_user_scope_available())
+
+
+requires_real_systemd_scope = pytest.mark.skipif(
+    not _systemd_scope_really_usable(), reason="systemd-run --user --scope not usable on this host")
 
 
 def _init_repo_with_worktree(main_repo: Path, name: str) -> Path:
@@ -1120,6 +1322,71 @@ class TestLiveJailProbe:
         result = self._run(f"echo ok > {rig['workspace']}/probe.txt && cat {rig['workspace']}/probe.txt")
         assert result.returncode == 0, result.stdout + result.stderr
         assert result.stdout.strip() == "ok"
+
+    # --- memory-cap scope: give every worker command its own cgroup (#114892) ---
+
+    @requires_real_systemd_scope
+    def test_memory_cap_kills_a_runaway_command_alone(self, rig, monkeypatch):
+        """The card's own proof: a worker-context command that allocates well
+        past its cap is OOM-killed inside its own transient systemd scope --
+        never a refusal, never anything else on the box affected. A low
+        TERMINAL_LOCAL_MEMORY_MAX_MB override keeps this fast: no need to
+        actually allocate gigabytes to prove the cap bites.
+        """
+        monkeypatch.setenv("TERMINAL_LOCAL_MEMORY_MAX_MB", "200")
+        # 400 MB touched (not just reserved) so the kernel actually commits the
+        # pages and the cgroup's memory.max trips well before the 30s timeout.
+        result = self._run(
+            "python3 -c \"import sys; b = bytearray(b'x' * (400 * 1024 * 1024)); "
+            "sys.stdout.write('survived ' + str(len(b)))\"",
+            timeout=30,
+        )
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert "survived" not in result.stdout
+
+    def test_memory_cap_leaves_a_normal_command_alone(self, rig, monkeypatch):
+        """The cap must not bite a command that stays well under it — this is
+        the same scope wrap as the test above, just without the oversized
+        allocation, so a regression that capped too low (or broke the scope
+        wrap entirely) shows up here instead of only in the OOM test."""
+        monkeypatch.setenv("TERMINAL_LOCAL_MEMORY_MAX_MB", "200")
+        result = self._run("python3 -c \"print('ok')\"", timeout=30)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout.strip() == "ok"
+
+    @requires_real_systemd_scope
+    def test_memory_cap_kill_lets_a_chained_command_still_run(self, rig, monkeypatch):
+        """Round 1 review fix (#114892 follow-up): the default OOMPolicy=stop
+        on a transient scope SIGTERMs the WHOLE scope -- the shell included --
+        right after the kernel OOM-kills the one process that grew past the
+        cap, so a command chained after the killed one with `;` never ran,
+        and the worker only ever saw -15/SIGTERM, never the killed command's
+        own 137. ``OOMPolicy=continue`` (this per-command scope only -- see
+        ``tools/worker_jail.py::_memory_capped_scope_argv``) lets the shell
+        survive the kill: the allocator's own exit status (137 == 128 +
+        SIGKILL) is visible, the output it printed before the kill survives,
+        and the command chained after it still runs to completion.
+        """
+        monkeypatch.setenv("TERMINAL_LOCAL_MEMORY_MAX_MB", "200")
+        # 20 chunks of 32 MB (640 MB total) blows well past the 200 MB cap
+        # partway through, so some "chunk N" lines print before the kill and
+        # "all-chunks-done" never does -- proof the process was actually
+        # killed mid-run, not merely slow to finish.
+        alloc = (
+            "chunks=[]\n"
+            "for i in range(20):\n"
+            "    chunks.append(bytearray(32 * 1024 * 1024))\n"
+            "    print('chunk', i, flush=True)\n"
+            "print('all-chunks-done', flush=True)\n"
+        )
+        cmd = f"python3 -c \"{alloc}\"; echo after-rc=$?; echo chained-ran"
+        result = self._run(cmd, timeout=30)
+        out = result.stdout
+        assert "chunk 0" in out, out + result.stderr
+        assert "all-chunks-done" not in out, out + result.stderr
+        assert "after-rc=137" in out, out + result.stderr
+        assert "chained-ran" in out, out + result.stderr
+        assert result.returncode == 0, out + result.stderr
 
     # --- round 3 security finding: a forged X-server argv must not break other jails ---
 

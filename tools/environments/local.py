@@ -1158,7 +1158,7 @@ class LocalEnvironment(BaseEnvironment):
             cmd_string = _prepend_shell_init(cmd_string, _resolve_shell_init_files())
         args = [bash, *(["-l"] if login else []), "-c", cmd_string]
         self._recover_cwd()
-        from tools.worker_jail import WorkerJailUnavailable, wrap_worker_subprocess_argv
+        from tools.worker_jail import WorkerJailUnavailable, wrap_worker_subprocess_argv, worker_subprocess_scope_env
         try:
             args = wrap_worker_subprocess_argv(args)
         except WorkerJailUnavailable as exc:
@@ -1166,6 +1166,12 @@ class LocalEnvironment(BaseEnvironment):
                 f"command refused: the dispatcher worker sandbox is required but "
                 f"unavailable ({exc}); set kanban.sandbox_workers: false or "
                 f"HERMES_KANBAN_NO_SANDBOX=1 to run unjailed instead") from exc
+        # A dispatcher-owned worker's args may now be a systemd-run --user --scope
+        # wrapper (MemoryMax cap) around the jailed command: systemd-run itself needs
+        # the real user-bus pair to register the scope, which a sanitized run_env can
+        # otherwise drop even though the availability probe that approved the wrap
+        # just proved it reachable.
+        run_env = worker_subprocess_scope_env(run_env)
         # Not spawn_owned: an awaited command needs no spawn-ledger entry; own_process_groups below hands
         # its group to the owner-death supervisor and _wait_for_process releases it.
         proc = subprocess.Popen(
