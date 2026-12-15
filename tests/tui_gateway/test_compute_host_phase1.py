@@ -319,11 +319,33 @@ def test_shutdown_drain_sleep_never_overshoots_the_reserve(monkeypatch):
     events: list[str] = []
     _record_finalize(monkeypatch, events, "idle")
 
+    # ``shutdown``'s drain loop exits on ``remaining <= 0 or not self._live_turns()``. Remove
+    # the deadline half and, while the stuck turn's REAL background thread is still alive (it
+    # blocks on a genuine ``release.wait(timeout=30.0)``, unaffected by this fake clock),
+    # ``_live_turns()`` stays True and the loop spins full-speed on this mocked, non-blocking
+    # sleep -- ``slept`` would grow without bound for up to 30 real seconds (same F1444 shape
+    # as ``test_worker_pause.py``'s ``_Clock``). A poll budget plus a real wall-clock deadline
+    # turn that into a named ``AssertionError`` in a fraction of a second instead.
+    _MAX_POLLS = 2000
+    _DEADLINE_S = 5.0
     slept: list[float] = []
     clock = [100.0]
+    _real_start = time.perf_counter()
     monkeypatch.setattr(compute_host.time, "monotonic", lambda: clock[0])
 
     def _recording_sleep(seconds: float) -> None:
+        real_elapsed = time.perf_counter() - _real_start
+        if real_elapsed >= _DEADLINE_S:
+            raise AssertionError(
+                f"ComputeHost.shutdown's drain loop did not release within {_DEADLINE_S}s of "
+                f"real time ({len(slept)} simulated polls so far) -- its deadline guard is "
+                "probably gone and it is spinning"
+            )
+        if len(slept) >= _MAX_POLLS:
+            raise AssertionError(
+                f"ComputeHost.shutdown's drain loop called sleep_fn over {_MAX_POLLS} times "
+                "without releasing -- its deadline guard is probably gone and it is spinning"
+            )
         slept.append(seconds)
         clock[0] += seconds
 

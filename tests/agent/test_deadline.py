@@ -77,14 +77,37 @@ class TestClampTimeout:
 
 
 class _FakeClock:
+    """``poll_until``'s own deadline guard (``if remaining <= 0: return result``) is what ends
+    a non-terminating predicate's loop. Removing it turns ``self.slept`` into an unbounded
+    growth -- the fake sleep never actually blocks, so the loop spins as fast as the CPU allows,
+    appending forever (same shape as F1444 in ``test_worker_pause.py``). A hard poll budget plus
+    a real wall-clock deadline make that fail with a named ``AssertionError`` in a fraction of a
+    second instead of hanging or growing memory without bound."""
+
+    MAX_POLLS = 2000
+    DEADLINE_S = 5.0
+
     def __init__(self):
         self.now = 0.0
         self.slept: list[float] = []
+        self._real_start = time.perf_counter()
 
     def monotonic(self) -> float:
         return self.now
 
     def sleep(self, seconds: float) -> None:
+        real_elapsed = time.perf_counter() - self._real_start
+        if real_elapsed >= self.DEADLINE_S:
+            raise AssertionError(
+                f"poll_until did not release within {self.DEADLINE_S}s of real time "
+                f"({len(self.slept)} simulated polls so far) -- its deadline guard is probably "
+                "gone and it is spinning"
+            )
+        if len(self.slept) >= self.MAX_POLLS:
+            raise AssertionError(
+                f"poll_until called sleep_fn over {self.MAX_POLLS} times without releasing -- "
+                "its deadline guard is probably gone and it is spinning"
+            )
         self.slept.append(seconds)
         self.now += seconds
 

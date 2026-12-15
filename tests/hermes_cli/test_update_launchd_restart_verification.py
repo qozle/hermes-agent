@@ -21,6 +21,7 @@ No macOS hardware is involved: every case drives the seam through mocked
 from __future__ import annotations
 
 import subprocess
+import time
 
 import pytest
 
@@ -38,16 +39,40 @@ class _FakeClock:
     Keeps the poll loop's wall-clock budget honest without spending it: a real
     20s verification timeout would otherwise make this file the slowest in the
     suite, and shortening the timeout would stop testing the throttle window.
+
+    ``wait_for_launchd_gateway_supervision`` is a thin wrapper over
+    ``agent.deadline.poll_until``; its deadline guard (``if remaining <= 0: return
+    result``) is what ends ``test_gives_up_at_the_deadline``'s persistently-False
+    probe. Remove it and this stub's ``slept`` list grows without bound (the fake
+    sleep never blocks) -- same F1444 shape as ``test_worker_pause.py``'s ``_Clock``.
+    Bounded the same way: a poll budget plus a real wall-clock deadline turn that
+    into a named ``AssertionError`` in a fraction of a second.
     """
+
+    MAX_POLLS = 2000
+    DEADLINE_S = 5.0
 
     def __init__(self):
         self.now = 1000.0
         self.slept = []
+        self._real_start = time.perf_counter()
 
     def monotonic(self):
         return self.now
 
     def sleep(self, seconds):
+        real_elapsed = time.perf_counter() - self._real_start
+        if real_elapsed >= self.DEADLINE_S:
+            raise AssertionError(
+                f"wait_for_launchd_gateway_supervision did not release within {self.DEADLINE_S}s "
+                f"of real time ({len(self.slept)} simulated polls so far) -- its deadline guard "
+                "is probably gone and it is spinning"
+            )
+        if len(self.slept) >= self.MAX_POLLS:
+            raise AssertionError(
+                f"wait_for_launchd_gateway_supervision called sleep_fn over {self.MAX_POLLS} "
+                "times without releasing -- its deadline guard is probably gone and it is spinning"
+            )
         self.slept.append(seconds)
         self.now += seconds
 

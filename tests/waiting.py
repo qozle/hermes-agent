@@ -78,3 +78,40 @@ async def async_wait_until(predicate: Callable[[], T | Awaitable[T]], timeout: f
         if time.monotonic() >= deadline:
             raise _timed_out(what, timeout)
         await asyncio.sleep(interval)
+
+
+def bounded_fake_sleep(calls: list, clock: dict, key: object, *,
+                        max_polls: int = 2000, deadline_s: float = 5.0,
+                        label: str = "sleep_fn") -> Callable[[float], None]:
+    """A ``sleep_fn``/``time.sleep`` stub for a test's own fake clock, bounded against a
+    production deadline guard that gets removed out from under it.
+
+    Many tests fake out a polling loop's clock with a non-blocking stub (``clock[key] +=
+    seconds``) so the real production deadline ends the loop without the test actually waiting.
+    If that production guard is ever deleted, the stub never blocks and the loop spins calling
+    it as fast as the CPU allows, growing ``calls`` without bound (F1444: a worker-pause test
+    this shape grew at ~7 MB/s; two such runs reached several gigabytes before anyone noticed).
+    This wraps the stub with its own poll budget and a real wall-clock deadline so that instead
+    raises a named ``AssertionError`` within a fraction of a second.
+
+    ``calls`` is appended once per call (for the caller's own assertions, e.g. ``sum(calls) >=
+    N``); ``clock[key]`` is advanced by each call's seconds.
+
+    Uses ``time.perf_counter()`` for its own real-time budget, never ``time.monotonic()`` --
+    callers that bound a clock patched onto the global ``time`` module (``monkeypatch.setattr(
+    some_module.time, "monotonic", ...)`` patches the same module object this file imports) would
+    otherwise have this very deadline check read the fake clock instead of real wall time.
+    """
+    start = time.perf_counter()
+
+    def _sleep(seconds: float) -> None:
+        if time.perf_counter() - start >= deadline_s or len(calls) >= max_polls:
+            raise AssertionError(
+                f"{label} did not release within {deadline_s}s of real time / {max_polls} polls "
+                f"({len(calls)} simulated so far) -- its deadline guard is probably gone and it "
+                "is spinning"
+            )
+        calls.append(seconds)
+        clock[key] += seconds
+
+    return _sleep
