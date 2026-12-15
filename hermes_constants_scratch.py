@@ -12,6 +12,7 @@ registries Hermes writes, not from a marker file a lane must remember to drop.
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import logging
 import os
@@ -22,6 +23,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 import hermes_constants_scratch_stuck as stuck
+from agent.sentinel_io import read_bounded_regular_file
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +31,12 @@ logger = logging.getLogger(__name__)
 _REAP_GRACE_SECONDS = 3.0
 # ``.git`` files (linked worktrees) are looked for this deep; lanes nest repo/tree/subtree.
 _GIT_FILE_MAX_DEPTH = 4
+# A ``.git`` worktree-pointer file is one line, ``gitdir: <path>``; even a long absolute path
+# fits many times over in 16 KiB. Reading it through ``read_bounded_regular_file`` closes the
+# same hole the downtime ledger has: this file sits inside an entry the prune is about to
+# delete, so anything that can write into a pruned entry can plant an oversized or non-regular
+# file at this name too.
+_GIT_FILE_MAX_BYTES = 16 * 1024
 # logs/scratch-prune.log: one line per entry deleted, per process signalled, and per
 # entry rescued or vanished mid-prune (#132401). Same fixed rotation as tool_calls.log.
 _PRUNE_LOG_MAX_BYTES = 5 * 1024 * 1024
@@ -159,6 +167,17 @@ _DOWNTIME_KEEP_SECONDS = 60 * 86400
 # Gap entries past this count are dropped, newest (by end time) kept first: an unbounded list
 # is an unbounded sort on every single prune pass.
 _DOWNTIME_MAX_GAPS = 500
+# A legitimate gap entry is two epoch floats and a little JSON punctuation -- about 20-50
+# bytes even generously formatted, so _DOWNTIME_MAX_GAPS of them plus "last_alive" comes to
+# well under 32 KiB. The cap below is well over an order of magnitude bigger than that, so an
+# ordinary ledger -- and the occasional oversized-but-legitimate one -- always reads whole,
+# while still bounding the read to a small, fixed number of bytes regardless of what the file
+# on disk actually contains. That is what makes the _DOWNTIME_MAX_GAPS cap enforced in
+# ``_bound_gaps`` a real bound on what gets processed: the read below can never buffer or hand
+# json.loads more than this many bytes, so a tampered ledger cannot cost more than this fixed
+# amount no matter how large the file on disk is -- the entry cap is no longer a filter applied
+# after an unbounded read and parse already paid the cost.
+_DOWNTIME_LEDGER_MAX_BYTES = 512 * 1024
 
 
 def _host_boot_time() -> float | None:
@@ -172,9 +191,42 @@ def _host_boot_time() -> float | None:
 
 
 def _read_downtime_ledger(root: Path) -> dict:
+    """Read the downtime ledger as untrusted input: never blocks, never reads past the byte
+    cap, and never raises out of a read, decode or parse failure (including
+    ``UnicodeDecodeError`` -- a ``ValueError``, not an ``OSError``, raised by the strict decode
+    inside ``read_bounded_regular_file`` on a torn write that cuts a multi-byte UTF-8 character
+    -- or ``MemoryError``/``RecursionError`` during ``json.loads``, neither of which is an
+    ``OSError`` or a ``ValueError`` either). Any failure -- unreadable, not a regular file, over
+    the cap, undecodable, or unparseable -- takes the same empty-result path."""
+    path = root / DOWNTIME_LEDGER_NAME
     try:
-        data = json.loads((root / DOWNTIME_LEDGER_NAME).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        raw_text = read_bounded_regular_file(path, max_bytes=_DOWNTIME_LEDGER_MAX_BYTES, encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        if exc.errno == errno.EFBIG:
+            logger.warning(
+                "scratch prune: downtime ledger in %s is over the %d-byte read cap; the "
+                "ledger is treated as untrusted input and ignored for this pass",
+                root, _DOWNTIME_LEDGER_MAX_BYTES,
+            )
+        else:
+            logger.debug("scratch prune: downtime ledger in %s is unreadable: %s", root, exc)
+        return {}
+    except ValueError as exc:
+        # A torn write that cuts a multi-byte UTF-8 character raises UnicodeDecodeError here --
+        # no attacker needed. Same empty-result path as an unreadable or over-the-cap ledger.
+        logger.debug("scratch prune: downtime ledger in %s is not valid utf-8: %s", root, exc)
+        return {}
+    try:
+        data = json.loads(raw_text)
+    # health: allow BLE001 -- untrusted-input parse: json.loads can raise ValueError subclasses, RecursionError (deep nesting) or MemoryError, none an OSError/ValueError; any of them means a tampered ledger, never a reason to crash the prune
+    except Exception as exc:
+        logger.warning(
+            "scratch prune: downtime ledger in %s could not be parsed (%s: %s); the ledger is "
+            "treated as untrusted input and ignored for this pass",
+            root, type(exc).__name__, exc,
+        )
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -530,7 +582,10 @@ def _linked_worktree_repos(entry: Path) -> set[str]:
                 for child in it:
                     if child.name == ".git" and child.is_file(follow_symlinks=False):
                         try:
-                            line = Path(child.path).read_text(encoding="utf-8-sig", errors="replace").strip()
+                            line = read_bounded_regular_file(
+                                child.path, max_bytes=_GIT_FILE_MAX_BYTES,
+                                encoding="utf-8-sig", errors="replace",
+                            ).strip()
                         except OSError:
                             continue
                         if line.startswith("gitdir:"):
