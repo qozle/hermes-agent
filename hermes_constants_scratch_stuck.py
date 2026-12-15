@@ -144,16 +144,41 @@ def _write(root: Path, state: dict[str, dict]) -> None:
             os.unlink(tmp)
 
 
+# Bounded retry for the lock below: a same-user process holding the flock (by accident or by
+# planting the stuck-state file to provoke it) must never stall every future prune pass forever.
+_LOCK_TIMEOUT_SECONDS = 2.0
+_LOCK_POLL_SECONDS = 0.05
+
+
 @contextlib.contextmanager
 def _locked(root: Path):
     """Exclusive cross-process lock around a read-merge-write of the state file. Two pruners of
     one home (separate processes past the ``.last_prune`` throttle together) otherwise overwrite
-    each other's records from stale snapshots. POSIX only, like the tracking itself."""
+    each other's records from stale snapshots. POSIX only, like the tracking itself.
+
+    The lock file sits in the same untrusted scratch root the stuck-state file lives in (module
+    doc), so it is taken non-blocking with a short bounded retry (``_LOCK_TIMEOUT_SECONDS``)
+    instead of an unbounded ``LOCK_EX``: any same-user process that opens it and holds the flock
+    must not be able to stall ``prune_idle_entries`` indefinitely, which is exactly what the old
+    unbounded wait let it do. On timeout this raises ``BlockingIOError`` (an ``OSError``), which
+    both callers already treat as "no skips this pass / skip the update"
+    (``load_skips``'s ``except OSError``, ``record``'s ``contextlib.suppress(OSError)``).
+    ``O_NOFOLLOW``: a dangling symlink planted at the lock name must not make ``O_CREAT`` create
+    a file wherever the link points -- that failure is also an ``OSError``, handled the same way.
+    """
     import fcntl
 
-    fd = os.open(root / STUCK_LOCK_NAME, os.O_RDWR | os.O_CREAT, 0o600)
+    fd = os.open(root / STUCK_LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(_LOCK_POLL_SECONDS)
         yield
     finally:
         os.close(fd)  # closing the descriptor releases the flock

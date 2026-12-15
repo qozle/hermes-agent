@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import stat
 import sys
 import threading
 import time
@@ -218,6 +219,90 @@ def test_prune_survives_an_invalid_utf8_downtime_ledger_and_still_deletes(tmp_pa
     assert not idle.exists()
 
 
+# ── downtime ledger write (temp file) ───────────────────────────────────────────────────────
+
+
+@pytest.mark.platforms("posix")
+def test_downtime_ledger_write_fifo_at_old_fixed_temp_path_does_not_block(tmp_path):
+    """A FIFO planted at the write's temp-file path must never hang ``_write_downtime_ledger``:
+    on the pre-fix code the temp name was the fixed ``DOWNTIME_LEDGER_NAME + ".tmp"``, so any
+    local process could plant a FIFO there ahead of time and ``Path.write_text``'s plain
+    ``open()`` blocked in the kernel forever waiting for a reader that never came (measured
+    still blocked at a 10 s outer alarm on the pre-fix code). The fix writes through a fresh
+    ``tempfile.mkstemp`` name every call, so a FIFO sitting at the OLD fixed name is just an
+    ordinary, untouched file in the directory -- nothing in the write path ever opens it."""
+    old_fixed_tmp = tmp_path / (rules.DOWNTIME_LEDGER_NAME + ".tmp")
+    os.mkfifo(old_fixed_tmp)
+    finished, _, error = _run_with_deadline(
+        lambda: rules._write_downtime_ledger(tmp_path, {"last_alive": 1.0, "gaps": []}),
+    )
+    assert finished, "_write_downtime_ledger blocked on a FIFO at the old fixed temp path"
+    assert error is None
+    # the FIFO at the old fixed name is untouched -- nothing in the write path opens it
+    assert stat.S_ISFIFO(os.lstat(old_fixed_tmp).st_mode)
+    written = json.loads((tmp_path / rules.DOWNTIME_LEDGER_NAME).read_text(encoding="utf-8"))
+    assert written == {"last_alive": 1.0, "gaps": []}
+
+
+def test_downtime_ledger_write_ordinary_write_unaffected(tmp_path):
+    """Control: an ordinary write still produces the ledger with the same contents -- the new
+    unpredictable temp name is not a behavior change, and no stray temp file is left behind."""
+    payload = {"last_alive": 123.0, "gaps": [[1.0, 2.0]]}
+    rules._write_downtime_ledger(tmp_path, payload)
+    written = json.loads((tmp_path / rules.DOWNTIME_LEDGER_NAME).read_text(encoding="utf-8"))
+    assert written == payload
+    # no stray ".tmp" file left behind (the per-test isolation fixture puts its own
+    # "hermes_test" tree in tmp_path too, so the check targets temp files specifically)
+    leftover_tmps = [p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+    assert leftover_tmps == []
+
+
+def test_downtime_ledger_stale_fixed_temp_name_no_longer_protected_from_prune(tmp_path):
+    """The old fixed ``.tmp`` name must no longer sit in the prune's skip set: a planted or
+    orphaned leftover at that path is cleaned up like any other idle top-level entry instead of
+    being skipped forever."""
+    scratch = get_scratch_dir(tmp_path, prune=False)
+    idle = _idle_entry(scratch, "idle")
+    stale_tmp = scratch / (rules.DOWNTIME_LEDGER_NAME + ".tmp")
+    stale_tmp.write_text("leftover", encoding="utf-8")
+    ancient = time.time() - 30 * 3600
+    os.utime(stale_tmp, (ancient, ancient))
+    removed = rules.prune_idle_entries(scratch, 24, frozenset())
+    assert not idle.exists()
+    assert not stale_tmp.exists()
+    assert removed == 2
+
+
+def test_downtime_ledger_write_cleans_up_temp_file_when_replace_fails(tmp_path):
+    """``os.replace`` failing (a non-empty directory sitting at the ledger name, so the
+    replace raises ``IsADirectoryError``) must still remove the temp file: deleting the
+    ``os.unlink(tmp)`` call in the except branch leaves every other test in this module green,
+    so this is the one that must go red for that regression."""
+    ledger_path = tmp_path / rules.DOWNTIME_LEDGER_NAME
+    ledger_path.mkdir()
+    (ledger_path / "blocker").write_text("x", encoding="utf-8")  # non-empty: os.replace onto it fails
+    rules._write_downtime_ledger(tmp_path, {"last_alive": 1.0, "gaps": []})
+    leftover_tmps = [p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+    assert leftover_tmps == [], f"temp file(s) left behind after a failed write: {leftover_tmps}"
+    assert ledger_path.is_dir()  # the pre-existing directory at the ledger name is untouched
+
+
+def test_downtime_ledger_write_cleans_up_and_reraises_on_non_os_error(tmp_path, monkeypatch):
+    """A non-``OSError`` raised after ``mkstemp`` (an unserialisable payload) must not be
+    swallowed as if it were an ordinary write failure, and the temp file must still be removed:
+    the fix catches ``BaseException`` for the cleanup, then re-raises anything that is not an
+    ``OSError``."""
+
+    def _raise(*_a, **_k):
+        raise TypeError("simulated: not JSON serialisable")
+
+    monkeypatch.setattr(rules.json, "dumps", _raise)
+    with pytest.raises(TypeError):
+        rules._write_downtime_ledger(tmp_path, {"bad": object()})
+    leftover_tmps = [p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+    assert leftover_tmps == [], f"temp file(s) left behind after a failed write: {leftover_tmps}"
+
+
 # ── stuck-entry state file ──────────────────────────────────────────────────────────────────
 
 
@@ -295,6 +380,35 @@ def test_prune_survives_an_invalid_utf8_stuck_state_file_and_still_deletes(tmp_p
     (scratch / stuck.STUCK_STATE_NAME).write_bytes(b'{"x": "\xff"}')
     assert rules.prune_idle_entries(scratch, 24, frozenset()) == 1
     assert not idle.exists()
+
+
+@pytest.mark.platforms("posix")
+def test_prune_survives_another_holder_of_the_stuck_lock_flock(tmp_path):
+    """A same-user process holding ``LOCK_EX`` on the stuck-lock file (planted on purpose, or
+    just another pruner that never lets go) must not stall ``prune_idle_entries`` indefinitely --
+    reproduced at 92892f4 with ``load_skips``'s unbounded ``fcntl.flock(fd, fcntl.LOCK_EX)``.
+    ``_locked`` must take the lock non-blocking with a bounded retry and give up (an ``OSError``
+    both callers already treat as "no skips"), the same fix shape as the downtime-ledger temp
+    file above for the FIFO it could never see otherwise."""
+    import fcntl
+
+    scratch = get_scratch_dir(tmp_path, prune=False)
+    idle = _idle_entry(scratch, "idle")
+    # load_skips only takes the lock once the stuck-state file exists.
+    (scratch / stuck.STUCK_STATE_NAME).write_text("{}", encoding="utf-8")
+    # A second open file description holding the flock -- same shape as a second process.
+    holder_fd = os.open(scratch / stuck.STUCK_LOCK_NAME, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(holder_fd, fcntl.LOCK_EX)
+    try:
+        finished, removed, error = _run_with_deadline(
+            lambda: rules.prune_idle_entries(scratch, 24, frozenset()), timeout=10.0,
+        )
+        assert finished, "prune_idle_entries blocked on a held stuck-lock flock"
+        assert error is None
+        assert removed == 1
+        assert not idle.exists()
+    finally:
+        os.close(holder_fd)
 
 
 # ── .git worktree-pointer file found inside a pruned entry ─────────────────────────────────
