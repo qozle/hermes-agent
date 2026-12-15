@@ -98,6 +98,7 @@ import stat
 import subprocess
 import sys
 import threading
+import uuid
 from pathlib import Path
 from typing import Optional
 
@@ -1092,7 +1093,154 @@ def wrap_worker_subprocess_argv(command: list[str], *, extra_writable: list[str]
     bwrap wrapper — or a refusal (:class:`WorkerJailUnavailable`) when the
     switch is on but no working jail can be built. Never a silent bare run when
     jailing is required.
+
+    The jailed argv is additionally wrapped in its own ``systemd-run --user
+    --scope`` with a ``MemoryMax`` cap (``_memory_capped_scope_argv``), so a
+    command that eats memory is stopped at a cap in its own cgroup instead of
+    sharing the enclosing ``hermes-gateway.service`` cgroup a kanban worker
+    process runs in today — the 2026-12-15 incident this closes: a `bun test`
+    run from a kanban worker grew to ~8.5 GB six times in an hour, the kernel
+    OOM-killed it, and systemd's ``OOMPolicy=stop`` took the whole gateway down
+    with it every time, because nothing had given that one command its own
+    cgroup. Same mechanism ``tools.process_registry.ProcessRegistry._scope_argv``
+    already uses for a background executor (``terminal(background=true)``),
+    now covering the three spawn sites that had no scope wrapping at all:
+    the terminal tool's FOREGROUND commands, the execute_code kernel, and
+    browser_exec's harness process.
     """
     if not jail_required():
         return command
-    return build_jail_argv(command, extra_writable=extra_writable)
+    argv = build_jail_argv(command, extra_writable=extra_writable)
+    return _memory_capped_scope_argv(argv)
+
+
+_memory_scope_unavailable_logged = False
+
+
+def _log_memory_scope_unavailable_once(reason: str) -> None:
+    """Warn once per process — the condition (no systemd-run, no reachable user
+    D-Bus session) is host-level and the probe verdict this reuses is itself
+    cached (``tools.process_registry``'s own bounded TTL), so this would
+    otherwise fire on every single command a worker runs."""
+    global _memory_scope_unavailable_logged
+    if _memory_scope_unavailable_logged:
+        return
+    _memory_scope_unavailable_logged = True
+    logger.info(
+        "kanban worker command memory-cap scope unavailable (%s); this worker's "
+        "commands still run jailed, just without a per-command MemoryMax cap", reason)
+
+
+def _memory_capped_scope_argv(argv: list[str]) -> list[str]:
+    """Wrap *argv* (already bwrap-jailed) in its own transient ``systemd-run
+    --user --scope`` with ``MemoryMax`` set, so the kernel OOM-killer can only
+    ever take this ONE command's cgroup, never the enclosing service's.
+
+    Reuses ``tools/process_registry.py``'s existing probe (cached, bounded
+    TTL — ``_systemd_run_user_scope_available``), its memory-bound math
+    (``_worker_memory_max_bytes``: min of the enclosing cgroup's own
+    ``memory.max`` and half of physical RAM, capped at 4 GiB;
+    ``TERMINAL_LOCAL_MEMORY_MAX_MB`` only tightens that bound, never widens
+    it) and its scope-argv builder (``_build_systemd_scope_argv``). Adds no
+    second knob. systemd-run wraps the ALREADY-jailed bwrap argv, never the
+    reverse — the same order ``ProcessRegistry._scope_argv`` documents:
+    systemd-run itself needs its own user-bus socket, simplest left unjailed,
+    and bwrap stays the innermost layer around the real command.
+
+    Also adds ``OOMPolicy=continue`` to THIS scope only (round 1 review fix,
+    #114892 follow-up), probed once via
+    ``_systemd_scope_oompolicy_continue_available`` and applied only when
+    this host's systemd actually accepts the property on a transient scope
+    (systemd before 253 rejects it outright, #102486 — the probe's own
+    failure degrades to running without it, never a refusal). Without this,
+    systemd's default ``OOMPolicy=stop`` on the scope SIGTERMs the whole
+    scope — the worker's shell included — right after the kernel OOM-kills
+    the one process that actually grew past the cap: the worker then sees
+    -15/SIGTERM (reported as "terminated by SIGTERM (kill/timeout or
+    shutdown requested it to stop)") instead of the killed command's own
+    exit 137, and anything chained after the killed command (``cmd; echo
+    after=$?``) never runs. ``OOMPolicy=continue`` lets every OTHER process
+    in the scope keep running after the kernel's kill, so the shell survives
+    to report the real exit code and run what comes next. Never applied to
+    ``ProcessRegistry._scope_argv``'s own gateway-cgroup scope (that call
+    never passes ``extra_properties``), which keeps systemd's plain
+    ``OOMPolicy=stop`` default on purpose.
+
+    Never changes the background executor's own wrapping in ``_scope_argv``:
+    that path's ``in_supervised_gateway`` check is true only for the literal
+    supervised gateway process (a PID match against the running gateway's own
+    PID file) and false inside any dispatcher-owned worker process (a
+    different PID entirely), so the two wraps can never stack.
+
+    Degrades exactly like the existing background path: when ``systemd-run``
+    is missing, the user D-Bus session is unreachable, or anything in this
+    best-effort wrap raises, this logs once per process and returns *argv*
+    UNCHANGED — never a refusal. A command this jail is required for must
+    still run; losing the memory cap is a degradation, not a reason to block
+    a kanban card.
+    """
+    try:
+        from tools.process_registry import (
+            _build_systemd_scope_argv,
+            _systemd_run_user_scope_available,
+            _systemd_scope_oompolicy_continue_available,
+        )
+    except Exception as exc:
+        _log_memory_scope_unavailable_once(f"could not import the scope helpers: {exc}")
+        return argv
+    try:
+        available = _systemd_run_user_scope_available()
+    except Exception as exc:
+        _log_memory_scope_unavailable_once(f"scope availability probe errored: {exc}")
+        return argv
+    if not available:
+        _log_memory_scope_unavailable_once("systemd-run --user --scope is unavailable")
+        return argv
+    try:
+        oom_continue = _systemd_scope_oompolicy_continue_available()
+    except Exception as exc:
+        logger.debug(
+            "OOMPolicy=continue probe errored (%s); this command's scope keeps "
+            "systemd's default OOMPolicy=stop", exc)
+        oom_continue = False
+    extra_properties = ["OOMPolicy=continue"] if oom_continue else None
+    try:
+        return _build_systemd_scope_argv(
+            argv, unit_suffix=f"cmd-{uuid.uuid4().hex[:12]}", extra_properties=extra_properties)
+    except Exception as exc:
+        _log_memory_scope_unavailable_once(f"scope wrap errored: {exc}")
+        return argv
+
+
+def worker_subprocess_scope_env(env: dict) -> dict:
+    """*env* augmented with the ``XDG_RUNTIME_DIR``/``DBUS_SESSION_BUS_ADDRESS``
+    pair a dispatcher-owned worker's systemd-run-wrapped command (see
+    ``wrap_worker_subprocess_argv``/``_memory_capped_scope_argv``) needs so
+    ``systemd-run`` itself can reach the user bus and register the scope.
+
+    Every local-backend spawn site builds its own sanitized env, which can
+    silently drop those two variables even though the availability PROBE that
+    approved the wrap passed its own freshly-derived pair (see
+    ``tools.process_registry.systemd_user_bus_env``) — without this, the real
+    spawn's ``systemd-run`` would fail to register the scope despite the probe
+    having just proven it reachable. Call this on the env a caller is about to
+    pass to ``Popen`` alongside ``wrap_worker_subprocess_argv`` for the argv.
+
+    A no-op outside a dispatcher-owned worker process or when jailing is not
+    required (escape hatch, sandbox switched off, non-Linux): nothing in that
+    argv will ever be a ``systemd-run`` invocation, so there is nothing for
+    these two variables to serve. Harmless even when the argv this env ends
+    up paired with could not actually be scope-wrapped (``systemd-run``
+    unavailable): the pair only matters to a ``systemd-run`` binary that is
+    actually present in the argv, and bwrap unconditionally strips
+    ``DBUS_SESSION_BUS_ADDRESS`` from whatever reaches the jailed command
+    itself regardless of what this adds to the outer ``Popen`` env (see
+    ``_base_args``'s ``_GUI_HANDLE_ENV_VARS``).
+    """
+    if not jail_required():
+        return env
+    try:
+        from tools.process_registry import systemd_user_bus_env
+    except Exception:
+        return env
+    return systemd_user_bus_env(env)

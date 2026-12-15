@@ -594,7 +594,7 @@ def _spawn(kernel: SessionKernel, *, child_python: str, child_cwd: str,
     # and hands that group to the owner-death supervisor: the whole group dies the moment this
     # process dies, by any cause. A kernel-only death pipe let a cell's subprocesses outlive the host.
     from hermes_cli.process_identity import spawn_owned
-    from tools.worker_jail import WorkerJailUnavailable, wrap_worker_subprocess_argv
+    from tools.worker_jail import WorkerJailUnavailable, wrap_worker_subprocess_argv, worker_subprocess_scope_env
     kernel_argv = [child_python, os.path.join(kernel.tmpdir, "hermes_kernel_runner.py")]
     try:
         # The kernel's own staging dir is a fresh tempfile.mkdtemp() — under TMPDIR
@@ -608,6 +608,11 @@ def _spawn(kernel: SessionKernel, *, child_python: str, child_cwd: str,
             f"execute_code refused: the dispatcher worker sandbox is required but "
             f"unavailable ({exc}); set kanban.sandbox_workers: false or "
             f"HERMES_KANBAN_NO_SANDBOX=1 to run unjailed instead") from exc
+    # kernel_argv may now be a systemd-run --user --scope wrapper (MemoryMax cap) around
+    # the jailed command: systemd-run itself needs the real user-bus pair to register the
+    # scope, which child_env (built fresh by _build_child_env, never inherited) would
+    # otherwise never carry.
+    child_env = worker_subprocess_scope_env(child_env)
     try:
         kernel.proc = spawn_owned(
             kernel_argv, purpose="code-kernel",
