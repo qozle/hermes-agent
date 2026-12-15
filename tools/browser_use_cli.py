@@ -884,7 +884,7 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
     # for the terminal tool and execute_code's kernel, which this PR originally
     # missed. Jailed exactly the same way; outside a dispatcher-owned worker
     # process (an interactive session) wrap_worker_subprocess_argv is a no-op.
-    from tools.worker_jail import WorkerJailUnavailable, wrap_worker_subprocess_argv
+    from tools.worker_jail import WorkerJailUnavailable, wrap_worker_subprocess_argv, worker_subprocess_scope_env
     try:
         cmd = wrap_worker_subprocess_argv(cmd, extra_writable=_browser_exec_extra_writable(env, workspace))
     except WorkerJailUnavailable as exc:
@@ -892,6 +892,10 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
             f"browser_exec refused: the dispatcher worker sandbox is required but "
             f"unavailable ({exc}); set kanban.sandbox_workers: false or "
             f"HERMES_KANBAN_NO_SANDBOX=1 to run unjailed instead")
+    # cmd may now be a systemd-run --user --scope wrapper (MemoryMax cap) around the
+    # jailed harness process: systemd-run itself needs the real user-bus pair to
+    # register the scope, which this already-sanitized env can otherwise drop.
+    env = worker_subprocess_scope_env(env)
 
     timeout = _clamp_timeout(timeout_s)
     started = time.time()
