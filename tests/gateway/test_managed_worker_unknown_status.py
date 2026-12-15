@@ -1,6 +1,7 @@
 """A lost managed worker's message.complete carries the contract's error TurnStatus next to
 outcome 'unknown' (N117), so a client that renders by status never shows a normal finish."""
 import asyncio
+import json
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -142,3 +143,31 @@ def test_a_cancellation_while_the_board_is_busy_still_settles_the_admission(tmp_
         status = ledger.execute('SELECT status FROM session_admissions WHERE admission_id=?',
                                 (row['admission_id'],)).fetchone()[0]
     assert status == 'unknown'  # settled, not left 'started' by the cancellation
+
+
+@pytest.mark.platforms("linux")
+def test_execute_managed_sets_kanban_task_scope_token_from_the_policy(tmp_path, monkeypatch):
+    """execute_managed must set
+    ManagedWorker.kanban_task_scope_token from policy.kanban_json's task_id right after
+    spawn -- ManagedWorker.close()'s per-worker command-scope cleanup
+    (_stop_own_command_scopes) reads exactly that attribute to build its narrower per-task
+    glob, and silently skips the whole cleanup (``if not self.kanban_task_scope_token:
+    return``) when this wiring is dropped. The assignment happens before 'hello' is even
+    awaited, so this only needs the real spawn to succeed, never a cooperating child --
+    the worker this test inspects is the SAME instance adopt_agent recorded, read back
+    through ``authority.adopted`` (its own recording seam), never a private attribute
+    scrape."""
+    import dataclasses
+    from gateway import session_managed_worker as managed
+    authority, ref, policy, claim, _published, db = _authority_with_a_lost_worker(tmp_path, monkeypatch)
+    policy = dataclasses.replace(policy, kanban_json=json.dumps({'task_id': 't_rev2wire'}))
+
+    async def scenario():
+        row = await claim()
+        with pytest.raises(managed.ManagedExecutionUnknown):
+            async with asyncio.timeout(30):
+                await managed.execute_managed(authority, ref, row, policy)
+    with db:
+        asyncio.run(scenario())
+    _generation, worker = authority.adopted[ref.session_id]
+    assert worker.kanban_task_scope_token == 't_rev2wire'

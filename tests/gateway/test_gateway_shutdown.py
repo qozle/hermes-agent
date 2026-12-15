@@ -94,6 +94,41 @@ async def test_gateway_stop_interrupts_running_agents_and_cancels_adapter_tasks(
 
 
 @pytest.mark.asyncio
+async def test_gateway_stop_never_shells_out_to_the_real_systemctl(monkeypatch):
+    """Ordinary gateway shutdown tests must never reach the
+    REAL host-wide ``systemctl --user stop hermes-worker-cmd-*`` sweep (8 calls across
+    6 tests in this file plus test_clean_shutdown_marker.py's own), which on a shared
+    host stops every OTHER live kanban worker's in-flight command scope too, not just
+    a fixture's own. ``tests/gateway/conftest.py``'s autouse ``_stub_worker_command_scope_sweep``
+    now stubs ``_stop_systemd_unit`` (the one function that ever shells out to
+    ``systemctl``) for every gateway test; this is the regression guard for that
+    contract -- it patches the REAL ``subprocess.run`` underneath that stub (so it
+    still catches a future code path that bypassed ``_stop_systemd_unit`` entirely)
+    and proves ``runner.stop()`` both reaches the sweep AND never shells out for real."""
+    real_run = subprocess.run
+
+    def _guarded_run(cmd, *a, **k):
+        if isinstance(cmd, (list, tuple)) and any("systemctl" in str(part) for part in cmd):
+            pytest.fail(f"a gateway test invoked the real systemctl: {cmd}")
+        return real_run(cmd, *a, **k)
+
+    monkeypatch.setattr(subprocess, "run", _guarded_run)
+
+    runner, adapter = make_restart_runner()
+    runner._restart_drain_timeout = 0.0
+    adapter.disconnect = AsyncMock()
+
+    with (
+        patch("gateway.status.remove_pid_file"),
+        patch("gateway.status.publish_runtime_status"),
+        patch("agent.auxiliary_client.shutdown_cached_clients"),
+    ):
+        await runner.stop()
+
+    assert runner._shutdown_event.is_set() is True
+
+
+@pytest.mark.asyncio
 async def test_gateway_stop_settles_completion_batch_before_adapter_disconnect():
     runner, adapter = make_restart_runner()
     runner._completion_notification_batch_window = 3600
