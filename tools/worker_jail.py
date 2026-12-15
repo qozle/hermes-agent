@@ -692,6 +692,56 @@ def _under_any(path: str, roots: tuple[str, ...]) -> bool:
     return any(path == r or path.startswith(r.rstrip("/") + "/") for r in roots)
 
 
+# --- in-process file-tool write confinement (write_file / patch) ---
+
+def confined_write_refusal(path: str) -> Optional[str]:
+    """None when a dispatcher-owned worker's in-process file tools (``write_file``/
+    ``patch``, via ``tools.file_operations``) may write *path*; otherwise a plain
+    error string naming the path, for the caller to return as an ordinary tool
+    error (never a traceback, never a silent no-op).
+
+    This is the file-write half of what ``wrap_worker_subprocess_argv`` already
+    gives every spawned COMMAND: ``tools/file_operations.py``'s write path never
+    went near this module at all (``atomic_write`` writes through a symlink by
+    design, and ``_native_path`` only joins a relative path against cwd — neither
+    checks against anything), so a dispatched worker's ``write_file``/``patch``
+    could create or replace any file the account owns.
+
+    Gating mirrors ``jail_required()`` exactly (same escape hatch, same
+    ``kanban.sandbox_workers`` switch, same Linux-only reach — bwrap, and so this
+    confinement, do not exist elsewhere): outside a dispatcher-owned worker
+    process, or with the switch off/escaped, this always returns None and the
+    file tools behave exactly as they did before this function existed.
+
+    Confinement reuses ``writable_allowlist()`` — the exact directories a jailed
+    command's own subprocess spawn may write to — rather than computing a second
+    list. *path* is expected already resolved against the caller's own cwd
+    (``_native_path``'s job for the native write path; the shell-script write
+    path's own cwd-join is equivalent); this function resolves the REMAINING
+    symlink chain itself (``os.path.realpath`` — the exact operation
+    ``file_operations_native.atomic_write`` performs on its own target, see that
+    function's docstring: "a symlink target is written through") before comparing
+    against the allow-list, so a symlink planted inside the workspace that points
+    outside it is judged by where it actually points, never by the link's own
+    on-allowlist location; a ``..`` component is collapsed the same way.
+    Resolution always happens before the check, never the reverse — checking the
+    literal (pre-resolution) path first would let exactly this escape through.
+    """
+    if not jail_required():
+        return None
+    try:
+        real = os.path.realpath(path)
+    except OSError:
+        real = path
+    if _under_any(real, tuple(writable_allowlist())):
+        return None
+    return (
+        f"Write refused: '{path}' resolves outside this card's writable "
+        "workspace (a dispatcher-owned worker's file tools are confined to its "
+        "own workspace/temp/worktree directories, the same allow-list a spawned "
+        "command's jail already uses).")
+
+
 def _hidden_unix_socket_binds(writable_dirs: list[str], uid: int) -> list[str]:
     """``--bind /dev/null <path>`` for every currently-open PATH AF_UNIX socket
     this jail's read-only root bind would otherwise leave reachable — the
