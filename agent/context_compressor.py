@@ -1237,8 +1237,15 @@ def _compact_fallback_turn(value: Any) -> str:
 
 
 def _bullets(items: list[str], limit: int = 8) -> str:
-    """Markdown bullets of the first ``limit`` distinct non-blank items, or ``None.``."""
-    unique = [item for item in dict.fromkeys(item.strip() for item in items) if item][:limit]
+    """Markdown bullets of the first ``limit`` distinct non-blank items, or ``None.``.
+
+    Each item is neutralized to one display line (``_display_text``) at render time: whichever
+    anchor produced it (``relevant_files``, ``blockers``, ``last_dropped_turns``, ...), an
+    embedded newline in an untrusted value (a tool-call path/pattern argument, a raw tool name)
+    must never forge a fresh line that reads as its own heading in the rendered summary. Guarding
+    here, not only at each anchor's source, covers every current and future caller of ``_bullets``.
+    """
+    unique = [item for item in dict.fromkeys(_display_text(item) for item in items) if item][:limit]
     return "\n".join(f"- {item}" for item in unique) if unique else "None."
 
 
@@ -3452,7 +3459,7 @@ Recovered from a deterministic fallback because the LLM context summarizer was u
 - The summary may be incomplete; prefer verifying current files, git state, processes, and test results instead of assuming omitted details.
 
 ## Completed Actions
-{chr(10).join(completed) if completed else "None recoverable from compacted turns."}
+{chr(10).join(_display_text(item) for item in completed) if completed else "None recoverable from compacted turns."}
 
 ## Active State
 Unknown from deterministic fallback. Inspect current repository/session state if needed.

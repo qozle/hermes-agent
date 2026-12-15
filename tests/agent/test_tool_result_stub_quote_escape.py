@@ -193,3 +193,70 @@ class TestLeanTailDemotionStubToolName:
         monkeypatch.setattr(fencing_mod, "neutralize_inline", lambda text, limit: text or "")
         stub = tail_mod._lean_recovery_stub(HOSTILE, 5000, "")
         assert "\n" in stub and "## Key Decisions" in stub
+
+
+def _turns_for_call(name, args):
+    """Same call shape as the reviewer's probe: one tool call, one tool result."""
+    return [
+        {"role": "user", "content": "do the thing"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "c1", "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)},
+            }],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": json.dumps({"total_count": 3})},
+    ]
+
+
+class TestFallbackAnchorRenderGuardRound2:
+    """Review round 2: two more untrusted values reach the deterministic fallback summary raw --
+    not through a ``_sum_*`` stub (round 1) but through ``_fallback_anchors``'s own
+    ``completed``/``relevant_files`` anchors, rendered by ``_build_static_fallback_summary`` /
+    ``_bullets``. Fixed by neutralizing every ``_bullets`` item and every ``completed`` item to
+    one line at render time, so the guard covers any anchor -- not only the two a probe found.
+    Red at 5ddb8f6a5b (3 and 2 headings respectively; see the mutant counts below for the fully
+    unguarded shape), green after.
+    """
+
+    def test_tool_call_name_in_called_tools_cannot_forge_a_heading(self):
+        """The model's own (forgeable) function name reaches '## Completed Actions' via
+        ``_fallback_anchors``'s "Called tool(s): " prefix -- a second site for the same raw
+        tool-name problem round 1 fixed inside the ``_sum_*`` stubs, this time outside them."""
+        c = _compressor()
+        turns = _turns_for_call("x" + HOSTILE, {"a": 1})
+        summary = c._build_static_fallback_summary(turns, reason="test outage")
+        assert summary.count("\n## Key Decisions\n") == 1
+        assert "Called tool(s)" in summary
+
+    def test_write_file_path_in_relevant_files_cannot_forge_a_heading(self):
+        """A ``path``/``workdir``/``file_path``/``output_path`` tool-call argument reaches
+        '## Relevant Files' via ``_collect_paths_from_jsonish``; ``_bullets`` used to strip only
+        leading/trailing whitespace, leaving an embedded newline live."""
+        c = _compressor()
+        turns = _turns_for_call("write_file", {"path": "notes.md" + HOSTILE, "content": "hi"})
+        summary = c._build_static_fallback_summary(turns, reason="test outage")
+        assert summary.count("\n## Key Decisions\n") == 1
+        assert "## Relevant Files" in summary
+
+    def test_mutant_without_render_guard_tool_name_forges_a_heading(self, monkeypatch):
+        """Defeat the shared ``_display_text`` guard entirely (not only this round's
+        ``_bullets``/completed-join use of it): the raw tool name then forges a heading at
+        every site that renders it -- '## Completed Actions' and the '## Last Dropped Turns'
+        "tool calls: " prefix -- on top of the one real static heading."""
+        monkeypatch.setattr(cc, "_display_text", lambda text, quote="": text or "")
+        c = _compressor()
+        turns = _turns_for_call("x" + HOSTILE, {"a": 1})
+        summary = c._build_static_fallback_summary(turns, reason="test outage")
+        assert summary.count("\n## Key Decisions\n") > 1
+
+    def test_mutant_without_render_guard_path_forges_a_heading(self, monkeypatch):
+        """Same mutant: the raw path then forges a heading in '## Relevant Files' on top of
+        the one real static heading."""
+        monkeypatch.setattr(cc, "_display_text", lambda text, quote="": text or "")
+        c = _compressor()
+        turns = _turns_for_call("write_file", {"path": "notes.md" + HOSTILE, "content": "hi"})
+        summary = c._build_static_fallback_summary(turns, reason="test outage")
+        assert summary.count("\n## Key Decisions\n") > 1
