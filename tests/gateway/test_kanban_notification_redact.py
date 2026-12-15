@@ -2,9 +2,12 @@
 
 This module covers host names, the home folder and other filesystem paths -- the class
 ``gateway.kanban_notification_centre._redact``'s docstring promises but, before this fix,
-delegated entirely to a credential scrubber that never touched any of them. See
-``tests/test_kanban_notification_centre.py`` for the composed-``_redact`` integration tests
-(the credential scrub still runs, and ordinary text survives unchanged).
+delegated entirely to a credential scrubber that never touched any of them. Round 1 widened the
+host-name class from "only a Tailscale MagicDNS hostname" to also cover this box's own live
+``socket.gethostname()`` and a tailnet CGNAT IPv4 address, fixed a sibling-user login that
+survived a path shortening as its visible tail, and pinned the POSIX-only scope of the path
+passes. See ``tests/test_kanban_notification_centre.py`` for the composed-``_redact``
+integration tests (the credential scrub still runs, and ordinary text survives unchanged).
 """
 from __future__ import annotations
 
@@ -42,14 +45,33 @@ def test_the_bare_home_folder_with_nothing_after_it_still_collapses(home):
 
 def test_a_sibling_directory_with_the_same_prefix_is_not_mistaken_for_home(home):
     """``/home/x`` must not eat the start of ``/home/x2`` (a different, real directory): the
-    sibling is a path like any other, so it is still shortened by the other-paths pass -- just
-    not by the home collapse, and not into a mangled ``~2``."""
+    sibling is a DIFFERENT user's login one directory over from the live home -- not collapsed
+    into a mangled ``~2``, and not kept as a readable tail either, since that would leak the
+    other login just as plainly as a mangled collapse would (F1400 round 1)."""
     sibling = home.parent / (home.name + "2")
     out = redact_hosts_and_paths(f"compare {home} against {sibling}")
     assert str(home) not in out
     assert str(sibling) not in out
     assert "~2" not in out
-    assert out == f"compare ~ against .../{sibling.name}"
+    assert sibling.name not in out
+    assert out == "compare ~ against .../\u00abredacted-user\u00bb"
+
+
+def test_a_different_users_home_folder_drops_the_login_as_a_fixed_marker(monkeypatch):
+    """F1400 round 1: ``copied to /home/bob`` used to post ``copied to .../bob``, keeping the
+    other user's login as the visible tail. A path whose last component sits directly under the
+    same parent as the live home (``/home``, here) loses that component entirely."""
+    monkeypatch.setattr(Path, "home", lambda: Path("/home/alice"))
+    out = redact_hosts_and_paths("copied to /home/bob")
+    assert "bob" not in out
+    assert out == "copied to .../\u00abredacted-user\u00bb"
+
+
+def test_a_macos_style_sibling_home_folder_drops_the_login_too(monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: Path("/Users/alice"))
+    out = redact_hosts_and_paths("backed up from /Users/bob")
+    assert "bob" not in out
+    assert out == "backed up from .../\u00abredacted-user\u00bb"
 
 
 # ── other absolute paths ─────────────────────────────────────────────────────
@@ -76,6 +98,13 @@ def test_a_numeric_fraction_is_not_mistaken_for_a_path(home):
     assert out == "used 3/4 cup of flour and a 16/9 ratio"
 
 
+def test_a_windows_drive_letter_path_is_not_recognised_posix_only(home):
+    """The path passes are POSIX only, by design (see the module docstring) -- a drive-letter
+    Windows path is simply not a shape either pass recognises."""
+    text = r"see C:\Users\alice\proj\notes.md for details"
+    assert redact_hosts_and_paths(text) == text
+
+
 # ── machine-name-shaped tokens ───────────────────────────────────────────────
 
 def test_a_tailnet_hostname_is_masked(home):
@@ -87,6 +116,37 @@ def test_a_tailnet_hostname_is_masked(home):
 def test_an_ordinary_word_is_not_mistaken_for_a_tailnet_hostname(home):
     out = redact_hosts_and_paths("the retail outlet closed early")
     assert out == "the retail outlet closed early"
+
+
+def test_the_box_s_own_live_hostname_is_masked(home, monkeypatch):
+    """F1400 round 1: the docstring claimed the host-name class but the code only ever masked
+    a MagicDNS suffix -- a bare ``on devbox``, a ``user@host`` form and an FQDN-looking
+    occurrence (this box's own short name plus some domain suffix) all passed through."""
+    monkeypatch.setattr("socket.gethostname", lambda: "devbox")
+    assert redact_hosts_and_paths("on devbox") == "on \u00abredacted-host\u00bb"
+    assert (redact_hosts_and_paths("alice@devbox:~/x")
+            == "alice@\u00abredacted-host\u00bb:~/x")
+    assert (redact_hosts_and_paths("reachable at devbox.local now")
+            == "reachable at \u00abredacted-host\u00bb.local now")
+    assert (redact_hosts_and_paths("see devbox.example.lan for the board")
+            == "see \u00abredacted-host\u00bb.example.lan for the board")
+
+
+def test_an_ordinary_word_is_not_mistaken_for_the_box_s_own_hostname(home, monkeypatch):
+    monkeypatch.setattr("socket.gethostname", lambda: "devbox")
+    assert redact_hosts_and_paths("devboxes are the new rage") == "devboxes are the new rage"
+    assert redact_hosts_and_paths("mydevbox is retired") == "mydevbox is retired"
+
+
+def test_a_tailnet_cgnat_ipv4_address_is_masked(home):
+    out = redact_hosts_and_paths("open http://100.101.7.42:8081/dashboard now")
+    assert "100.101.7.42" not in out
+    assert out == "open http://\u00abredacted-host\u00bb:8081/dashboard now"
+
+
+def test_an_ordinary_dotted_number_is_not_mistaken_for_a_tailnet_address(home):
+    assert redact_hosts_and_paths("built with v1.2.3.4 today") == "built with v1.2.3.4 today"
+    assert redact_hosts_and_paths("router is 192.168.1.5") == "router is 192.168.1.5"
 
 
 # ── ordinary text ─────────────────────────────────────────────────────────────

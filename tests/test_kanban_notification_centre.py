@@ -289,3 +289,37 @@ def test_redact_leaves_an_ordinary_title_and_summary_unchanged():
         task("Notification centre part 2"), "t_abc")
     assert title == "Done: Notification centre part 2"
     assert "Shipped PR #21, head 92f337616d9b." in body
+
+
+def test_redact_runs_before_clipping_so_a_cut_cannot_split_a_path(home):
+    """F1400 round 1: ``build`` used to clip the RAW reason (``BODY_CLIP`` = 1200) before
+    ``_redact`` ever ran, so a cut that landed inside the home path left a readable prefix of
+    the login behind the ellipsis (``.../alic...``). The fix is: redact first, so anything
+    sensitive is already collapsed to a short marker well before the clip boundary is reached.
+    The prefix length is computed, not guessed, so the clip boundary (index 1199) is placed at
+    every possible offset into the login name -- one of them is guaranteed to replicate the
+    exact pre-fix repro regardless of how long this box's tmp_path happens to be."""
+    login = home.name
+    home_parent_str = str(home.parent)
+    suffix = f"{home}/secretproj/file.txt"
+    tried = 0
+    for offset_into_login in range(1, len(login)):
+        # Solve for the prefix length that puts index 1199 exactly `offset_into_login`
+        # characters into `login`: start_of_login = prefix_len + len(" ") + len(home_parent_str)
+        # + len("/"), and we want start_of_login + offset_into_login == 1199.
+        start_of_login = 1199 - offset_into_login
+        prefix_len = start_of_login - 1 - len(home_parent_str) - 1
+        if prefix_len <= 0:
+            continue
+        reason = ("x" * prefix_len) + " " + suffix
+        assert len(reason) > 1200, "the clip must actually trigger for this probe to mean anything"
+        tried += 1
+        _l, _t, body = centre.build(
+            ev("blocked", kind="needs_input", reason=reason), task(), "t_cut")
+        assert str(home) not in body
+        for cut in range(2, len(login) + 1):
+            assert login[:cut] not in body, (
+                f"offset_into_login={offset_into_login} prefix_len={prefix_len} "
+                f"leaked {login[:cut]!r}"
+            )
+    assert tried > 0, "no probe produced a positive prefix length -- widen the search"

@@ -154,10 +154,12 @@ def _redact(text: str) -> str:
     * ``cron.scheduler_delivery._redact_cron_payload`` -- the shared, fail-closed CREDENTIAL
       scrubber every outward cron/kanban lane uses (``agent.redact.redact_sensitive_text
       (force=True)``). ``cron/wake_origin.py`` scrubs its own outward text the same way.
-    * ``gateway.kanban_notification_redact.redact_hosts_and_paths`` -- host names, the home
-      folder and other filesystem paths are not credential-shaped, so the scrubber above lets
-      every one of them through; this second pass covers exactly that class (see its own
-      docstring and tests).
+    * ``gateway.kanban_notification_redact.redact_hosts_and_paths`` -- home folders, other
+      filesystem paths and EXACTLY three host shapes (this install's own Tailscale MagicDNS
+      hostnames, this box's own live ``socket.gethostname()``, and an IPv4 address in
+      Tailscale's CGNAT range) are not credential-shaped, so the scrubber above lets every one
+      of them through; this second pass covers exactly that class -- see its own module
+      docstring for the full, exact list and its tests.
 
     Lazy imports: same reasoning as ``wake_origin.py`` -- avoids a module-load cycle between
     ``gateway`` and ``cron``, and keeps this module importable without the cron package present.
@@ -181,17 +183,21 @@ def build(ev: Any, task: Any, task_id: str) -> tuple[str, str, str] | None:
     parts: list[str] = []
     if level == "red":
         reason = payload.get("reason") or payload.get("note") or ""
-        parts.append(_clip(reason) if reason else "The card is blocked on your input.")
+        # Redact BEFORE clipping: a cut made on the raw text can land inside a home path or a
+        # host name and leave a partial, still-readable fragment behind the ellipsis (F1400
+        # round 1) -- redacting first means anything sensitive is already collapsed to a short
+        # marker well before the clip boundary is ever reached.
+        parts.append(_clip(_redact(reason)) if reason else "The card is blocked on your input.")
     else:
         summary = payload.get("summary") or payload.get("result") or ""
         if summary:
-            parts.append(_clip(summary))
+            parts.append(_clip(_redact(summary)))
         names = _artifact_lines(payload)
         if names:
             parts.append("Attached: " + ", ".join(names[:8]))
     parts.append(f"Card {task_id}")
     body = "\n\n".join(p for p in parts if p)
-    return level, _redact(title), _redact(body)
+    return level, _redact(title), body
 
 
 def _is_loopback_host(host: str) -> bool:
