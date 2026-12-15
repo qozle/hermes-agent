@@ -91,6 +91,7 @@ bwrap's mount namespace, exactly as the ssh paragraph above describes.
 """
 from __future__ import annotations
 
+import atexit
 import logging
 import os
 import shutil
@@ -1106,7 +1107,12 @@ def wrap_worker_subprocess_argv(command: list[str], *, extra_writable: list[str]
     already uses for a background executor (``terminal(background=true)``),
     now covering the three spawn sites that had no scope wrapping at all:
     the terminal tool's FOREGROUND commands, the execute_code kernel, and
-    browser_exec's harness process.
+    browser_exec's harness process. Each scope actually built is recorded
+    (``_record_worker_command_scope``) and stopped once this worker run ends
+    (``stop_recorded_worker_command_scopes``) or the gateway stops/restarts
+    (``stop_all_worker_command_scopes``) — see those functions' own docstrings
+    for why a leftover detached process (``setsid sleep 93``) used to survive
+    both indefinitely.
     """
     if not jail_required():
         return command
@@ -1135,6 +1141,23 @@ def _memory_capped_scope_argv(argv: list[str]) -> list[str]:
     """Wrap *argv* (already bwrap-jailed) in its own transient ``systemd-run
     --user --scope`` with ``MemoryMax`` set, so the kernel OOM-killer can only
     ever take this ONE command's cgroup, never the enclosing service's.
+
+    A command that detaches a process past its own lifetime (``setsid sleep 93``,
+    a tool that daemonises itself) leaves that process running inside THIS scope's
+    cgroup even after the wrapped command's own argv exits -- cgroup membership is
+    inherited through fork/setsid, and nothing SIGTERMs the scope just because its
+    original main process is gone (a systemd scope's lifetime tracks every process
+    in its cgroup, not the one it was invoked with). Before this, nothing ever
+    recorded the unit name anywhere, so nothing ever stopped it either (the security
+    review's caveat on PR #23). Every scope actually built here
+    is now recorded (``_record_worker_command_scope``) so it is stopped once this
+    WORKER RUN ends (``stop_recorded_worker_command_scopes``, registered as an
+    ``atexit`` hook on the first scope recorded) -- never at the end of the single
+    command that built it, so a command's own intentionally-detached daemon (the
+    browser-harness daemon ``tools/browser_use_cli.py`` starts on its first call)
+    keeps serving every later command in the same run. ``stop_all_worker_command_scopes``
+    is the separate, gateway-owned belt-and-braces net for a worker that never got to
+    run its own exit hook (killed, crashed, OOM'd) -- see that function's docstring.
 
     Reuses ``tools/process_registry.py``'s existing probe (cached, bounded
     TTL — ``_systemd_run_user_scope_available``), its memory-bound math
@@ -1204,12 +1227,113 @@ def _memory_capped_scope_argv(argv: list[str]) -> list[str]:
             "systemd's default OOMPolicy=stop", exc)
         oom_continue = False
     extra_properties = ["OOMPolicy=continue"] if oom_continue else None
+    unit_suffix = f"cmd-{uuid.uuid4().hex[:12]}"
     try:
-        return _build_systemd_scope_argv(
-            argv, unit_suffix=f"cmd-{uuid.uuid4().hex[:12]}", extra_properties=extra_properties)
+        wrapped = _build_systemd_scope_argv(
+            argv, unit_suffix=unit_suffix, extra_properties=extra_properties)
     except Exception as exc:
         _log_memory_scope_unavailable_once(f"scope wrap errored: {exc}")
         return argv
+    if wrapped == argv:
+        # _build_systemd_scope_argv degrades internally (systemd-run disappeared
+        # between the availability probe above and this call) by returning *argv*
+        # unchanged -- nothing was actually wrapped, so there is no scope to record.
+        return argv
+    _record_worker_command_scope(f"hermes-worker-{unit_suffix}.scope")
+    return wrapped
+
+
+_recorded_command_scopes: list[str] = []
+_recorded_command_scopes_lock = threading.Lock()
+_command_scope_exit_hook_registered = False
+
+# Every _memory_capped_scope_argv-built unit name starts with this prefix (see that
+# function's own docstring) -- a systemctl UNIT-NAME GLOB, not a systemd slice: a
+# transient scope's cgroup is reaped by naming the scope unit itself
+# (process_registry._stop_systemd_unit, which already forwards straight to
+# ``systemctl --user stop <name>`` and that command accepts a glob matching every
+# currently-loaded unit), so no slice membership is needed to find every one of
+# them later, whichever worker process created it.
+WORKER_COMMAND_SCOPE_GLOB = "hermes-worker-cmd-*"
+
+
+def _record_worker_command_scope(unit_name: str) -> None:
+    """Track *unit_name* -- a per-command scope THIS process's own commands just
+    built -- so ``stop_recorded_worker_command_scopes`` stops it once this WORKER
+    RUN ends. ``is_dispatcher_owned_worker_process`` already answers "jailing" as a
+    property of the physical OS process, not of one call (see its own docstring);
+    the same identity is the right boundary for this cleanup, since a worker run IS
+    one OS process end to end.
+
+    Registers ``stop_recorded_worker_command_scopes`` as an ``atexit`` hook lazily,
+    once, on the FIRST scope this process ever records — most processes (an
+    interactive session, a worker with sandboxing off/escaped) never reach this at
+    all and pay nothing for it.
+    """
+    global _command_scope_exit_hook_registered
+    with _recorded_command_scopes_lock:
+        _recorded_command_scopes.append(unit_name)
+        if not _command_scope_exit_hook_registered:
+            _command_scope_exit_hook_registered = True
+            atexit.register(stop_recorded_worker_command_scopes)
+
+
+def stop_recorded_worker_command_scopes() -> None:
+    """Stop every per-command scope THIS process's worker commands have built so
+    far, then forget them -- the worker-run-END half of the cleanup. Never called
+    per-command (a command's own intentionally-detached daemon, e.g. the
+    browser-harness daemon, must keep serving every later command in the same
+    run — see ``_memory_capped_scope_argv``): only at the end of the run itself,
+    registered once as an ``atexit`` hook by ``_record_worker_command_scope`` for a
+    real worker process, or called directly by a test simulating the run ending.
+
+    Best-effort and order-independent: ``_stop_systemd_unit`` already degrades
+    silently when systemd is unavailable (logged once, never a refusal — the same
+    contract every other best-effort step in this file keeps), and one scope
+    failing to stop must not block the rest.
+    """
+    with _recorded_command_scopes_lock:
+        units, _recorded_command_scopes[:] = list(_recorded_command_scopes), []
+    if not units:
+        return
+    from tools.process_registry import _stop_systemd_unit
+    for unit in units:
+        _stop_systemd_unit(unit)
+
+
+def stop_all_worker_command_scopes() -> bool:
+    """Stop EVERY per-command scope on the host at once, any worker's, by the
+    shared ``hermes-worker-cmd-*`` naming glob (``_stop_systemd_unit`` forwards it
+    straight to ``systemctl --user stop``, which accepts a unit-name glob matching
+    every currently loaded unit).
+
+    This is the GATEWAY's own stop/restart belt-and-braces net — never a single
+    worker's own cleanup (``stop_recorded_worker_command_scopes``), which must only
+    ever touch the scopes it personally recorded. It exists for the worker that
+    never got to run its own exit hook at all: SIGKILLed, OOM-killed, or crashed
+    hard enough that ``atexit`` never fired. A gateway stop/restart already
+    interrupts every worker process sharing this host, so sweeping all of them
+    here can never reach a scope some OTHER still-legitimately-running worker
+    needs — by the time the gateway calls this, there is no such worker left.
+
+    True when the sweep landed (stopped something, or there was nothing to stop);
+    False only when ``systemctl`` itself is unavailable.
+    """
+    from tools.process_registry import _stop_systemd_unit
+    return _stop_systemd_unit(WORKER_COMMAND_SCOPE_GLOB)
+
+
+def _reset_worker_command_scope_tracking_for_tests() -> None:
+    """Test hook: forget every recorded scope and the exit-hook-registered latch.
+
+    Never unregisters the already-queued ``atexit`` callback (harmless to leave
+    queued more than once — it is idempotent, and simply finds nothing left to
+    stop on a second invocation).
+    """
+    global _command_scope_exit_hook_registered
+    with _recorded_command_scopes_lock:
+        _recorded_command_scopes.clear()
+        _command_scope_exit_hook_registered = False
 
 
 def worker_subprocess_scope_env(env: dict) -> dict:

@@ -59,7 +59,11 @@ class TestJailSharesTheNetworkNamespace:
 
     def _run(self, shell_cmd: str, timeout: int = 30) -> subprocess.CompletedProcess:
         argv = wj.wrap_worker_subprocess_argv(["bash", "-c", shell_cmd])
-        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+        # See TestLiveJailProbe._run's identical comment: pair the wrapped argv with
+        # the real bus-pair env every production spawn site applies alongside it, or
+        # systemd-run fails outright under scripts/run_tests.sh's scrubbed `env -i`.
+        run_env = wj.worker_subprocess_scope_env(dict(os.environ))
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=run_env, check=False)
 
     def test_loopback_listener_is_reachable_from_inside_the_jail(self, rig):
         """The module docstring and the dispatch-site comment both say this jail

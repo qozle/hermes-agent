@@ -46,6 +46,10 @@ def _make_phase_runner(monkeypatch, events):
         "tools.browser_session_lifecycle.cleanup_all_browsers",
         lambda: events.append(("cleanup_browsers", threading.current_thread())),
     )
+    monkeypatch.setattr(
+        "tools.worker_jail.stop_all_worker_command_scopes",
+        lambda: events.append(("stop_worker_command_scopes", threading.current_thread())) or True,
+    )
     return runner, loop_thread
 
 
@@ -89,3 +93,23 @@ async def test_post_interrupt_kill_preserves_phase_order(monkeypatch):
     probe = asyncio.Event()
     asyncio.get_running_loop().call_soon(probe.set)
     await asyncio.wait_for(probe.wait(), timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_post_interrupt_kill_stops_worker_command_scopes_off_loop(monkeypatch):
+    """A dispatcher-owned worker's leftover per-command scope must not outlive a
+    gateway stop/restart (the security review's caveat on PR #23): the SAME
+    off-loop sweep this file already pins for kill_all/cleanup_* must also run the
+    gateway-wide hermes-worker-cmd-* sweep, on a worker thread, not the event loop."""
+    events: list = []
+    runner, loop_thread = _make_phase_runner(monkeypatch, events)
+
+    await runner._stop_interrupt_remaining_work(_make_ctx())
+
+    sweep_threads = [t for name, t in events if name == "stop_worker_command_scopes"]
+    assert sweep_threads, f"expected stop_all_worker_command_scopes to run, got events: {events}"
+    for t in sweep_threads:
+        assert t is not loop_thread, (
+            "stop_all_worker_command_scopes ran on the event-loop thread; it must be "
+            "offloaded via asyncio.to_thread like every other step in this sweep"
+        )

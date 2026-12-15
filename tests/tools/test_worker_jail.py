@@ -1190,6 +1190,10 @@ def test_worker_subprocess_scope_env_adds_bus_pair_only_for_a_jailed_worker(monk
         shutil.rmtree(runtime_dir, ignore_errors=True)
 
 
+# Per-command systemd scope recording/stop/sweep: test_worker_jail_command_scopes.py
+# (this file is already at the FILE_LINES target; new tests go in a topical sibling).
+
+
 # --- live probe: real bwrap, temp board, temp home, through the real spawn path ---
 
 def _bwrap_really_usable() -> bool:
@@ -1294,7 +1298,17 @@ class TestLiveJailProbe:
 
     def _run(self, shell_cmd: str, timeout: int = 30) -> subprocess.CompletedProcess:
         argv = wj.wrap_worker_subprocess_argv(["bash", "-c", shell_cmd])
-        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        # Pair the wrapped argv with the real bus-pair env every production spawn site
+        # applies alongside it (environments/local.py, code_kernel.py, browser_use_cli.py
+        # all call worker_subprocess_scope_env on the env they hand to Popen): without
+        # it, a per-command scope's systemd-run invocation inherits whatever this TEST
+        # process's own environ carries, which under scripts/run_tests.sh's `env -i`
+        # launch has no DBUS_SESSION_BUS_ADDRESS/XDG_RUNTIME_DIR at all -- systemd-run
+        # then fails outright ("Failed to connect to bus: No medium found") even on a
+        # host whose own availability PROBE (which derives its own fresh bus pair
+        # itself) said yes.
+        run_env = wj.worker_subprocess_scope_env(dict(os.environ))
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=run_env)
 
     def test_board_file_is_read_only(self, rig):
         """Stands in for both `hermes kanban approve` and a raw `sqlite3` write: both
