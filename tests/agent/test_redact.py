@@ -1595,6 +1595,19 @@ class TestMaskSecretControlStripping:
         assert mask_secret("\n\x85\u200b") == ""
         assert mask_secret("\n\x85\u200b", empty="(not set)") == "(not set)"
 
+    def test_isolate_stripped_from_mask(self):
+        """F-isolate on the mask_secret sibling: a directional isolate (U+2066-U+2069) passed
+        the old explicit-range filter, which only covered the bidi embedding/override block
+        (U+202A-U+202E). Red at cc67e59033."""
+        for isolate in ("\u2066", "\u2067", "\u2068", "\u2069"):
+            assert mask_secret(f"abcd0123456789zz{isolate}q") == "abcd...9zzq", repr(isolate)
+
+    def test_line_and_paragraph_separator_stripped_from_mask(self):
+        """F-separator on the mask_secret sibling: U+2028 (LINE SEPARATOR) and U+2029
+        (PARAGRAPH SEPARATOR) were not in the old explicit range either. Red at cc67e59033."""
+        assert mask_secret("abcd0123456789zz\u2028q") == "abcd...9zzq"
+        assert mask_secret("abcd0123456789zz\u2029q") == "abcd...9zzq"
+
 
 class TestValueAwareGatingCorpus:
     """Issue #96607: corpus-level before/after for value-aware gating.

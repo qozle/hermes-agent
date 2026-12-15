@@ -1087,14 +1087,14 @@ def validate_media_delivery_path(path: str, session_key: str = "") -> Optional[s
     return None
 
 
-# Control chars + Unicode line separators (NEL, LS, PS) that log aggregators treat as breaks: a
-# model-emitted path must not forge a log line.
-_LOG_UNSAFE_CHARS = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
-
-
+# Every non-printable code point (str.isprintable(), the same test agent/sentinel_io.py's
+# normalize_reason_text and agent/redact.py's mask_secret use): control chars and Unicode
+# line/paragraph separators (NEL, LS, PS) that log aggregators treat as breaks, plus a bidi
+# override (U+202E) or an isolate (U+2066-U+2069) that could reorder how the logged path
+# reads in a viewer. A model-emitted path must not forge a log line or hide a reorder.
 def _log_safe_path(path: str) -> str:
     """Return a single-line, length-bounded path for log output."""
-    return _LOG_UNSAFE_CHARS.sub("?", str(path))[:200]
+    return "".join(ch if ch.isprintable() else "?" for ch in str(path))[:200]
 
 
 def _validated_delivery_path(raw_path, session_key: str, label: str,
