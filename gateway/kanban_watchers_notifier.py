@@ -704,10 +704,15 @@ class _KanbanNotification:
         # i18n keys: gateway.kanban.wake.<kind> for each _WAKE_KINDS entry.
         _parts = [t(f"gateway.kanban.wake.{k}") for k in _WAKE_KINDS if k in self.wake_kinds]
         _status = t("gateway.kanban.wake.status_joiner").join(_parts) or t("gateway.kanban.wake.status_default")
+        # ``assignee`` is stored on the row (``_canonical_assignee`` now refuses an invalid
+        # value at every write path), but a row written before that fix landed can still carry
+        # one, and this value rides a LIVE agent turn — flatten it the same way ``self.title``
+        # already is (#F1779), so an embedded newline can never add a line here that reads as
+        # more of this automated message.
         synth = t(
             "gateway.kanban.wake.message",
             task_id=sub["task_id"], status=_status, title=self.title,
-            assignee=task.assignee if task else "", board=self.board_slug,
+            assignee=neutralize_inline(task.assignee if task else None, 64), board=self.board_slug,
         )
         # Label as an automatic notification and carry the handoff so the
         # creator inspects the board instead of re-decomposing.
