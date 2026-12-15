@@ -1,10 +1,10 @@
-"""Owner-side per-worker command-scope cleanup (round 1 review finding 2).
+"""Owner-side per-worker command-scope cleanup.
 
 A worker ended by SIGTERM or SIGKILL (a Stop, a runtime timeout, a reclaim) never
 runs its own ``atexit``-registered ``stop_recorded_worker_command_scopes``
-(``tools/worker_jail.py``) -- only a clean interpreter exit does. The probe in the
-review showed a detached ``setsid sleep 300``'s scope still ``active`` after the
-worker process itself had already exited with status 143 (SIGTERM). These tests
+(``tools/worker_jail.py``) -- only a clean interpreter exit does: a detached
+``setsid sleep 300``'s scope otherwise stays ``active`` after the worker process
+itself has already exited. These tests
 pin ``ManagedWorker.close()``'s fix: the OWNER stops that worker's own command
 scopes itself, once it has reaped the process, however the run ended.
 

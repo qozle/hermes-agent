@@ -45,8 +45,7 @@ def _stub_worker_command_scope_sweep(monkeypatch):
     """Gateway shutdown/startup tests must never reach the REAL host-wide
     ``systemctl --user stop hermes-worker-cmd-*`` sweep: on a shared host (a dev box,
     a CI runner with other live kanban workers) that stops every in-flight worker's
-    command scope currently on the box, not just a fixture's own (round 1 review
-    finding -- 8 calls of the real sweep across test_gateway_shutdown.py alone).
+    command scope currently on the box, not just a fixture's own.
     Stubbed at the lowest level (``_stop_systemd_unit`` itself, the one function that
     ever shells out to ``systemctl``) so every path that reaches it is caught --
     ``stop_all_worker_command_scopes``, ``stop_worker_command_scopes_for_task`` and

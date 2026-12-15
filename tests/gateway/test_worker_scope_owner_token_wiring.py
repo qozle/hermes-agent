@@ -1,5 +1,5 @@
-"""The gateway-worker-scope-owner token's PRODUCTION WIRING, end to end (round 2 review
-finding 2): ``gateway/session_managed_worker.py::_bootstrap`` (owner side) embeds this
+"""The gateway-worker-scope-owner token's PRODUCTION WIRING, end to end:
+``gateway/session_managed_worker.py::_bootstrap`` (owner side) embeds this
 gateway's own owner token in the frame it hands a worker; ``gateway/session_kanban.py::
 bind_worker_context`` (worker side) exports it as ``HERMES_GATEWAY_WORKER_SCOPE_OWNER``;
 ``tools/worker_jail.py::_memory_capped_scope_argv`` reads that env var into every per-command
@@ -78,6 +78,13 @@ def test_bootstrap_frame_through_bind_worker_context_names_a_unit_close_can_stop
     assert frame.get("gateway_worker_scope_owner"), (
         "R1: _bootstrap dropped 'gateway_worker_scope_owner' from the frame"
     )
+
+    # Round-trip through the real wire format (the pipe carries one JSON line) and the
+    # real receiver-side validator, exactly as agent/managed_worker.py::main() does --
+    # never bind_worker_context(frame) directly, which would not notice a frame shape
+    # the real worker's validate_bootstrap rejects.
+    from agent.managed_worker import validate_bootstrap
+    frame = validate_bootstrap(json.loads(json.dumps(frame)))
 
     # --- worker side: bind_worker_context (the adopted private exec) reads the frame ---
     saved_env, saved_cwd = dict(os.environ), os.getcwd()

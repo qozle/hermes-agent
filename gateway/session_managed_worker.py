@@ -336,7 +336,7 @@ class ManagedWorker:
         ``stop_recorded_worker_command_scopes`` (tools/worker_jail.py), but a worker
         ended by SIGTERM or SIGKILL (a Stop, a runtime timeout, a reclaim) never runs
         that hook at all, so without this its scopes stayed active until the next
-        gateway-wide sweep -- which can be days away (round 1 review finding). Scoped
+        gateway-wide sweep -- which can be days away. Scoped
         to exactly this one worker's task token (never every worker's), so a sibling
         worker still legitimately running its own commands is never touched; a no-op
         for a non-kanban managed worker (no scopes are ever built for one) and
@@ -700,7 +700,7 @@ async def execute_managed(authority, ref, row, policy):
     if spawned is None:
         return ''
     worker, process = spawned
-    if policy.kanban_json:
+    if policy is not None and policy.kanban_json:
         # close()'s per-worker command-scope cleanup needs this worker's own kanban
         # task id (never every worker's) -- see ManagedWorker.kanban_task_scope_token's
         # own docstring. Best-effort: a malformed/missing field just skips that cleanup,

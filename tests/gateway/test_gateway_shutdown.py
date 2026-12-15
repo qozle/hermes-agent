@@ -95,7 +95,7 @@ async def test_gateway_stop_interrupts_running_agents_and_cancels_adapter_tasks(
 
 @pytest.mark.asyncio
 async def test_gateway_stop_never_shells_out_to_the_real_systemctl(monkeypatch):
-    """Finding 5 (round 1 review): ordinary gateway shutdown tests used to reach the
+    """Ordinary gateway shutdown tests must never reach the
     REAL host-wide ``systemctl --user stop hermes-worker-cmd-*`` sweep (8 calls across
     6 tests in this file plus test_clean_shutdown_marker.py's own), which on a shared
     host stops every OTHER live kanban worker's in-flight command scope too, not just

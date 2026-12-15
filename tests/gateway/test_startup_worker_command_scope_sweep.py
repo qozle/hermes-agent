@@ -1,5 +1,5 @@
-"""Gateway startup must sweep leftover worker-command scopes (round 1 review
-finding 3): a crash, the shutdown watchdog's ``os._exit``, or a SIGKILL past
+"""Gateway startup must sweep leftover worker-command scopes: a crash, the shutdown
+watchdog's ``os._exit``, or a SIGKILL past
 ``TimeoutStopSec`` all skip ``_stop_finalize_agents_and_adapters`` (the graceful
 shutdown sweep), and the gateway unit is ``Restart=always``, so those leftovers
 would otherwise outlive the restart -- before PR #23 they died with the cgroup
@@ -15,8 +15,8 @@ from gateway.run import GatewayRunner
 @pytest.mark.asyncio
 async def test_start_sweep_worker_command_scopes_calls_the_gateway_scoped_sweep(monkeypatch):
     """The new startup step itself: it must call stop_all_worker_command_scopes with
-    THIS gateway's own owner token (never a bare host-wide sweep -- round 1 review
-    finding 4), off the event loop (asyncio.to_thread, like the shutdown-path sweep)."""
+    THIS gateway's own owner token (never a bare host-wide sweep), off the event
+    loop (asyncio.to_thread, like the shutdown-path sweep)."""
     import threading
     calls = []
     call_thread = {}

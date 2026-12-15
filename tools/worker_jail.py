@@ -1292,13 +1292,11 @@ _OWNER_TOKEN_HASH_HEXLEN = 16  # hex chars (64 bits) -- see _owner_token_from_se
 def _owner_token_from_service_name(raw: str) -> str:
     """Fixed-length hex digest of *raw* (``hermes_cli.gateway.get_service_name()``'s value)
     that can never prefix-match a DIFFERENT raw name's digest -- unlike embedding the
-    sanitized service name verbatim, which round 2 review Probe A caught live: the default
-    install's name (``hermes-gateway``) is a literal string prefix of every profile's
-    (``hermes-gateway-<profile>``), so the default gateway's own
-    ``hermes-worker-cmd-hermes-gateway-*`` sweep/close() glob also matched a PROFILE
-    gateway's worker-command scopes in a real ``systemctl --user list-units`` probe. Round 1
-    only ever compared two profile names against each other (never the bare default against
-    a profile), so that collision shipped unnoticed.
+    sanitized service name verbatim. The default install's name (``hermes-gateway``) is a
+    literal string prefix of every profile's (``hermes-gateway-<profile>``), so an unhashed
+    token would let the default gateway's own ``hermes-worker-cmd-hermes-gateway-*``
+    sweep/close() glob also match a PROFILE gateway's worker-command scopes, and a profile's
+    own glob could likewise reach another profile's scopes whenever one name prefixes another.
 
     A hex digest at one FIXED length can never be a literal prefix of a DIFFERENT digest of
     the same fixed length: two equal-length strings where one starts with the other must be
@@ -1322,12 +1320,12 @@ def gateway_worker_scope_owner_token() -> str:
     gateway's restarts (so a STARTUP sweep can still find a crashed previous run's leftovers
     by the same token) and -- because it is a FIXED-LENGTH hash, never the raw name itself --
     unable to prefix-match any other install's token, whether that is another PROFILE's
-    gateway or the bare default install (round 2 review finding: round 1's fix only separated
-    two profiles from each other, never the default install's name from a profile's, and the
-    default's name is a literal prefix of every profile's). Hermes runs one gateway per
-    profile but they all share one user systemd manager, so without this a sweep/close()
-    glob built from one install's token could still reach another's in-flight worker
-    commands. Cached for the life of this process -- the service name cannot change without
+    gateway or the bare default install: the default's name is a literal prefix of every
+    profile's (``hermes-gateway`` vs. ``hermes-gateway-<profile>``), so an unhashed token
+    would let one install's sweep/close() glob also reach another's in-flight worker
+    commands. Hermes runs one gateway per profile but they all share one user systemd
+    manager, so this separation matters for every pair of installs, default included.
+    Cached for the life of this process -- the service name cannot change without
     a restart.
     """
     global _gateway_worker_scope_owner_token_cache
@@ -1422,12 +1420,12 @@ def stop_all_worker_command_scopes(owner_token: str) -> bool:
     *owner_token* -- always this gateway's own (``gateway_worker_scope_owner_token()``)
     -- keeps the glob from reaching another install's gateway: Hermes runs one gateway
     PER PROFILE, all sharing one user systemd manager, so a bare ``hermes-worker-cmd-*``
-    glob used to stop every OTHER profile's in-flight worker commands too the instant any
-    one profile's gateway stopped or restarted (round 1 review finding). The owner token
-    itself is a fixed-length hash, never the raw service name embedded verbatim, so the
-    DEFAULT install's token can never prefix-match a PROFILE's either (round 2 review
-    finding: ``hermes-gateway`` is a literal string prefix of ``hermes-gateway-<profile>``,
-    so the unhashed default token's own glob used to reach a profile gateway's scopes too).
+    glob would stop every OTHER profile's in-flight worker commands too the instant any
+    one profile's gateway stopped or restarted. The owner token itself is a fixed-length
+    hash, never the raw service name embedded verbatim, so the DEFAULT install's token
+    can never prefix-match a PROFILE's either (``hermes-gateway`` is a literal string
+    prefix of ``hermes-gateway-<profile>``, so an unhashed default token's own glob would
+    reach a profile gateway's scopes too).
     A gateway stop/restart/startup only ever needs to interrupt the workers IT spawned.
 
     True when the sweep landed (stopped something, or there was nothing to stop);

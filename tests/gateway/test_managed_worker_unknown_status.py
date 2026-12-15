@@ -147,7 +147,7 @@ def test_a_cancellation_while_the_board_is_busy_still_settles_the_admission(tmp_
 
 @pytest.mark.platforms("linux")
 def test_execute_managed_sets_kanban_task_scope_token_from_the_policy(tmp_path, monkeypatch):
-    """Round 2 review finding 2 (R3): execute_managed must set
+    """execute_managed must set
     ManagedWorker.kanban_task_scope_token from policy.kanban_json's task_id right after
     spawn -- ManagedWorker.close()'s per-worker command-scope cleanup
     (_stop_own_command_scopes) reads exactly that attribute to build its narrower per-task
