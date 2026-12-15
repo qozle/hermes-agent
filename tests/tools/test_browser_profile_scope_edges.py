@@ -262,7 +262,7 @@ def test_an_unscoped_shutdown_reload_reaches_the_daemon_with_its_own_tmp_dir(pro
     monkeypatch.setattr(bu_cli, "_driven_daemons", {key: hermes_home_key(a)})
     monkeypatch.setattr(bu_cli, "_find_cli", lambda: ["browser-harness"])
     seen = []
-    monkeypatch.setattr(bu_cli, "_run_cli_killing_process_group", lambda cmd, code, e, t: seen.append(e))
+    monkeypatch.setattr(bu_cli, "_run_cli_killing_process_group", lambda cmd, code, e, t, cwd=None: seen.append(e))
     bu_cli.stop_harness_daemons()
     assert [(e["BH_TMP_DIR"], e["BH_TMP_DIR_SHARED"], e["BU_NAME"]) for e in seen] == [
         (env["BH_TMP_DIR"], "1", "s1")]
@@ -380,7 +380,7 @@ def test_a_browser_exec_that_routed_to_the_old_endpoint_during_a_connect_reloads
     monkeypatch.setattr(server, "_cdp_http_reachable", lambda parsed, timeout=2.0: True)
     latched = {}  # like browser-harness: one daemon per identity latches BU_CDP_URL; --reload stops it
 
-    def run(cmd, code, env, timeout):
+    def run(cmd, code, env, timeout, cwd=None):
         import subprocess
         ident = harness_dirs.daemon_identity(env)
         if cmd[-1] == "--reload":
@@ -425,7 +425,7 @@ def test_a_connect_that_lands_while_browser_exec_spawns_its_daemon_reloads_it(pr
     monkeypatch.setattr(server, "_cdp_http_reachable", lambda parsed, timeout=2.0: True)
     latched, connects = {}, []
 
-    def run(cmd, code, env, timeout):
+    def run(cmd, code, env, timeout, cwd=None):
         ident = harness_dirs.daemon_identity(env)
         if cmd[-1] == "--reload":
             latched.pop(ident, None)
