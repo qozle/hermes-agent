@@ -192,9 +192,13 @@ def build(ev: Any, task: Any, task_id: str) -> tuple[str, str, str] | None:
         summary = payload.get("summary") or payload.get("result") or ""
         if summary:
             parts.append(_clip(_redact(summary)))
+        # Artifact names are worker-supplied free text too (F1400 round 2 -- `build` used to
+        # return the raw `body`, which includes this line, scrubbing only the summary). Redact
+        # each name before joining: a name can carry a credential, this box's own host name or
+        # a tailnet address just as readily as the reason/summary text above.
         names = _artifact_lines(payload)
         if names:
-            parts.append("Attached: " + ", ".join(names[:8]))
+            parts.append("Attached: " + ", ".join(_redact(n) for n in names[:8]))
     parts.append(f"Card {task_id}")
     body = "\n\n".join(p for p in parts if p)
     return level, _redact(title), body

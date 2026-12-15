@@ -105,6 +105,28 @@ def test_attachment_paths_are_never_passed_off_as_links():
     assert "/home/user" not in body
 
 
+def test_a_credential_shaped_artifact_name_is_redacted():
+    """F1400 round 2: `build` used to return `_redact(body)` as a whole; the clip-order fix
+    (round 1) moved to redacting only the summary before the clip and returning `body` raw, so
+    the `Attached:` line -- artifact names, worker-supplied -- skipped both scrubs even though a
+    credential in the summary right above it was still caught."""
+    _l, _t, body = centre.build(
+        ev("completed", summary="s",
+           artifacts=["/tmp/x/ghp_abcdefghij1234567890.txt"]),
+        task(), "t_tok")
+    assert "ghp_abcdefghij1234567890" not in body
+
+
+def test_an_artifact_name_carrying_the_own_hostname_or_a_tailnet_ip_is_redacted(monkeypatch):
+    monkeypatch.setattr("socket.gethostname", lambda: "devbox")
+    _l, _t, body = centre.build(
+        ev("completed", summary="s",
+           artifacts=["/tmp/x/devbox.png", "/tmp/x/run-100.101.7.42.log"]),
+        task(), "t_host")
+    assert "devbox.png" not in body
+    assert "100.101.7.42" not in body
+
+
 def test_a_blocked_notification_carries_the_reason():
     level, title, body = centre.build(
         ev("blocked", kind="needs_input", reason="Which broker account?"),
