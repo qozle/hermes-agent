@@ -912,10 +912,9 @@ def test_build_jail_argv_shape(monkeypatch, tmp_path):
     # returns, worker-process survival aside).
     assert "--unshare-pid" in argv
     assert "--die-with-parent" not in argv
-    # The one caller that needs the host PID namespace (the browser-harness
-    # daemon-ensure half-step, whose daemon publishes its own pid for a later
-    # call to find) gets it by asking explicitly -- never a second code path,
-    # same builder.
+    # Round 1-2 had one caller ask for the shared host PID namespace (the browser-harness
+    # daemon-ensure half-step); round 3 dropped that exception (see worker_jail.py's
+    # _base_args docstring) -- the parameter itself stays, exercised directly here.
     argv_shared = wj.build_jail_argv(["bash", "-c", "true"], pid_namespace=False)
     assert "--unshare-pid" not in argv_shared
     # /run/user/<uid>, /tmp and /var/tmp are hidden behind a private tmpfs, never a
@@ -1418,20 +1417,18 @@ class TestLiveJailProbe:
         """browser_exec's harness CLI process is the one that evaluates the model's own
         `code` (tools/browser_use_cli.py's own comment on its call site says so): it must
         be as isolated as every other jailed command, exactly like the sibling test just
-        above -- even though its daemon-ensure half-step keeps sharing the host PID
-        namespace on purpose (see tools/browser_use_cli.py's _browser_exec_argvs and
-        tools/worker_jail.py's _base_args docstrings): that half-step's own stdin code is
-        a fixed, harmless string, and (round 2) its own cwd/BH_AGENT_WORKSPACE are pinned
-        away from anything the model can write -- see the sibling probe just below for
-        that half of the contract.
+        above. Round 3: the daemon-ensure half-step's own shared-PID-namespace exception
+        (see tools/browser_use_cli.py's _browser_exec_argvs and tools/worker_jail.py's
+        _base_args docstrings) is gone -- it gets the same isolated namespace too, closing
+        the vector where a jailed command could reach it through a planted runtime-dir
+        symlink and get it to signal a host pid (see the sibling probe just below for that
+        half of the contract).
 
-        Proof mirrors the sibling test above, but drives the probe through
-        ``tools.browser_use_cli._browser_exec_argvs``'s SECOND element (*exec_argv* --
-        the argv browser_exec actually hands the model's own `code` to) instead of a bare
-        ``wrap_worker_subprocess_argv`` call, so a regression that reintroduced
-        ``pid_namespace=False`` on that call (or any other jail bypass specific to
-        browser_exec's own wrapping) would be caught here even if the generic jail
-        builder above stayed correct.
+        Proof mirrors the sibling test above, but drives the probe through BOTH elements
+        ``tools.browser_use_cli._browser_exec_argvs`` returns, so a regression that
+        reintroduced ``pid_namespace=False`` on either call (or any other jail bypass
+        specific to browser_exec's own wrapping) would be caught here even if the generic
+        jail builder above stayed correct.
         """
         from tools.browser_use_cli import _browser_exec_argvs
         host_pid = os.getpid()
@@ -1463,9 +1460,9 @@ class TestLiveJailProbe:
             """)
         shell_cmd = f"python3 -c {shlex.quote(probe_py)}"
         ensure_argv, exec_argv = _browser_exec_argvs(["bash", "-c", shell_cmd], [])
-        # The split is real, not an accident of pid_namespace=True leaking everywhere:
-        # the daemon-ensure half-step keeps the documented shared-namespace exception.
-        assert "--unshare-pid" not in ensure_argv
+        # The split is still real (different cwd/env/argv -P), but round 3 gives both
+        # halves the same isolated PID namespace -- no caller left sharing the host's.
+        assert "--unshare-pid" in ensure_argv
         assert "--unshare-pid" in exec_argv
         run_env = wj.worker_subprocess_scope_env(dict(os.environ))
         result = subprocess.run(exec_argv, capture_output=True, text=True, timeout=30, env=run_env)

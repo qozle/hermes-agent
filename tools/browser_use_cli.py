@@ -658,7 +658,9 @@ _real_profile_note_delivered: set = set()
 def stop_harness_daemons(home_key: Optional[str] = None) -> None:
     """Stop every harness daemon this process drove (only ``home_key``'s when given), through the
     harness's own identity-checked ``--reload``; the next browser_exec respawns one on the endpoint
-    it resolves then."""
+    it resolves then. Under a dispatcher-owned worker this runs jailed (``_reload_cli_invocation``,
+    round 3) — same reasoning as every other call that touches the harness home, which a
+    browser_exec call's own `code` can write."""
     with _driven_daemons_lock:
         daemons = sorted(key for key, home in _driven_daemons.items() if home_key in (None, home))
         for key in daemons:
@@ -684,17 +686,67 @@ def _own_harness_daemon_until_owned(env: dict) -> Optional[bool]:
 
 
 def _reload_daemons(daemons) -> None:  # each ``daemon_identity`` daemon, with its own dirs
+    """Stop each named daemon through the harness's own ``--reload`` (best-effort).
+
+    Round 3 finding: this ran unjailed regardless of caller, including from the worker's own
+    atexit cleanup (``cleanup_all_browsers`` -> ``stop_harness_daemons``). ``--reload``
+    imports ``browser_harness.helpers`` the same way the daemon-ensure half-step does, which
+    execs ``<BH_AGENT_WORKSPACE>/agent_helpers.py`` at import — unjailed here meant full host
+    PID-namespace visibility for a file a prior, jailed browser_exec call can write into the
+    harness home (that dir is always on ``_browser_exec_extra_writable``). ``_reload_cli_invocation``
+    now jails this call under a worker exactly like the ensure/exec steps: its own PID
+    namespace, ``-P``, and env/cwd pinned at the fixed sentinel (``_ensure_step_env_and_cwd``)
+    — never this process's inherited cwd or the real per-call workspace, neither of which a
+    stop call needs.
+    """
     cmd = _find_cli() if daemons else None
     if not cmd:
         return
     env = _base_subprocess_env()
     for daemon in daemons:
+        reload_argv, reload_env, reload_cwd = _reload_cli_invocation(cmd, daemon_env(env, daemon))
         with contextlib.suppress(OSError, subprocess.SubprocessError):
-            _run_cli_killing_process_group([*cmd, "--reload"], "", daemon_env(env, daemon), 15)
+            if reload_cwd is not None:
+                _run_cli_killing_process_group(reload_argv, "", reload_env, 15, cwd=reload_cwd)
+            else:
+                # Unchanged call shape outside a dispatcher-owned worker (or with the sandbox
+                # off/escaped): never pass cwd= at all, so a caller/test double built for the
+                # pre-round-3 4-positional-arg signature keeps working unmodified.
+                _run_cli_killing_process_group(reload_argv, "", reload_env, 15)
         with _owned_daemon_groups_lock:
             pgid = _owned_daemon_groups.pop(daemon, None)
         if pgid is not None:
             release_process_group_once_empty(pgid)  # a daemon --reload failed to stop stays covered
+
+
+def _reload_cli_invocation(cmd: list[str], env: dict) -> tuple[list[str], dict, Optional[str]]:
+    """``(argv, env, cwd)`` for one harness ``--reload`` stop call (round 3).
+
+    Plain (``[*cmd, "--reload"]``, *env*, ``None``) outside a dispatcher-owned worker, or with
+    the sandbox off/escaped — unchanged from before this function existed
+    (``_run_cli_killing_process_group``'s own ``cwd=None`` already means "inherit").
+
+    Under a worker: jailed through ``wrap_worker_subprocess_argv`` (its own PID namespace,
+    the same default every other jailed command gets — a ``--reload`` this call does not
+    expect never gets to signal a host process it cannot see, closing the same class of hole
+    the daemon-ensure half-step had, see ``_browser_exec_argvs``), ``-P`` added to stop the
+    inherited cwd shadowing a stdlib import, and its env/cwd pinned at the fixed, always-empty
+    sentinel (``_ensure_step_env_and_cwd``) — never this process's own inherited cwd or the
+    real per-call workspace, neither of which this call needs (no screenshots/recordings
+    happen during a stop) and both of which a browser_exec call's own `code` can write. Only
+    the harness home/runtime/tmp dirs are on the writable list
+    (``_browser_exec_extra_writable`` with no workspace argument): the one thing ``--reload``
+    genuinely needs to find and stop the daemon's socket/pid/log files.
+    """
+    from tools.worker_jail import jail_required, wrap_worker_subprocess_argv
+    base = [*cmd, "--reload"]
+    if not jail_required():
+        return base, env, None
+    extra_writable = _browser_exec_extra_writable(env, None)
+    reload_cmd = [cmd[0], "-P", *cmd[1:], "--reload"]
+    argv = wrap_worker_subprocess_argv(reload_cmd, extra_writable=extra_writable)
+    reload_env, reload_cwd = _ensure_step_env_and_cwd(env)
+    return argv, reload_env, reload_cwd
 
 
 # Daemon identity (``daemon_identity``: its dirs + BU_NAME) -> process group of the harness daemon this
@@ -829,7 +881,8 @@ _ENSURE_DAEMON_CODE = "pass\n"
 
 
 def _ensure_step_sentinel_dir() -> str:
-    """Fixed, always-empty directory the daemon-ensure half-step uses as its own cwd AND
+    """Fixed, always-empty directory the daemon-ensure half-step and the harness's own
+    ``--reload`` stop call (``_reload_cli_invocation``, round 3) use as their own cwd AND
     ``BH_AGENT_WORKSPACE`` (``_ensure_step_env_and_cwd``), instead of this call's real,
     model-writable workspace and whatever cwd this process happens to have inherited.
 
@@ -838,11 +891,13 @@ def _ensure_step_sentinel_dir() -> str:
     allow-list — and nothing the model wrote anywhere else can ever appear inside it, since
     it is never the same directory as the real workspace.
 
-    This closes the two import-time reads the daemon-ensure half-step otherwise does
-    against the REAL workspace while still sharing the host PID namespace (round 2 finding:
-    ``_base_args``'s ``pid_namespace=False`` exception) — both triggered merely by
-    ``python -m``/``-c``-importing ``browser_harness.run``, before any of the model's own
-    `code` runs:
+    This closes the two import-time reads either call otherwise does against the REAL
+    workspace (round 2 finding) — defense in depth that holds regardless of PID-namespace
+    sharing: round 3 dropped the one case (the daemon-ensure half-step) that used to share
+    the host namespace (see ``_browser_exec_argvs``), but a model-planted file must never
+    run even inside a call's own, isolated namespace, so this pinning stays in force either
+    way. Both triggered merely by ``python -m``/``-c``-importing ``browser_harness.run``,
+    before any of the model's own `code` runs:
 
     * ``browser_harness.helpers`` execs ``<BH_AGENT_WORKSPACE>/agent_helpers.py``
       unconditionally at import (``_load_agent_helpers()``'s own module-level call) — a file
@@ -872,8 +927,9 @@ def _ensure_step_sentinel_dir() -> str:
 
 
 def _ensure_step_env_and_cwd(env: dict) -> tuple[dict, str]:
-    """``(env, cwd)`` for the daemon-ensure half-step's own subprocess call
-    (``_run_cli_killing_process_group``): ``BH_AGENT_WORKSPACE`` repointed at
+    """``(env, cwd)`` for a call this module must pin away from anything the model can
+    write (the daemon-ensure half-step and, round 3, the harness ``--reload`` stop call —
+    ``_reload_cli_invocation``): ``BH_AGENT_WORKSPACE`` repointed at
     ``_ensure_step_sentinel_dir()``, same value used for ``cwd``. Every other env key
     (``BH_RUNTIME_DIR``, ``BH_TMP_DIR``, the harness home, ...) is untouched — the daemon
     ``ensure_daemon()`` spawns still needs them, and none of them is a path the model can
@@ -910,26 +966,38 @@ def _browser_exec_dispatch_code(ensure_argv: list[str], exec_argv: list[str], co
 def _browser_exec_argvs(cmd: list[str], extra_writable: list[str]) -> tuple[list[str], list[str]]:
     """``(ensure_argv, exec_argv)`` for one browser_exec call.
 
-    *exec_argv* is what actually runs the model's own `code` (browser-harness reads it on
-    stdin and ``exec()``s it): it gets the SAME default, isolated PID namespace every other
-    jailed command gets (terminal, PTY, execute_code's kernel) — a jailed `ps`/`kill`/`/proc`
-    listing inside it reaches only its own command's descendants, never the gateway or any
-    other process of the account (the 2026-12-15 06:28 outage this closes).
+    Both get the SAME default, isolated PID namespace every other jailed command gets
+    (terminal, PTY, execute_code's kernel) — a jailed `ps`/`kill`/`/proc` listing inside
+    either reaches only its own command's descendants, never the gateway or any other
+    process of the account (the 2026-12-15 06:28 outage this closes).
 
-    *ensure_argv* is the one exception: it keeps sharing the host PID namespace because the
+    Round 1-2 kept *ensure_argv* sharing the host PID namespace, on the theory that the
     harness self-daemonizes on its first call and PUBLISHES ITS DAEMON'S OWN PID to a file
-    (``harness_pid_file``) so a LATER, separate browser_exec call can find and own/stop it
-    (``_own_harness_daemon``, ``stop_harness_daemons``). Under a PID namespace that publish
-    would be the NAMESPACE-LOCAL pid bwrap gives its own COMMAND (always 2, measured
-    directly) — meaningless, or worse misleading, to the unjailed code here that later tries
-    to signal it by that number; browser-harness is a separate, vendored package this fork
-    does not restructure. ``browser_exec`` runs *ensure_argv* first, and only once it
-    succeeds runs *exec_argv* on the model's real `code`, with
-    ``BH_REQUIRE_EXISTING_DAEMON=1`` so the harness's own ensure/pid-publish logic
-    (``admin.py``'s ``ensure_daemon``/``_publish_pid``) never runs a second time inside
-    *exec_argv*'s own namespace — ``require_existing_daemon()`` only pings and does a CDP
-    health check, no process spawn, no pid file write, so it is unaffected by running inside
-    a fresh PID namespace.
+    (``harness_pid_file``) so a LATER, separate browser_exec call could find and own/stop it
+    (``_own_harness_daemon``, ``stop_harness_daemons``). Round 3 finding: sharing the
+    namespace let a jailed, PID-namespaced command plant a fake daemon behind a writable
+    runtime-dir symlink and get THIS call's own (unisolated) ``ensure_daemon()`` to SIGTERM
+    any host pid the fake daemon reported over IPC — the 06:28 class again, reached through
+    the ensure step instead of a bare terminal command. Dropped: *ensure_argv* now gets the
+    same isolated namespace as *exec_argv*, unconditionally. This costs nothing a worker
+    actually uses: the published pid this split was protecting is read only by
+    ``_own_harness_daemon``, which returns False before ever looking at it whenever
+    ``is_worker_process()`` is true (see that function, ``browser_use_cli.py:724``) — true in
+    exactly the processes this jail ever wraps (``tools.worker_jail.jail_required()``'s own
+    gate). A namespace-local pid (bwrap's own COMMAND always lands on pid 2 inside a fresh
+    namespace — measured directly) is therefore never read by anything that would
+    misinterpret it. The daemon itself still survives *ensure_argv* returning: it
+    self-daemonizes into its own detached session (``browser_harness.admin.ensure_daemon``'s
+    ``ipc.spawn_kwargs()``), and a detached child outlives bwrap's own top-level process
+    exiting the same way any other backgrounded command does inside an ``--unshare-pid``
+    jail (measured directly, round 3 — see ``tools/worker_jail.py``'s ``_base_args``
+    docstring); later calls still find it by pinging its socket, never by pid. ``browser_exec``
+    runs *ensure_argv* first, and only once it succeeds runs *exec_argv* on the model's real
+    `code`, with ``BH_REQUIRE_EXISTING_DAEMON=1`` so the harness's own ensure/pid-publish
+    logic (``admin.py``'s ``ensure_daemon``/``_publish_pid``) never runs a second time inside
+    *exec_argv*'s own (separate) namespace — ``require_existing_daemon()`` only pings and
+    does a CDP health check, no process spawn, no pid file write, so it is unaffected by
+    running inside a fresh PID namespace either.
 
     *ensure_argv* does NOT skip importing the model's own files the way its stdin code
     (``_ENSURE_DAEMON_CODE``, a fixed harmless string) might suggest: ``python -m``/``-c``-
@@ -939,9 +1007,11 @@ def _browser_exec_argvs(cmd: list[str], extra_writable: list[str]) -> tuple[list
     interpreter from prepending the inherited, possibly model-writable cwd to ``sys.path``),
     and why ``browser_exec``'s ``dispatch()`` pins this call's env/cwd with
     ``_ensure_step_env_and_cwd`` instead of this call's real workspace/inherited cwd — see
-    that function and ``_ensure_step_sentinel_dir`` for the full accounting. ``-P`` is added
-    only when jailing is actually in effect (below), so the argv stays byte-for-byte
-    unchanged outside a dispatcher-owned worker (next paragraph).
+    that function and ``_ensure_step_sentinel_dir`` for the full accounting. That pinning
+    stays in force regardless of PID-namespace sharing: a model-planted
+    ``agent_helpers.py``/cwd module must never run even inside this call's own, now-isolated
+    namespace. ``-P`` is added only when jailing is actually in effect (below), so the argv
+    stays byte-for-byte unchanged outside a dispatcher-owned worker (next paragraph).
 
     Equal (the same list, in fact) when jailing is not in effect (no dispatcher worker, or
     the sandbox switched off): the caller skips the daemon-ensure half-step entirely then
@@ -953,7 +1023,7 @@ def _browser_exec_argvs(cmd: list[str], extra_writable: list[str]) -> tuple[list
     ensure_cmd = cmd
     if jail_required():
         ensure_cmd = [cmd[0], "-P", *cmd[1:]]
-    ensure_argv = wrap_worker_subprocess_argv(ensure_cmd, extra_writable=extra_writable, pid_namespace=False)
+    ensure_argv = wrap_worker_subprocess_argv(ensure_cmd, extra_writable=extra_writable)
     exec_argv = wrap_worker_subprocess_argv(cmd, extra_writable=extra_writable)
     return ensure_argv, exec_argv
 

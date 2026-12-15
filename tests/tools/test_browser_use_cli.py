@@ -307,11 +307,11 @@ class TestBrowserExecJailedSpawn:
             wj.reset_probe_cache()
 
         assert result["success"] is True, result
-        # Two calls: the daemon-ensure half-step (no --unshare-pid, the fixed
-        # _ENSURE_DAEMON_CODE string), then the model's own code.
+        # Two calls: the daemon-ensure half-step (its own isolated PID namespace since
+        # round 3, the fixed _ENSURE_DAEMON_CODE string), then the model's own code.
         assert len(calls) == 2, calls
         ensure_call, code_call = calls
-        assert "--unshare-pid" not in ensure_call["argv"], ensure_call
+        assert "--unshare-pid" in ensure_call["argv"], ensure_call
         assert ensure_call["code"] == bu_cli._ENSURE_DAEMON_CODE, ensure_call
         assert "--unshare-pid" in code_call["argv"], code_call
         assert code_call["code"] == "print('hi')", code_call
