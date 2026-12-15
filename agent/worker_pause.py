@@ -18,8 +18,13 @@ dead) the same turn resumes with its context intact.
 Any local process of the same user can create this file, so it is treated as untrusted input,
 not just a guard signal: a sentinel naming no ``until`` (a bare touch, or JSON missing the
 key) cannot hold a worker past ``MAX_PAUSE_S`` from when the wait started, and a sentinel this
-worker cannot even read (permissions, I/O) is dropped as absent after
-``UNREADABLE_POLL_LIMIT`` polls rather than pausing on it forever.
+worker cannot even read (permissions, I/O, or a non-regular file at the path — a FIFO, device
+or directory) is dropped as absent after ``UNREADABLE_POLL_LIMIT`` polls rather than pausing on
+it forever. The read itself is bounded too: ``read_pause`` opens the path non-blocking and
+refuses anything but a regular file no larger than ``MAX_SENTINEL_BYTES``, so a FIFO planted at
+the sentinel path cannot hang the read forever, and whatever ``reason`` comes out of any of its
+branches (bare touch, plain text, or a JSON object) is capped at ``MAX_REASON_CHARS`` and
+collapsed to one line before any caller sees it.
 
 Only kanban workers pause (``HERMES_KANBAN_TASK`` set); the gateway's own chats never do.
 """
@@ -32,6 +37,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
+
+from agent.sentinel_io import normalize_reason_text, read_bounded_regular_file
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +59,15 @@ MAX_PAUSE_S = 4.0 * 60.0 * 60.0
 # as absent — stops a file this worker lacks permission to read from pausing it forever.
 UNREADABLE_POLL_LIMIT = 3
 
+# Hard ceiling on bytes read from the sentinel in one shot. A sentinel bigger than this is
+# treated the same as an unreadable one (``_unreadable: True``) rather than loaded into memory
+# whole — bounds a multi-megabyte ``reason`` at the source, not just after parsing it.
+MAX_SENTINEL_BYTES = 65536
+
+# Cap on the ``reason`` every branch of read_pause returns, applied once after the branches
+# converge (see _bound_reason) so no caller can receive a multi-line or unbounded reason.
+MAX_REASON_CHARS = 120
+
 
 def pause_path() -> Path:
     from hermes_cli.kanban_db import kanban_home
@@ -59,13 +75,43 @@ def pause_path() -> Path:
     return kanban_home() / PAUSE_SENTINEL
 
 
+def _read_sentinel_text(path: Any) -> str:
+    """Bounded, non-blocking read of the sentinel at *path* (see ``agent/sentinel_io.py``),
+    capped at ``MAX_SENTINEL_BYTES``.
+
+    Raises ``FileNotFoundError`` when absent — callers tell that apart from every other
+    failure, which they treat as ``_unreadable``. Every other outcome (permissions, I/O, a
+    FIFO/device/directory at the path, or a file over the size cap) raises plain ``OSError``.
+    """
+    return read_bounded_regular_file(path, max_bytes=MAX_SENTINEL_BYTES, errors="replace")
+
+
+def _normalize_reason(raw: Any) -> str:
+    """Collapse *raw* to one line, drop control characters, cap at ``MAX_REASON_CHARS``
+    (see ``agent/sentinel_io.py``)."""
+    return normalize_reason_text(raw, max_chars=MAX_REASON_CHARS) or "worker pause sentinel"
+
+
+def _bound_reason(data: dict) -> dict:
+    """Cap and neutralise ``data["reason"]`` once, after read_pause's branches converge — the
+    same bound applies whether ``data`` came from a bare touch, plain text, or a JSON object, so
+    no branch can hand a caller a multi-line or unbounded reason. Leaves a dict with no
+    ``reason`` untouched; ``pause_note`` supplies its own default for that case."""
+    reason = data.get("reason")
+    if reason is None:
+        return data
+    return {**data, "reason": _normalize_reason(reason)}
+
+
 def read_pause(path: Optional[Path] = None) -> Optional[dict]:
     """The sentinel's JSON (``reason``, ``until`` ISO-8601 or null); a reason-only dict when
     the file is not JSON (a bare touch holds too); a reason-only dict with ``_unreadable: True``
-    when an OSError (permissions, I/O) stops the file being read at all; None when absent."""
+    when the file cannot be read at all (permissions, I/O, a non-regular file at the path, or a
+    file over ``MAX_SENTINEL_BYTES``); None when absent. ``reason`` is always a single line of
+    at most ``MAX_REASON_CHARS``, regardless of which branch produced it."""
     target = path or pause_path()
     try:
-        raw = target.read_text(encoding="utf-8")
+        raw = _read_sentinel_text(target)
     except FileNotFoundError:
         return None
     except OSError:
@@ -73,8 +119,10 @@ def read_pause(path: Optional[Path] = None) -> Optional[dict]:
     try:
         data = json.loads(raw)
     except ValueError:
-        return {"reason": raw.strip()[:120] or "worker pause sentinel"}
-    return data if isinstance(data, dict) else {"reason": str(data)[:120]}
+        return _bound_reason({"reason": raw.strip() or "worker pause sentinel"})
+    if not isinstance(data, dict):
+        data = {"reason": str(data)}
+    return _bound_reason(data)
 
 
 def until_timestamp(info: dict) -> Optional[float]:

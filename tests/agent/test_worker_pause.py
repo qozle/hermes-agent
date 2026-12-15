@@ -9,6 +9,8 @@ out on an interrupt. Everything else (no worker env, no sentinel) must cost noth
 from __future__ import annotations
 
 import json
+import os
+import threading
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -160,16 +162,14 @@ def test_releases_at_the_maximum_pause_when_until_never_resolves(board_home, cap
     assert any("maximum" in r.message and "resuming" in r.message for r in caplog.records)
 
 
-def test_unreadable_sentinel_stops_pausing_after_the_poll_allowance(monkeypatch, caplog):
-    """A sentinel this worker cannot even read (permissions, I/O) must not pause it forever:
-    a few consecutive unreadable polls and it is treated the same as absent."""
+def test_unreadable_sentinel_stops_pausing_after_the_poll_allowance(tmp_path, monkeypatch, caplog):
+    """A sentinel this worker cannot even read (here: a directory at the sentinel path, which
+    is never a regular file) must not pause it forever: a few consecutive unreadable polls and
+    it is treated the same as absent."""
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_test1234")
-
-    class _Unreadable:
-        def read_text(self, encoding="utf-8"):
-            raise PermissionError("denied")
-
-    monkeypatch.setattr(wp, "pause_path", lambda: _Unreadable())
+    not_a_file = tmp_path / wp.PAUSE_SENTINEL
+    not_a_file.mkdir()
+    monkeypatch.setattr(wp, "pause_path", lambda: not_a_file)
     clock = _Clock()
     agent = _agent()
     with caplog.at_level("WARNING", logger="agent.worker_pause"):
@@ -187,14 +187,12 @@ def test_unreadable_sentinel_stops_pausing_after_the_poll_allowance(monkeypatch,
 
 
 def test_oserror_on_read_is_marked_unreadable_not_a_bare_touch(tmp_path):
-    """``_unreadable`` is only set for a real OSError; a present-but-odd file (a bare touch,
-    bad JSON) is the different, intentionally-capped-but-not-unreadable case."""
-
-    class _Unreadable:
-        def read_text(self, encoding="utf-8"):
-            raise OSError("boom")
-
-    info = wp.read_pause(_Unreadable())
+    """``_unreadable`` is set for anything the safe read rejects — here a directory at the
+    sentinel path, never a regular file — the different, intentionally-capped-but-not-unreadable
+    case (a bare touch, bad JSON) is covered by test_a_bare_touch_or_garbage_file_still_holds."""
+    not_a_file = tmp_path / "a_dir"
+    not_a_file.mkdir()
+    info = wp.read_pause(not_a_file)
     assert info["_unreadable"] is True
 
     empty = tmp_path / wp.PAUSE_SENTINEL
@@ -270,3 +268,57 @@ def test_begin_iteration_breaks_when_the_pause_is_interrupted(monkeypatch):
     assert verdict.interrupted is True
     assert verdict._turn_exit_reason == "interrupted_by_system(session turn lease lost)"
     assert verdict.api_call_count == 0
+
+
+@pytest.mark.platforms("posix")
+def test_fifo_at_the_sentinel_path_does_not_block(tmp_path, monkeypatch):
+    """F1443: a FIFO planted at the sentinel path must never hang the read. Run the call on a
+    background thread with a hard join deadline so a regression fails fast instead of hanging
+    the whole test process."""
+    fifo_path = tmp_path / wp.PAUSE_SENTINEL
+    os.mkfifo(fifo_path)
+    monkeypatch.setattr(wp, "pause_path", lambda: fifo_path)
+
+    result: dict = {}
+
+    def _call():
+        result["info"] = wp.read_pause()
+
+    thread = threading.Thread(target=_call, daemon=True)
+    thread.start()
+    thread.join(timeout=5.0)
+    assert not thread.is_alive(), "read_pause blocked on a FIFO sentinel instead of returning"
+    assert result["info"] is not None and result["info"].get("_unreadable") is True
+
+
+def test_oversized_sentinel_is_treated_as_unreadable(board_home):
+    """F1443 (the size half): a sentinel over MAX_SENTINEL_BYTES is dropped as unreadable
+    rather than loaded into memory whole."""
+    big = "x" * (wp.MAX_SENTINEL_BYTES + 1000)
+    (board_home / wp.PAUSE_SENTINEL).write_text(big)
+    info = wp.read_pause()
+    assert info is not None and info.get("_unreadable") is True
+
+
+def test_json_reason_is_capped_and_single_line_on_every_branch(board_home):
+    """F1442: a JSON sentinel's ``reason`` is capped and neutralised exactly like the other
+    branches — a 50k-char reason with embedded LF and U+2028 must not reach any caller whole,
+    and pause_note's rendering must stay a single bounded line too."""
+    long_reason = ("line one\nline two\u2028line three\r\n" * 50) + ("x" * 50_000)
+    (board_home / wp.PAUSE_SENTINEL).write_text(json.dumps({"reason": long_reason, "until": None}))
+    info = wp.read_pause()
+    assert info is not None and not info.get("_unreadable")
+    assert len(info["reason"]) <= wp.MAX_REASON_CHARS
+    assert "\n" not in info["reason"] and "\r" not in info["reason"] and "\u2028" not in info["reason"]
+    note = wp.pause_note(info)
+    assert "\n" not in note and "\r" not in note and "\u2028" not in note
+    assert len(note) < 300  # fixed prefix/suffix + the capped reason: bounded, never unbounded
+
+
+def test_non_dict_json_reason_is_also_capped(board_home):
+    """The ``json.loads`` succeeds but the top-level value is not a dict (F1442's third branch,
+    the one with no cap at all in the pre-fix code)."""
+    (board_home / wp.PAUSE_SENTINEL).write_text(json.dumps("x" * 50_000))
+    info = wp.read_pause()
+    assert info is not None
+    assert len(info["reason"]) <= wp.MAX_REASON_CHARS
