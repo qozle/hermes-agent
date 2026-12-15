@@ -10,6 +10,7 @@ service.
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 
 from hermes_cli import update_cmd
@@ -19,14 +20,38 @@ from hermes_constants import get_hermes_home
 
 
 class _FakeClock:
+    """``_collect_fleet_snapshot``'s own exit guard (deadline-or-units-gone) is what ends a
+    settle poll whose mocked ``collect_fleet_versions`` never reports success (as
+    ``test_snapshot_stops_waiting_once_the_restarted_unit_is_dead`` does). Remove that guard and
+    this stub's ``sleeps`` list grows without bound -- the fake sleep never blocks, so the ``while
+    True:`` loop spins as fast as the CPU allows (same F1444 shape as ``test_worker_pause.py``'s
+    ``_Clock``). A poll budget plus a real wall-clock deadline turn that into a named
+    ``AssertionError`` in a fraction of a second instead."""
+
+    MAX_POLLS = 2000
+    DEADLINE_S = 5.0
+
     def __init__(self) -> None:
         self.now = 0.0
         self.sleeps: list[float] = []
+        self._real_start = time.perf_counter()
 
     def monotonic(self) -> float:
         return self.now
 
     def sleep(self, seconds: float) -> None:
+        real_elapsed = time.perf_counter() - self._real_start
+        if real_elapsed >= self.DEADLINE_S:
+            raise AssertionError(
+                f"_collect_fleet_snapshot did not release within {self.DEADLINE_S}s of real "
+                f"time ({len(self.sleeps)} simulated polls so far) -- its exit guard is "
+                "probably gone and it is spinning"
+            )
+        if len(self.sleeps) >= self.MAX_POLLS:
+            raise AssertionError(
+                f"_collect_fleet_snapshot called sleep_fn over {self.MAX_POLLS} times without "
+                "releasing -- its exit guard is probably gone and it is spinning"
+            )
         self.sleeps.append(seconds)
         self.now += seconds
 

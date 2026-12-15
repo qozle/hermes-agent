@@ -15,6 +15,7 @@ the server's polling interval once the Portal answers with OAuth JSON again.
 
 import httpx
 import pytest
+import time
 
 from hermes_cli import auth_device_flow as adf
 
@@ -48,10 +49,33 @@ def _poll(post, *, expires_in=600, poll_interval=5):
 
 
 def _fake_clock(monkeypatch):
+    """``_poll_device_token_generic``'s own loop condition (``while time.monotonic() <
+    deadline:``) is what ends a poll against a server that never answers with success or a real
+    OAuth error (as ``test_persistent_block_ends_at_deadline_without_oversleeping`` does: a
+    constant 429 forever). Remove it and this stub's ``sleeps`` list grows without bound -- once
+    past the deadline every wait clamps to ``0.0`` (``max(0.0, min(edge_backoff, deadline -
+    monotonic()))``), so the loop spins full-speed calling ``post()`` and appending forever (same
+    F1444 shape as ``test_worker_pause.py``'s ``_Clock``). A poll budget plus a real wall-clock
+    deadline turn that into a named ``AssertionError`` in a fraction of a second instead."""
+    MAX_POLLS = 2000
+    DEADLINE_S = 5.0
     clock = [1000.0]
     sleeps = []
+    real_start = time.perf_counter()
 
     def sleep(seconds):
+        real_elapsed = time.perf_counter() - real_start
+        if real_elapsed >= DEADLINE_S:
+            raise AssertionError(
+                f"_poll_device_token_generic did not release within {DEADLINE_S}s of real time "
+                f"({len(sleeps)} simulated polls so far) -- its deadline guard is probably gone "
+                "and it is spinning"
+            )
+        if len(sleeps) >= MAX_POLLS:
+            raise AssertionError(
+                f"_poll_device_token_generic called sleep_fn over {MAX_POLLS} times without "
+                "releasing -- its deadline guard is probably gone and it is spinning"
+            )
         sleeps.append(seconds)
         clock[0] += seconds
 
