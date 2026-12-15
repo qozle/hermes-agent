@@ -1147,6 +1147,25 @@ def _memory_capped_scope_argv(argv: list[str]) -> list[str]:
     systemd-run itself needs its own user-bus socket, simplest left unjailed,
     and bwrap stays the innermost layer around the real command.
 
+    Also adds ``OOMPolicy=continue`` to THIS scope only (round 1 review fix,
+    #114892 follow-up), probed once via
+    ``_systemd_scope_oompolicy_continue_available`` and applied only when
+    this host's systemd actually accepts the property on a transient scope
+    (systemd before 253 rejects it outright, #102486 — the probe's own
+    failure degrades to running without it, never a refusal). Without this,
+    systemd's default ``OOMPolicy=stop`` on the scope SIGTERMs the whole
+    scope — the worker's shell included — right after the kernel OOM-kills
+    the one process that actually grew past the cap: the worker then sees
+    -15/SIGTERM (reported as "terminated by SIGTERM (kill/timeout or
+    shutdown requested it to stop)") instead of the killed command's own
+    exit 137, and anything chained after the killed command (``cmd; echo
+    after=$?``) never runs. ``OOMPolicy=continue`` lets every OTHER process
+    in the scope keep running after the kernel's kill, so the shell survives
+    to report the real exit code and run what comes next. Never applied to
+    ``ProcessRegistry._scope_argv``'s own gateway-cgroup scope (that call
+    never passes ``extra_properties``), which keeps systemd's plain
+    ``OOMPolicy=stop`` default on purpose.
+
     Never changes the background executor's own wrapping in ``_scope_argv``:
     that path's ``in_supervised_gateway`` check is true only for the literal
     supervised gateway process (a PID match against the running gateway's own
@@ -1161,7 +1180,11 @@ def _memory_capped_scope_argv(argv: list[str]) -> list[str]:
     a kanban card.
     """
     try:
-        from tools.process_registry import _build_systemd_scope_argv, _systemd_run_user_scope_available
+        from tools.process_registry import (
+            _build_systemd_scope_argv,
+            _systemd_run_user_scope_available,
+            _systemd_scope_oompolicy_continue_available,
+        )
     except Exception as exc:
         _log_memory_scope_unavailable_once(f"could not import the scope helpers: {exc}")
         return argv
@@ -1174,7 +1197,16 @@ def _memory_capped_scope_argv(argv: list[str]) -> list[str]:
         _log_memory_scope_unavailable_once("systemd-run --user --scope is unavailable")
         return argv
     try:
-        return _build_systemd_scope_argv(argv, unit_suffix=f"cmd-{uuid.uuid4().hex[:12]}")
+        oom_continue = _systemd_scope_oompolicy_continue_available()
+    except Exception as exc:
+        logger.debug(
+            "OOMPolicy=continue probe errored (%s); this command's scope keeps "
+            "systemd's default OOMPolicy=stop", exc)
+        oom_continue = False
+    extra_properties = ["OOMPolicy=continue"] if oom_continue else None
+    try:
+        return _build_systemd_scope_argv(
+            argv, unit_suffix=f"cmd-{uuid.uuid4().hex[:12]}", extra_properties=extra_properties)
     except Exception as exc:
         _log_memory_scope_unavailable_once(f"scope wrap errored: {exc}")
         return argv

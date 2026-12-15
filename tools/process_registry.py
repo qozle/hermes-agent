@@ -177,16 +177,38 @@ def _worker_memory_max_bytes() -> int:
     return min(override_bound, safe_bound) if override_bound else safe_bound
 
 
-def _systemd_scope_argv(binary: str, unit_name: str, *argv: str) -> list[str]:
+def _systemd_scope_argv(
+    binary: str, unit_name: str, *argv: str, extra_properties: Optional[list[str]] = None,
+) -> list[str]:
     """``systemd-run --user --scope`` argv shared by the probe and real spawns.
     ``--collect`` self-cleans the scope after exit; ``--unit`` names it for systemctl.
-    No ``OOMPolicy=``: transient scopes reject it on systemd <253 (#102486).
+    No ``OOMPolicy=`` BY DEFAULT: transient scopes reject it on systemd <253
+    (#102486), and the gateway's own background-executor scope
+    (``ProcessRegistry._scope_argv``) must keep systemd's plain
+    ``OOMPolicy=stop`` default -- that scope exists so an OOM in a background
+    command takes down only its own cgroup, and ``stop`` is what reliably
+    tears the whole thing down rather than leaving half of it running
+    unsupervised.
+    ``extra_properties``: additional ``NAME=VALUE`` strings, each appended as
+    its own ``--property`` flag after the memory-accounting ones and before
+    the ``--`` command separator. The one caller that passes this today is
+    the per-command worker scope (``tools/worker_jail.py::_memory_capped_scope_argv``),
+    which adds ``OOMPolicy=continue`` -- but only after probing that this
+    host's systemd actually accepts it on a transient scope -- so a worker's
+    shell can survive the kernel OOM-killing the one process that grew past
+    the cap and still report that command's own exit status (137) instead of
+    being SIGTERMed itself along with everything chained after it.
     ``--expand-environment=no`` keeps the command byte-identical (#132385)."""
     no_expand = ["--expand-environment=no"] if _SYSTEMD_RUN_NO_EXPAND else []
-    return [
-        binary, "--user", "--scope", "--quiet", *no_expand, "--unit", unit_name, "--collect",
+    properties = [
         "--property", "MemoryAccounting=yes",
         "--property", f"MemoryMax={_worker_memory_max_bytes()}",
+    ]
+    for prop in extra_properties or []:
+        properties += ["--property", prop]
+    return [
+        binary, "--user", "--scope", "--quiet", *no_expand, "--unit", unit_name, "--collect",
+        *properties,
         "--", *argv,
     ]
 
@@ -308,6 +330,77 @@ def _systemd_run_user_scope_available() -> bool:
         return available
 
 
+_SYSTEMD_SCOPE_OOMPOLICY_AVAILABLE: Optional[bool] = None
+_SYSTEMD_SCOPE_OOMPOLICY_PROBED_AT = 0.0
+# Same bounded-TTL shape as _SYSTEMD_SCOPE_PROBE_TTL_SECONDS above: whether a
+# transient --scope accepts OOMPolicy= is really a fixed property of the
+# host's installed systemd version, but this still expires rather than
+# caching forever, matching every other probe verdict in this module.
+_SYSTEMD_SCOPE_OOMPOLICY_PROBE_TTL_SECONDS = 60.0
+
+
+def _systemd_scope_oompolicy_cached() -> Optional[bool]:
+    """Cached probe verdict, or None when a (re)probe is due."""
+    if _SYSTEMD_SCOPE_OOMPOLICY_AVAILABLE is None:
+        return None
+    stale = (time.monotonic() - _SYSTEMD_SCOPE_OOMPOLICY_PROBED_AT
+             >= _SYSTEMD_SCOPE_OOMPOLICY_PROBE_TTL_SECONDS)
+    return None if stale else _SYSTEMD_SCOPE_OOMPOLICY_AVAILABLE
+
+
+def _systemd_scope_oompolicy_continue_available() -> bool:
+    """True if a transient ``systemd-run --user --scope`` on this host accepts
+    ``--property OOMPolicy=continue``. systemd before 253 rejects any
+    ``OOMPolicy=`` on a transient scope outright (#102486) -- probed once and
+    cached (same bounded-TTL shape as ``_systemd_run_user_scope_available``)
+    so the per-command worker scope (``tools/worker_jail.py``'s
+    ``_memory_capped_scope_argv``) can add the property only where it is
+    actually honored, and run without it -- never refuse the command -- when
+    it is not.
+
+    Callers must check ``_systemd_run_user_scope_available()`` themselves
+    first: this never probes on a host where a transient scope cannot be
+    built at all, and the one caller today already does.
+    """
+    global _SYSTEMD_SCOPE_OOMPOLICY_AVAILABLE, _SYSTEMD_SCOPE_OOMPOLICY_PROBED_AT
+    verdict = _systemd_scope_oompolicy_cached()
+    if verdict is not None:
+        return verdict
+    # Double-checked locking, same reasoning as _systemd_run_user_scope_available:
+    # a concurrent first-use spawn must not observe a temporary wrong verdict.
+    with _SYSTEMD_SCOPE_PROBE_LOCK:
+        verdict = _systemd_scope_oompolicy_cached()
+        if verdict is not None:
+            return verdict
+        available = False
+        try:
+            import shutil
+
+            binary = shutil.which("systemd-run")
+            if binary:
+                probe_unit = f"hermes-probe-oompolicy-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+                result = subprocess.run(
+                    _systemd_scope_argv(binary, probe_unit, "/bin/sh", "-c", "exit 0",
+                                         extra_properties=["OOMPolicy=continue"]),
+                    stdin=subprocess.DEVNULL, capture_output=True,
+                    timeout=3,
+                    env=systemd_user_bus_env(),
+                    check=False,
+                )
+                available = result.returncode == 0
+                if not available:
+                    logger.debug(
+                        "systemd-run --user --scope OOMPolicy=continue probe failed (rc=%s): %s",
+                        result.returncode,
+                        (result.stderr or b"").decode("utf-8", "replace").strip(),
+                    )
+        except Exception as exc:
+            logger.debug("systemd-run --user --scope OOMPolicy=continue probe error: %s", exc)
+        _SYSTEMD_SCOPE_OOMPOLICY_AVAILABLE = available
+        _SYSTEMD_SCOPE_OOMPOLICY_PROBED_AT = time.monotonic()
+        return available
+
+
 def _is_supervised_gateway_process() -> bool:
     """Whether this process is the live, supervised Hermes gateway itself.
     Supervisor markers and ``_HERMES_GATEWAY`` are inherited by every descendant (and
@@ -328,12 +421,19 @@ def _is_supervised_gateway_process() -> bool:
         return False
 
 
-def _build_systemd_scope_argv(shell_argv: list[str], unit_suffix: str) -> list[str]:
+def _build_systemd_scope_argv(
+    shell_argv: list[str], unit_suffix: str, *, extra_properties: Optional[list[str]] = None,
+) -> list[str]:
     """Wrap *shell_argv* in a ``systemd-run --user --scope`` invocation with its own
     memory accounting, so an OOM in the worker cannot kill the gateway cgroup.
 
     ``--collect`` makes the transient scope self-clean after exit; ``--unit`` gives it a recognisable name
     for ``systemctl --user status`` / journalctl. See #70716.
+
+    ``extra_properties`` is passed straight through to ``_systemd_scope_argv``
+    -- see that function's docstring for who uses it (the per-command worker
+    scope's ``OOMPolicy=continue``) and why the gateway's own background-scope
+    caller never does.
     """
     import shutil
 
@@ -341,7 +441,8 @@ def _build_systemd_scope_argv(shell_argv: list[str], unit_suffix: str) -> list[s
     if binary is None:
         # Caller should have probed availability; never pass None into Popen anyway.
         return shell_argv
-    return _systemd_scope_argv(binary, f"hermes-worker-{unit_suffix}", *shell_argv)
+    return _systemd_scope_argv(
+        binary, f"hermes-worker-{unit_suffix}", *shell_argv, extra_properties=extra_properties)
 
 
 _scope_degraded_warned = False

@@ -1020,9 +1020,14 @@ def test_memory_scope_wraps_jailed_argv_when_systemd_run_available(monkeypatch):
     """Point 1: once jailed, a dispatcher-owned worker's command is wrapped a
     SECOND time in its own systemd-run --user --scope with a MemoryMax cap --
     systemd-run outermost, the bwrap jail argv intact as its tail (the same
-    order ProcessRegistry._scope_argv documents)."""
+    order ProcessRegistry._scope_argv documents). On a host whose systemd
+    accepts OOMPolicy=continue on a transient scope, that property is added
+    too (round 1 review fix, #114892 follow-up) -- see
+    test_memory_scope_omits_oompolicy_when_host_rejects_it for the opposite
+    probe verdict."""
     _worker_env(monkeypatch)
     monkeypatch.setattr("tools.process_registry._systemd_run_user_scope_available", lambda: True)
+    monkeypatch.setattr("tools.process_registry._systemd_scope_oompolicy_continue_available", lambda: True)
 
     argv = wj.wrap_worker_subprocess_argv(["true"])
 
@@ -1032,12 +1037,32 @@ def test_memory_scope_wraps_jailed_argv_when_systemd_run_available(monkeypatch):
     assert argv[unit_idx + 1].startswith("hermes-worker-cmd-"), argv
     properties = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "--property"]
     assert "MemoryAccounting=yes" in properties
-    assert not any(p.startswith("OOMPolicy=") for p in properties), properties
+    assert "OOMPolicy=continue" in properties, properties
     memory_max = next(p for p in properties if p.startswith("MemoryMax="))
     assert int(memory_max.split("=", 1)[1]) > 0
     # The bwrap-jailed command is the tail, after systemd-run's own "--".
     assert argv[-1] == "true"
     assert "/usr/bin/bwrap" in argv
+    wj.reset_probe_cache()
+
+
+@pytest.mark.allow_real_home_io
+def test_memory_scope_omits_oompolicy_when_host_rejects_it(monkeypatch):
+    """The complementary case: when this host's systemd-run refuses
+    OOMPolicy= on a transient scope (every systemd before 253, #102486), the
+    per-command scope must still be built -- just without that one property,
+    never a refusal."""
+    _worker_env(monkeypatch)
+    monkeypatch.setattr("tools.process_registry._systemd_run_user_scope_available", lambda: True)
+    monkeypatch.setattr("tools.process_registry._systemd_scope_oompolicy_continue_available", lambda: False)
+
+    argv = wj.wrap_worker_subprocess_argv(["true"])
+
+    assert argv[0] == "/usr/bin/systemd-run", argv
+    properties = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "--property"]
+    assert "MemoryAccounting=yes" in properties
+    assert not any(p.startswith("OOMPolicy=") for p in properties), properties
+    assert argv[-1] == "true"
     wj.reset_probe_cache()
 
 
@@ -1048,6 +1073,7 @@ def test_memory_scope_each_call_gets_a_distinct_unit(monkeypatch):
     id), each call here mints its own via uuid4."""
     _worker_env(monkeypatch)
     monkeypatch.setattr("tools.process_registry._systemd_run_user_scope_available", lambda: True)
+    monkeypatch.setattr("tools.process_registry._systemd_scope_oompolicy_continue_available", lambda: True)
 
     argv1 = wj.wrap_worker_subprocess_argv(["true"])
     argv2 = wj.wrap_worker_subprocess_argv(["true"])
@@ -1078,6 +1104,7 @@ def test_memory_scope_degrades_on_scope_builder_error(monkeypatch):
     unavailable -- never propagates, never refuses the command."""
     _worker_env(monkeypatch)
     monkeypatch.setattr("tools.process_registry._systemd_run_user_scope_available", lambda: True)
+    monkeypatch.setattr("tools.process_registry._systemd_scope_oompolicy_continue_available", lambda: False)
 
     def _boom(*a, **k):
         raise RuntimeError("systemd-run vanished mid-probe")
@@ -1089,6 +1116,29 @@ def test_memory_scope_degrades_on_scope_builder_error(monkeypatch):
 
     assert argv[-1] == "true"
     assert "/usr/bin/bwrap" in argv
+    wj.reset_probe_cache()
+
+
+@pytest.mark.allow_real_home_io
+def test_memory_scope_degrades_when_oompolicy_probe_errors(monkeypatch):
+    """The new OOMPolicy probe is just as best-effort as every other scope
+    helper here: an error from it must not propagate or refuse the command --
+    the scope is still built, just without that one property."""
+    _worker_env(monkeypatch)
+    monkeypatch.setattr("tools.process_registry._systemd_run_user_scope_available", lambda: True)
+
+    def _boom(*a, **k):
+        raise RuntimeError("probe scope could not be created")
+
+    monkeypatch.setattr("tools.process_registry._systemd_scope_oompolicy_continue_available", _boom)
+    monkeypatch.setattr(wj, "_memory_scope_unavailable_logged", False)
+
+    argv = wj.wrap_worker_subprocess_argv(["true"])
+
+    assert argv[0] == "/usr/bin/systemd-run", argv
+    properties = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "--property"]
+    assert not any(p.startswith("OOMPolicy=") for p in properties), properties
+    assert argv[-1] == "true"
     wj.reset_probe_cache()
 
 
@@ -1303,6 +1353,40 @@ class TestLiveJailProbe:
         result = self._run("python3 -c \"print('ok')\"", timeout=30)
         assert result.returncode == 0, result.stdout + result.stderr
         assert result.stdout.strip() == "ok"
+
+    @requires_real_systemd_scope
+    def test_memory_cap_kill_lets_a_chained_command_still_run(self, rig, monkeypatch):
+        """Round 1 review fix (#114892 follow-up): the default OOMPolicy=stop
+        on a transient scope SIGTERMs the WHOLE scope -- the shell included --
+        right after the kernel OOM-kills the one process that grew past the
+        cap, so a command chained after the killed one with `;` never ran,
+        and the worker only ever saw -15/SIGTERM, never the killed command's
+        own 137. ``OOMPolicy=continue`` (this per-command scope only -- see
+        ``tools/worker_jail.py::_memory_capped_scope_argv``) lets the shell
+        survive the kill: the allocator's own exit status (137 == 128 +
+        SIGKILL) is visible, the output it printed before the kill survives,
+        and the command chained after it still runs to completion.
+        """
+        monkeypatch.setenv("TERMINAL_LOCAL_MEMORY_MAX_MB", "200")
+        # 20 chunks of 32 MB (640 MB total) blows well past the 200 MB cap
+        # partway through, so some "chunk N" lines print before the kill and
+        # "all-chunks-done" never does -- proof the process was actually
+        # killed mid-run, not merely slow to finish.
+        alloc = (
+            "chunks=[]\n"
+            "for i in range(20):\n"
+            "    chunks.append(bytearray(32 * 1024 * 1024))\n"
+            "    print('chunk', i, flush=True)\n"
+            "print('all-chunks-done', flush=True)\n"
+        )
+        cmd = f"python3 -c \"{alloc}\"; echo after-rc=$?; echo chained-ran"
+        result = self._run(cmd, timeout=30)
+        out = result.stdout
+        assert "chunk 0" in out, out + result.stderr
+        assert "all-chunks-done" not in out, out + result.stderr
+        assert "after-rc=137" in out, out + result.stderr
+        assert "chained-ran" in out, out + result.stderr
+        assert result.returncode == 0, out + result.stderr
 
     # --- round 3 security finding: a forged X-server argv must not break other jails ---
 
