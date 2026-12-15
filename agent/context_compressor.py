@@ -34,7 +34,8 @@ from agent.context_compressor_prellm import PreLlmSkipMixin
 from agent.context_compressor_window import CompactionWindowMixin
 from agent.context_compressor_prune import ProactivePruneMixin
 from agent.context_compressor_summary import SummaryDispatchMixin
-from agent.context_compressor_prompt_rules import EPISTEMIC_STANCE_RULE, UNVERIFIED_HYPOTHESES_SECTION, _today_for_prompt
+from agent.context_compressor_prompt_rules import EPISTEMIC_STANCE_RULE, UNVERIFIED_HYPOTHESES_SECTION, _display_text, _quote_safe_focus_topic, _today_for_prompt
+from agent.context_compressor_clarify import _sum_clarify
 from agent.context_compressor_retry import retryable_user_text, typed_prompt_content
 from agent.context_compressor_tail import (
     demote_stale_tail_tools, lean_tail_budget, is_demoted_stub, skill_view_names_by_call_id, tail_cut_pricer,
@@ -860,16 +861,22 @@ _MAX_PRUNED_SKILL_MARKERS = 20
 
 
 def _skill_pruned_marker(skill_name: str) -> str:
-    """Return the canonical prune marker for *skill_name* (shared by emit and check sites)."""
+    """Return the canonical prune marker for *skill_name* (shared by emit and check sites).
+
+    *skill_name* is untrusted: a FORGED marker anywhere can hand one back too. Neutralizing it
+    here (the one function both sides call) stops a newline-laden name from forging a heading
+    in the re-injected "## Pruned Skills" block (F1433, review round 1).
+    """
+    safe_name = _display_text(skill_name, quote="'")
     return (
         f"{SKILL_PRUNED_MARKER_PREFIX} content lost in compression; "
-        f"reload with skill_view(name='{skill_name}')]"
+        f"reload with skill_view(name='{safe_name}')]"
     )
 
 
-# Anchored on the shared prefix so marker wording changes stay in sync.
+# Anchored on the shared prefix; the capture excludes newlines too (defense in depth).
 _SKILL_PRUNED_MARKER_RE = re.compile(
-    re.escape(SKILL_PRUNED_MARKER_PREFIX) + r"[^\]]*?reload with skill_view\(name='([^']+)'\)",
+    re.escape(SKILL_PRUNED_MARKER_PREFIX) + r"[^\]]*?reload with skill_view\(name='([^'\n]+)'\)",
 )
 
 
@@ -1053,7 +1060,13 @@ def _build_anchor_index(turns: list[dict[str, Any]]) -> str:
         counts: dict[str, int] = {}
         last_seen: dict[str, int] = {}
         for n, m in enumerate(pattern.finditer(text)):
-            val = m.group(0).strip().rstrip(".,;:")
+            # F1433 round 3: the "errors" pattern's [^\n]{0,90} tail excludes LF only, so a
+            # harvested value can carry a lone CR/NEL/U+2028/U+2029 that forges a fake line once
+            # rendered into the "errors: ..." line below. Neutralise through the shared
+            # _display_text helper (same guard every other untrusted render in this file uses)
+            # rather than widening the regex: it folds every line-break code point the same way
+            # neutralize_inline already does, with no per-category exclusion list to keep in sync.
+            val = _display_text(m.group(0)).strip().rstrip(".,;:")
             if val.lower() in _ANCHOR_NOISE:
                 continue
             counts[val] = counts.get(val, 0) + 1
@@ -1230,8 +1243,15 @@ def _compact_fallback_turn(value: Any) -> str:
 
 
 def _bullets(items: list[str], limit: int = 8) -> str:
-    """Markdown bullets of the first ``limit`` distinct non-blank items, or ``None.``."""
-    unique = [item for item in dict.fromkeys(item.strip() for item in items) if item][:limit]
+    """Markdown bullets of the first ``limit`` distinct non-blank items, or ``None.``.
+
+    Each item is neutralized to one display line (``_display_text``) at render time: whichever
+    anchor produced it (``relevant_files``, ``blockers``, ``last_dropped_turns``, ...), an
+    embedded newline in an untrusted value (a tool-call path/pattern argument, a raw tool name)
+    must never forge a fresh line that reads as its own heading in the rendered summary. Guarding
+    here, not only at each anchor's source, covers every current and future caller of ``_bullets``.
+    """
+    unique = [item for item in dict.fromkeys(_display_text(item) for item in items) if item][:limit]
     return "\n".join(f"- {item}" for item in unique) if unique else "None."
 
 
@@ -1650,6 +1670,11 @@ def _str_arg(args: dict, key: str, default: str = "") -> str:
     return val if isinstance(val, str) else default if val is None else str(val)
 
 
+def _display_arg(args: dict, key: str, default: str = "", quote: str = "") -> str:
+    """``_display_text`` (``context_compressor_prompt_rules``) for a tool-call argument."""
+    return _display_text(_str_arg(args, key, default), quote=quote)
+
+
 def _summarize_tool_result(tool_name: str, tool_args: str, tool_content: str) -> str:
     """1-line summary of a tool call + result. Never raises: a malformed historical call must not crash-loop compression."""
     try:
@@ -1657,11 +1682,11 @@ def _summarize_tool_result(tool_name: str, tool_args: str, tool_content: str) ->
     except Exception as exc:
         logger.debug("Tool-result summary failed for %s: %s", tool_name, exc)
         _len = len(tool_content) if isinstance(tool_content, str) else 0
-        return f"[{tool_name}] ({_len:,} chars result)"
+        return f"[{_display_text(tool_name)}] ({_len:,} chars result)"
 
 
 def _sum_terminal(name, args, content, content_len, line_count):
-    cmd = _str_arg(args, "command")
+    cmd = _display_arg(args, "command", quote="`")
     cmd = cmd if len(cmd) <= 80 else cmd[:77] + "..."
     exit_code = m.group(1) if (m := re.search(r'"exit_code"\s*:\s*(-?\d+)', content)) else "?"
     return f"[terminal] ran `{cmd}` -> exit {exit_code}, {line_count} lines output"
@@ -1671,21 +1696,22 @@ def _sum_write_file(name, args, content, content_len, line_count):
     # A refused write (stale-write guard, sensitive path, I/O error) changed nothing; summarized as
     # "wrote to" it compresses into a success the post-compaction agent then reports.
     if failed := _result_failure_suffix(content):
-        return f"[write_file] {args.get('path', '?')}{failed}"
+        return f"[write_file] {_display_arg(args, 'path', '?')}{failed}"
     written_lines = _str_arg(args, "content").count("\n") + 1 if args.get("content") else "?"
-    return f"[write_file] wrote to {args.get('path', '?')} ({written_lines} lines)"
+    return f"[write_file] wrote to {_display_arg(args, 'path', '?')} ({written_lines} lines)"
 
 
 def _sum_search_files(name, args, content, content_len, line_count):
     count = m.group(1) if (m := re.search(r'"total_count"\s*:\s*(\d+)', content)) else "?"
+    pattern = _display_arg(args, "pattern", "?", quote="'")
     return (
-        f"[search_files] {args.get('target', 'content')} search for "
-        f"'{args.get('pattern', '?')}' in {args.get('path', '.')} -> {count} matches"
+        f"[search_files] {_display_arg(args, 'target', 'content')} search for "
+        f"'{pattern}' in {_display_arg(args, 'path', '.')} -> {count} matches"
     )
 
 
 def _sum_browser(name, args, content, content_len, line_count):
-    url, ref = args.get("url", ""), args.get("ref", "")
+    url, ref = _display_arg(args, "url"), _display_arg(args, "ref")
     detail = f" {url}" if url else (f" ref={ref}" if ref else "")
     return f"[{name}]{detail} ({content_len:,} chars)" + _result_failure_suffix(content)
 
@@ -1699,20 +1725,21 @@ def _sum_web_extract(name, args, content, content_len, line_count):
         first = first.get("url") or first.get("href") or "?"
     elif not isinstance(first, str):
         first = "?"
+    first = _display_text(first)
     if isinstance(urls, list) and len(urls) > 1:
         first += f" (+{len(urls) - 1} more)"
     return f"[web_extract] {first} ({content_len:,} chars)" + _result_failure_suffix(content)
 
 
 def _sum_delegate_task(name, args, content, content_len, line_count):
-    goal = _str_arg(args, "goal")
+    goal = _display_arg(args, "goal", quote="'")
     goal = goal if len(goal) <= 60 else goal[:57] + "..."
     return f"[delegate_task] '{goal}' ({content_len:,} chars result)" + _result_failure_suffix(content)
 
 
 def _sum_execute_code(name, args, content, content_len, line_count):
     code_str = _str_arg(args, "code")
-    code_preview = code_str[:60].replace("\n", " ") + ("..." if len(code_str) > 60 else "")
+    code_preview = _display_text(code_str[:60], quote="`") + ("..." if len(code_str) > 60 else "")
     return f"[execute_code] `{code_preview}` ({line_count} lines output)"
 
 
@@ -1723,107 +1750,8 @@ def _sum_skill_view(name, args, content, content_len, line_count):
     # Re-summarizing a stub (fallback summary) keeps that stub's own verdict instead of re-deciding blind.
     keep = SKILL_PRUNED_MARKER_PREFIX in content if _is_summary_stub(content) else not failed
     marker = " " + _skill_pruned_marker(str(skill)) if skill != "?" and keep else ""
-    return f"[skill_view] name={skill}{failed} ({content_len:,} chars)" + marker
-
-
-# Runtime notices that clarify producers persisted as user_response before per-response
-# status existed. Only status-less (legacy) entries are checked; explicit status wins.
-_CLARIFY_NON_RESPONSE_PREFIXES = (
-    "The user did not provide a response",  # tools/clarify_tool.TIMEOUT_RESPONSE
-    "[user did not respond",  # gateway clarify delivery timeout
-    "[clarify prompt could not be delivered",  # gateway UNDELIVERED*
-    "[oneshot mode:",  # the former in-process `hermes -z` runner
-)
-# Matched whole: as a prefix these would also swallow real answers that start the same way.
-_CLARIFY_NON_RESPONSE_TEXTS = (
-    "The user cancelled. Use your best judgement to proceed.",  # classic CLI Ctrl+C
-)
-
-
-# Historical callbacks used repr(question) and repr(list[str]). Quoted fields
-# must close before a suffix counts: user text can contain the suffix itself.
-_CLARIFY_QUOTED_TEXT = r"(?:'[^'\\]*(?:\\.[^'\\]*)*'|\"[^\"\\]*(?:\\.[^\"\\]*)*\")"
-_CLARIFY_HEADLESS_NOTICE = re.compile(
-    r"\[(?:oneshot mode: no user available\. |"
-    rf"single-query mode: no user available to answer {_CLARIFY_QUOTED_TEXT}\. )"
-    r"(?:Make the most reasonable assumption you can and continue\.|"
-    rf"Pick the best (?:option|subset) from \[{_CLARIFY_QUOTED_TEXT}"
-    rf"(?:,\s*{_CLARIFY_QUOTED_TEXT})*\] using your own judgment and continue\.)\]",
-    re.DOTALL,
-)
-
-
-def _is_clarify_non_response(item) -> bool:
-    if not isinstance(item, str):
-        return False
-    text = item.strip()
-    return (text in _CLARIFY_NON_RESPONSE_TEXTS
-            or text.startswith(_CLARIFY_NON_RESPONSE_PREFIXES)
-            or _CLARIFY_HEADLESS_NOTICE.fullmatch(text) is not None)
-
-
-def _filter_legacy_clarify_answers(values):
-    """Remove complete notices, including contiguous comma-normalized fragments."""
-    answers = []
-    index = 0
-    while index < len(values):
-        item = values[index]
-        if isinstance(item, str) and item.strip().startswith((
-            "[oneshot mode: no user available.",
-            "[single-query mode: no user available to answer ",
-        )):
-            text = ""
-            notice_end = None
-            for end in range(index, len(values)):
-                if not isinstance(values[end], str):
-                    break
-                text += ("," if end > index else "") + values[end].strip()
-                if _CLARIFY_HEADLESS_NOTICE.fullmatch(text):
-                    notice_end = end
-                    break
-            if notice_end is not None:
-                index = notice_end + 1
-                continue
-        if not _is_clarify_non_response(item):
-            answers.append(item)
-        index += 1
-    return answers
-
-
-def _sum_clarify(name, args, content, content_len, line_count):
-    response_prefix = "[clarify] user responded: "
-    # Strictly below _PRUNE_MIN_CHARS so the summary survives later prune passes via the
-    # min_prune_chars guard and skips the >=200-char dedup.
-    max_summary_chars = _PRUNE_MIN_CHARS - 1
-    payload = _json_dict(content)
-    responses = payload.get("responses")
-    if not isinstance(responses, list) and "user_response" in payload:
-        # Clarify results written before per-response status was introduced used
-        # the response fields directly on the top-level object.
-        responses = [payload]
-    answers: list = []
-    for entry in responses if isinstance(responses, list) else ():
-        if isinstance(entry, dict) and (
-            entry.get("status") == "answered"
-            or ("status" not in entry and "user_response" in entry)
-        ):
-            value = entry.get("user_response")
-            values = value if isinstance(value, list) else [value]
-            # Pre-status sessions also stored timeout/delivery notices as user_response.
-            # Only those legacy records need the old sentinel check; explicit status wins.
-            # Drop just the notice items so other selections in the same entry survive.
-            if "status" not in entry:
-                # Scan complete envelopes, not the whole list: genuine selections
-                # can surround a notice split by the old multi-select normalizer.
-                values = _filter_legacy_clarify_answers(values)
-            answers.extend(values)
-    answers = [answer for answer in answers if isinstance(answer, str) and answer]
-    if not answers:
-        return "[clarify] asked user a question"
-    # Escape lone UTF-16 surrogates so the message stays UTF-8/SQLite safe.
-    serialized = json.dumps(answers[0] if len(answers) == 1 else answers,
-                            ensure_ascii=False).encode("utf-8", errors="backslashreplace")
-    return elide(response_prefix + serialized.decode("utf-8"), max_summary_chars)
+    display_skill = _display_text(str(skill)) if skill != "?" else skill
+    return f"[skill_view] name={display_skill}{failed} ({content_len:,} chars)" + marker
 
 
 def _sum_skill_manage(name, args, content, content_len, line_count):
@@ -1836,15 +1764,15 @@ def _sum_skill_manage(name, args, content, content_len, line_count):
         for op in ops:
             if not isinstance(op, dict):
                 continue
-            action = _str_arg(op, "action", "?")
-            op_name = _str_arg(op, "name", "?")
+            action = _display_arg(op, "action", "?")
+            op_name = _display_arg(op, "name", "?")
             rendered.append(f"{action} {op_name}")
         summary = f"[skill_manage] {'; '.join(rendered[:3])}"
         if len(ops) > 3:
             summary += f" (+{len(ops) - 3} more)"
     else:
-        action = _str_arg(args, "action", "?")
-        op_name = _str_arg(args, "name", "?")
+        action = _display_arg(args, "action", "?")
+        op_name = _display_arg(args, "name", "?")
         summary = f"[skill_manage] {action} {op_name}"
     return f"{summary}{_result_failure_suffix(content)} ({content_len:,} chars)"
 
@@ -1852,7 +1780,7 @@ def _sum_skill_manage(name, args, content, content_len, line_count):
 def _sum_skills_list(name, args, content, content_len, line_count):
     # `skills_list` takes only `category`, not a top-level `name` — the count
     # from the payload is what identifies the call after compression.
-    category = _str_arg(args, "category")
+    category = _display_arg(args, "category")
     scope = f" category={category}" if category else ""
     payload = _json_dict(content)
     count = payload.get("count")
@@ -1890,7 +1818,7 @@ def _sum_cronjob_manage(name, args, content, content_len, line_count):
     finds nothing to mark. Only this call's own fields decide: ``job`` also carries the job's stored
     state, including an ``error`` left behind by an earlier run.
     """
-    stub = f"[cronjob] {args.get('action', '?')}"
+    stub = f"[cronjob] {_display_arg(args, 'action', '?')}"
     payload = _json_dict(content)
     suffix = _payload_failure_suffix(payload)
     if not suffix:
@@ -1912,7 +1840,7 @@ def _sum_process_manage(name, args, content, content_len, line_count):
     ``error``, so a non-zero exit is invisible to a top-level probe. A process still running
     reports no exit code at all, and that is not a failure.
     """
-    stub = f"[process] {args.get('action', '?')} session={args.get('session_id', '?')}"
+    stub = f"[process] {_display_arg(args, 'action', '?')} session={_display_arg(args, 'session_id', '?')}"
     payload = _json_dict(content)
     suffix = _payload_failure_suffix(payload)
     if not suffix:
@@ -1926,20 +1854,28 @@ def _sum_process_manage(name, args, content, content_len, line_count):
     return stub + suffix
 
 
-def _sum_template(template: str, **defaults):
+def _sum_template(template: str, quoted: dict[str, str] | None = None, **defaults):
     """Summarizer formatting ``template`` from the parsed args (``defaults`` fill missing keys) plus
     ``content_len`` and the result's outcome.
 
     Every mutation routed through here lost its outcome, so a refused read, a rate-limited search, a
     rejected cronjob or a silent ``memory`` write compressed into the same stub as the success it
-    never was, and the post-compaction agent reported the success (#131244).
+    never was, and the post-compaction agent reported the success (#131244). Every string arg is
+    neutralized through :func:`_display_text` first; *quoted* names keys ``template`` wraps in a quote.
     """
+    quoted = quoted or {}
     def summarize(name, args, content, content_len, line_count):
+        safe_args = {k: (_display_text(v, quote=quoted.get(k, "")) if isinstance(v, str) else v) for k, v in args.items()}
         return (
-            template.format_map({**defaults, **args, "content_len": content_len})
+            template.format_map({**defaults, **safe_args, "content_len": content_len})
             + _result_failure_suffix(content)
         )
     return summarize
+
+
+def _sum_vision_analyze(name, args, content, content_len, line_count):
+    question = _display_arg(args, "question", quote="'")
+    return f"[vision_analyze] '{question[:50]}' ({content_len:,} chars)" + _result_failure_suffix(content)
 
 
 # tool_name -> (name, args, content, content_len, line_count) -> one-line summary.
@@ -1953,17 +1889,14 @@ _TOOL_RESULT_SUMMARIZERS = {
         ("browser_navigate", "browser_click", "browser_snapshot", "browser_type", "browser_scroll", "browser_vision"),
         _sum_browser,
     ),
-    "web_search": _sum_template("[web_search] query='{query}' ({content_len:,} chars result)", query="?"),
+    "web_search": _sum_template("[web_search] query='{query}' ({content_len:,} chars result)", quoted={"query": "'"}, query="?"),
     "web_extract": _sum_web_extract,
     "delegate_task": _sum_delegate_task,
     "execute_code": _sum_execute_code,
     "skill_view": _sum_skill_view,
     "skills_list": _sum_skills_list,
     "skill_manage": _sum_skill_manage,
-    "vision_analyze": lambda name, args, content, content_len, line_count: (
-        f"[vision_analyze] '{_str_arg(args, 'question')[:50]}' ({content_len:,} chars)"
-        + _result_failure_suffix(content)
-    ),
+    "vision_analyze": _sum_vision_analyze,
     "memory": _sum_template("[memory] {action} on {target}", action="?", target="?"),
     "todo_list": lambda *a: "[todo] updated task list",
     "clarify": _sum_clarify,
@@ -2003,13 +1936,14 @@ def _summarize_refused_tool_result(tool_name: str, args: dict, content: str) -> 
             outcome += "; the user did NOT consent, do not retry or reach the same outcome another way"
     else:
         return None
-    target = _str_arg(args, "command") or _str_arg(args, "path")
+    target = _display_arg(args, "command", quote="`") or _display_arg(args, "path", quote="`")
     target = f" `{target if len(target) <= 60 else target[:57] + '...'}`" if target else ""
     return f"[{tool_name}]{target} {outcome}"[:_PRUNE_MIN_CHARS - 1]
 
 
 def _summarize_tool_result_unguarded(tool_name: str, tool_args: str, tool_content: str) -> str:
     """Build the summary line (unguarded; see ``_summarize_tool_result``)."""
+    tool_name = _display_text(tool_name)
     args = _json_dict(tool_args)
     content = tool_content or ""
     if (refused := _summarize_refused_tool_result(tool_name, args, content)) is not None:
@@ -2019,7 +1953,7 @@ def _summarize_tool_result_unguarded(tool_name: str, tool_args: str, tool_conten
     summarizer = _TOOL_RESULT_SUMMARIZERS.get(tool_name)
     if summarizer is not None:
         return summarizer(tool_name, args, content, content_len, line_count)
-    first_arg = "".join(f" {k}={str(v)[:40]}" for k, v in list(args.items())[:2])
+    first_arg = "".join(f" {k}={_display_text(str(v)[:40])}" for k, v in list(args.items())[:2])
     return f"[{tool_name}]{first_arg} ({content_len:,} chars result)" + _result_failure_suffix(content)
 
 
@@ -3531,7 +3465,7 @@ Recovered from a deterministic fallback because the LLM context summarizer was u
 - The summary may be incomplete; prefer verifying current files, git state, processes, and test results instead of assuming omitted details.
 
 ## Completed Actions
-{chr(10).join(completed) if completed else "None recoverable from compacted turns."}
+{chr(10).join(_display_text(item) for item in completed) if completed else "None recoverable from compacted turns."}
 
 ## Active State
 Unknown from deterministic fallback. Inspect current repository/session state if needed.
@@ -3992,12 +3926,12 @@ Use this exact structure:
 
 {_template_sections}"""
 
-        # Focus guidance goes last so it takes precedence.
+        # Focus guidance goes last so it takes precedence. The topic is untrusted and is neutralised before both quoted interpolations below so it cannot escape its wrapper (F1433).
         if focus_topic:
             prompt += f"""
 
-FOCUS TOPIC: "{focus_topic}"
-This compaction should PRIORITISE preserving all information related to the focus topic above. For content related to "{focus_topic}", include full detail — exact values, file paths, command outputs, error messages, and decisions. For content NOT related to the focus topic, summarise more aggressively (brief one-liners or omit if truly irrelevant). The focus topic sections should receive roughly 60-70% of the summary token budget. Even for the focus topic, NEVER preserve API keys, tokens, passwords, or credentials — use [REDACTED]."""
+FOCUS TOPIC: "{_quote_safe_focus_topic(focus_topic)}"
+This compaction should PRIORITISE preserving all information related to the focus topic above. For content related to "{_quote_safe_focus_topic(focus_topic)}", include full detail — exact values, file paths, command outputs, error messages, and decisions. For content NOT related to the focus topic, summarise more aggressively (brief one-liners or omit if truly irrelevant). The focus topic sections should receive roughly 60-70% of the summary token budget. Even for the focus topic, NEVER preserve API keys, tokens, passwords, or credentials — use [REDACTED]."""
         return prompt
 
     @staticmethod
