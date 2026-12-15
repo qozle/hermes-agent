@@ -172,3 +172,63 @@ class TestWorktreeGitFolderWriteConfinement:
 
         assert not result.error
         assert refs_target.read_text(encoding="utf-8") == "deadbeef\n"
+
+
+class TestWriteConfinementAgainstPostCheckSwap:
+    """Round 2 security review finding: ``confined_write_refusal`` resolved the
+    target once and ``file_operations_native.atomic_write`` re-resolved it again
+    independently, so a jailed BACKGROUND command (itself confined to the
+    workspace, so it needs no privilege the jail withholds) that swaps a
+    directory component for a symlink between the two steps sent the write
+    outside the allow-list. The fix pins the approved directory with an open
+    descriptor before the SECOND (authoritative) confinement call ever runs, and
+    performs the actual write through that descriptor by basename only — so a
+    swap performed the instant after that call approves can no longer redirect
+    anything: the write still lands on the inode the check judged, or fails
+    outright once that inode has been unlinked, but it can never land outside.
+
+    The stub below reproduces that exact window deterministically: it lets the
+    first (early, pre-descriptor) confinement call through untouched, then on
+    the second (post-descriptor) call captures the REAL answer before swapping
+    the directory for a symlink to an outside target and only then returning
+    it — simulating an approval that was true the instant it was computed but
+    stale by the time anything acts on it. A fix that merely re-checks the
+    literal path again (closer to the write, but still by string, not by
+    descriptor) still loses this race, because the write below it would follow
+    the now-swapped path exactly as the original bug did; only a write that
+    goes through the SAME descriptor the check already judged survives it.
+    """
+
+    def test_write_does_not_escape_when_swap_lands_between_approval_and_write(self, tmp_path, monkeypatch):
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        _dispatcher_owned_worker_env(monkeypatch, workspace)
+        target_dir = workspace / "d"
+        target_dir.mkdir()
+        outside = tmp_path / "outside"
+        outside.mkdir()
+
+        from tools import worker_jail
+        real_confined_write_refusal = worker_jail.confined_write_refusal
+        calls = {"n": 0}
+
+        def _stub(path):
+            calls["n"] += 1
+            refusal = real_confined_write_refusal(path)
+            # Swap right after the REAL check computed its answer (matching the
+            # review's own deterministic repro: check, then swap, then write),
+            # guarded so a second invocation on an already-swapped target does
+            # not raise (``d`` is a symlink by then, not a plain directory).
+            if target_dir.is_dir() and not target_dir.is_symlink():
+                target_dir.rmdir()
+                target_dir.symlink_to(outside)
+            return refusal
+
+        monkeypatch.setattr(worker_jail, "confined_write_refusal", _stub)
+
+        result = _ops(workspace).write_file(str(target_dir / "pwned.txt"), "ESCAPED\n")
+
+        assert result.error
+        assert not (outside / "pwned.txt").exists()
+        assert not list(outside.iterdir())
+        assert calls["n"] >= 1

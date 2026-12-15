@@ -14,7 +14,7 @@ import hashlib
 import os
 import secrets
 import stat
-from typing import Optional
+from typing import Callable, Optional
 
 _UTF8_BOM = b"\xef\xbb\xbf"
 
@@ -50,7 +50,7 @@ def probe(path: str, want_text: bool) -> Optional[tuple[bool, Optional[bytes]]]:
     return data.startswith(_UTF8_BOM), data
 
 
-def atomic_write(path: str, data: bytes) -> Optional[str]:
+def atomic_write(path: str, data: bytes, *, confine: Optional[Callable[[str], Optional[str]]] = None) -> Optional[str]:
     """Replace ``path`` with ``data`` atomically; None on success, else an error message.
 
     Same contract as the shell script: a symlink target is written through (the link survives),
@@ -60,34 +60,101 @@ def atomic_write(path: str, data: bytes) -> Optional[str]:
 
     The temp holds its final mode before the first byte lands: an existing target's temp is created
     0o600 and ``fchmod``-ed to the target's mode, so a private file's new contents are never readable
-    through a wider temp (the shell script's ``mktemp`` 0600 temp gave the same guarantee)."""
+    through a wider temp (the shell script's ``mktemp`` 0600 temp gave the same guarantee).
+
+    *confine*, when given (a dispatcher-owned worker's confinement gate — see
+    ``tools.worker_jail.confined_write_refusal``), closes a check-then-write race a caller-side
+    pre-check cannot: the TARGET DIRECTORY is opened ONCE as a descriptor (``pfd``) before *confine*
+    ever runs, *confine* is called with THAT descriptor's own canonical path (read back from
+    ``/proc/self/fd``, never the literal *path* argument, which may already be stale), and every
+    remaining filesystem call (the mode stat, the temp file's creation, the rename, the cleanup
+    unlink) addresses ``pfd`` by basename only (``dir_fd=``) — never by re-joining a path string.
+    A directory component swapped for a symlink by a concurrent process AFTER ``pfd`` is opened
+    therefore cannot redirect any of this: the kernel resolves every ``dir_fd``-relative call
+    against the pinned inode regardless of what the path namespace now says, so the write either
+    still lands in the directory *confine* actually judged, or fails outright (ENOENT, once that
+    directory itself has been unlinked) — never on some other path. With *confine* omitted (the
+    non-worker default) this performs the identical plain-path implementation as before this
+    parameter existed."""
+    if confine is None:
+        target = os.path.realpath(path) if os.path.islink(path) else path
+        parent = os.path.dirname(target) or "."
+        try:
+            os.makedirs(parent, exist_ok=True)
+            try:
+                mode: Optional[int] = stat.S_IMODE(os.stat(target).st_mode)
+            except FileNotFoundError:
+                mode = None
+            tmp = os.path.join(parent, f".hermes-tmp.{secrets.token_hex(6)}")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0),
+                         0o666 if mode is None else 0o600)
+        except OSError as e:
+            return f"{e.strerror or e}: {e.filename or target}"
+        try:
+            if mode is not None:
+                try:
+                    os.fchmod(fd, mode)  # before any content: the bytes never sit in a wider file
+                except OSError:
+                    pass  # best effort, as in the shell script (the temp then stays 0o600)
+            with open(fd, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, target)
+        except OSError as e:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            return f"{e.strerror or e}: {e.filename or target}"
+        return None
+    return _confined_atomic_write(path, data, confine)
+
+
+def _confined_atomic_write(path: str, data: bytes, confine: Callable[[str], Optional[str]]) -> Optional[str]:
+    """``atomic_write``'s *confine* branch (see its docstring): pin the parent directory with a
+    descriptor before *confine* ever runs, then do everything else against that descriptor."""
     target = os.path.realpath(path) if os.path.islink(path) else path
     parent = os.path.dirname(target) or "."
+    basename = os.path.basename(target)
     try:
         os.makedirs(parent, exist_ok=True)
-        try:
-            mode: Optional[int] = stat.S_IMODE(os.stat(target).st_mode)
-        except FileNotFoundError:
-            mode = None
-        tmp = os.path.join(parent, f".hermes-tmp.{secrets.token_hex(6)}")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0),
-                     0o666 if mode is None else 0o600)
     except OSError as e:
         return f"{e.strerror or e}: {e.filename or target}"
     try:
-        if mode is not None:
-            try:
-                os.fchmod(fd, mode)  # before any content: the bytes never sit in a wider file
-            except OSError:
-                pass  # best effort, as in the shell script (the temp then stays 0o600)
-        with open(fd, "wb") as fh:
-            fh.write(data)
-        os.replace(tmp, target)
+        pfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
     except OSError as e:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
         return f"{e.strerror or e}: {e.filename or target}"
-    return None
+    try:
+        try:
+            pinned_parent = os.readlink(f"/proc/self/fd/{pfd}")
+        except OSError:
+            pinned_parent = parent
+        refusal = confine(os.path.join(pinned_parent, basename))
+        if refusal:
+            return refusal
+        try:
+            mode: Optional[int] = stat.S_IMODE(os.stat(basename, dir_fd=pfd).st_mode)
+        except FileNotFoundError:
+            mode = None
+        tmp = f".hermes-tmp.{secrets.token_hex(6)}"
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0),
+                         0o666 if mode is None else 0o600, dir_fd=pfd)
+        except OSError as e:
+            return f"{e.strerror or e}: {e.filename or target}"
+        try:
+            if mode is not None:
+                try:
+                    os.fchmod(fd, mode)  # before any content: the bytes never sit in a wider file
+                except OSError:
+                    pass  # best effort, as in the shell script (the temp then stays 0o600)
+            with open(fd, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, basename, src_dir_fd=pfd, dst_dir_fd=pfd)
+        except OSError as e:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp, dir_fd=pfd)
+            return f"{e.strerror or e}: {e.filename or target}"
+        return None
+    finally:
+        os.close(pfd)
 
 
 def sha256_of(path: str) -> Optional[str]:

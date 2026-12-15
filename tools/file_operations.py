@@ -591,14 +591,30 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         A non-local backend (docker/ssh/modal/...) is a different filesystem than
         the worker process's own host, same as a jailed command's subprocess spawn
         never runs there either — unaffected, by construction.
+
+        This early call is a cheap, friendly-error gate (and the ONLY gate the shell
+        write path gets); it is NOT where the confinement actually holds for the
+        native path. ``confined_write_refusal`` resolves *path* once, here, and the
+        real write below resolves it again independently — a directory component
+        swapped between the two is a check-then-write race (round 2 security
+        finding), so the native branch is handed the SAME function as a *confine*
+        callback: ``file_operations_native.atomic_write`` pins the target directory
+        with a descriptor before calling it again and performs the actual write
+        through that descriptor only (see its docstring), so this second,
+        authoritative check can never go stale between approving and the bytes
+        landing. Passed only under the identical ``_lsp_local_only()`` gate as the
+        early check, so a non-local backend's write stays unaffected either way.
         """
+        confine = None
         if self._lsp_local_only():
             from tools.worker_jail import confined_write_refusal
             refusal = confined_write_refusal(self._native_path(path))
             if refusal:
                 return ExecuteResult(stdout=refusal, exit_code=1)
+            confine = confined_write_refusal
         if self._native_read_enabled():
-            error = _native_io.atomic_write(self._native_path(path), content.encode("utf-8", "surrogateescape"))
+            error = _native_io.atomic_write(self._native_path(path), content.encode("utf-8", "surrogateescape"),
+                                             confine=confine)
             return ExecuteResult(stdout=error or "", exit_code=1 if error else 0)
         q_path = self._escape_shell_arg(path)
         q_parent = self._escape_shell_arg(os.path.dirname(path) or ".")
