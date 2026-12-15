@@ -52,3 +52,25 @@ def test_mirror_plain_body_passes_through_unmodified_in_content():
 
     assert text.startswith("[Cron delivery: Morning Brief]")
     assert "Market movers today" in text
+
+
+def test_mirror_keeps_a_body_over_8000_chars_whole():
+    """Round 2 finding: ``fence_with_fresh_token``'s own default cap (``DEFAULT_MAX_CHARS`` =
+    8,000) must never apply to the mirror. Before this PR the mirror had no cap at all; calling
+    the shared helper with no explicit ``max_chars`` silently truncated every delivery over 8,000
+    characters and dropped its last line -- the person still received the whole report, but the
+    agent in that chat could no longer answer a follow-up about its end. A body comfortably over
+    the default cap must still have its last line, unmistakable and unique, inside the fence."""
+    from cron.scheduler_delivery import _cron_mirror_message
+
+    last_line = "UNIQUE_TAIL_MARKER_the_last_line_of_the_report"
+    long_body = ("filler line\n" * 2000) + last_line
+    assert len(long_body) > 8000
+
+    text = _cron_mirror_message({"id": "j1", "name": "Long Report"}, long_body)
+
+    assert "not shown]" not in text, "the body was truncated despite having no cap"
+    open_at = text.index("BEGIN CRON DELIVERY")
+    close_at = text.index("END CRON DELIVERY")
+    tail_at = text.index(last_line)
+    assert open_at < tail_at < close_at, "the last line must stay inside the fence"

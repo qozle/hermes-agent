@@ -29,6 +29,12 @@ def build_mirror_message(display_name: str, text: str) -> str:
     line, since that redaction only ``.strip()``s the stored name.
     """
     safe_name = neutralize_inline(display_name, _MIRROR_NAME_MAX_CHARS)
-    fenced, token = fence_with_fresh_token(text, label=_MIRROR_LABEL, note=_MIRROR_BODY_NOTE)
+    # No cap on the body: the mirror's job is to give the agent in that chat the SAME delivery
+    # the person received (the docstring above), and before this module existed the mirror had
+    # no cap at all. Passing max_chars=len(text) keeps fence_with_fresh_token's forgery-stripping
+    # and delimiter logic while never truncating -- an explicit max_chars rather than relying on
+    # DEFAULT_MAX_CHARS, which would silently cut a long delivery to 8,000 characters.
+    fenced, token = fence_with_fresh_token(
+        text, label=_MIRROR_LABEL, note=_MIRROR_BODY_NOTE, max_chars=len(text))
     footer = fence_instruction_footer(token)
     return f"[Cron delivery: {safe_name}]\n\n{fenced}\n\n{footer}"
