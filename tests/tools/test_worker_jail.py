@@ -1420,8 +1420,10 @@ class TestLiveJailProbe:
         be as isolated as every other jailed command, exactly like the sibling test just
         above -- even though its daemon-ensure half-step keeps sharing the host PID
         namespace on purpose (see tools/browser_use_cli.py's _browser_exec_argvs and
-        tools/worker_jail.py's _base_args docstrings), because that half-step never runs
-        the model's own code, only a fixed, harmless string.
+        tools/worker_jail.py's _base_args docstrings): that half-step's own stdin code is
+        a fixed, harmless string, and (round 2) its own cwd/BH_AGENT_WORKSPACE are pinned
+        away from anything the model can write -- see the sibling probe just below for
+        that half of the contract.
 
         Proof mirrors the sibling test above, but drives the probe through
         ``tools.browser_use_cli._browser_exec_argvs``'s SECOND element (*exec_argv* --

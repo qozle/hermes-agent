@@ -614,17 +614,21 @@ def _kill_cli_process_group(proc) -> None:
         os.killpg(proc.pid, signal.SIGKILL)  # windows-footgun: ok — POSIX only, the nt branch returned above
 
 
-def _run_cli_killing_process_group(cmd, code, env, timeout):
+def _run_cli_killing_process_group(cmd, code, env, timeout, cwd=None):
     """Run the CLI in its own process group and kill the whole group on timeout.
 
     ``subprocess.run`` only kills the direct child on ``TimeoutExpired``; a grandchild that
     inherited the stdout/stderr pipes (browser_harness daemon / Chrome helper) is orphaned
     still holding them, and on Windows ``run()``'s unbounded post-kill ``communicate()`` then
     blocks on pipe EOF forever — so the tool call, plus its activity heartbeat, wedges (#106244).
+
+    ``cwd`` (default None: inherit) lets the daemon-ensure half-step (``browser_exec``'s
+    ``dispatch()``) pin its subprocess to a fixed, non-model-writable directory instead of
+    whatever this process's own cwd happens to be — see ``_ensure_step_sentinel_dir``.
     """
     proc = subprocess.Popen(
         cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, encoding="utf-8", errors="replace", env=env, **_group_popen_kwargs(),
+        text=True, encoding="utf-8", errors="replace", env=env, cwd=cwd, **_group_popen_kwargs(),
     )
     try:
         stdout, stderr = proc.communicate(input=code, timeout=timeout)
@@ -824,6 +828,85 @@ def _browser_exec_extra_writable(env: dict, workspace: Optional[str]) -> list[st
 _ENSURE_DAEMON_CODE = "pass\n"
 
 
+def _ensure_step_sentinel_dir() -> str:
+    """Fixed, always-empty directory the daemon-ensure half-step uses as its own cwd AND
+    ``BH_AGENT_WORKSPACE`` (``_ensure_step_env_and_cwd``), instead of this call's real,
+    model-writable workspace and whatever cwd this process happens to have inherited.
+
+    Never named in any call's ``extra_writable`` list, so ``worker_jail``'s root
+    ``--ro-bind`` leaves it read-only inside the jail, same as everywhere else outside the
+    allow-list — and nothing the model wrote anywhere else can ever appear inside it, since
+    it is never the same directory as the real workspace.
+
+    This closes the two import-time reads the daemon-ensure half-step otherwise does
+    against the REAL workspace while still sharing the host PID namespace (round 2 finding:
+    ``_base_args``'s ``pid_namespace=False`` exception) — both triggered merely by
+    ``python -m``/``-c``-importing ``browser_harness.run``, before any of the model's own
+    `code` runs:
+
+    * ``browser_harness.helpers`` execs ``<BH_AGENT_WORKSPACE>/agent_helpers.py``
+      unconditionally at import (``_load_agent_helpers()``'s own module-level call) — a file
+      the model can write, and the ``browser_exec`` tool schema itself tells it is "auto-
+      imported into every call".
+    * ``browser_harness.helpers`` and ``admin.py`` each ``setdefault`` every line of
+      ``<BH_AGENT_WORKSPACE>/.env`` into this process's ``os.environ`` at import
+      (``_load_env()``), which ``ensure_daemon()`` then hands wholesale (``{**os.environ,
+      ...}``) to the real, long-running daemon it spawns.
+
+    A model-written ``<cwd>/json.py`` shadows a stdlib import the same way (``-m``/``-c``
+    without ``-P`` prepend the inherited cwd to ``sys.path``) — closed by pinning cwd here
+    too, and by ``_browser_exec_argvs`` adding ``-P`` to this step's own argv as a second,
+    independent layer (so the shadow is blocked even if a future caller forgot to pass this
+    cwd through).
+
+    Not reachable from ``daemon.py`` (the long-running browser daemon ``ensure_daemon()``
+    spawns with this same, sentinel-pointing ``os.environ``): it imports only ``paths``, and
+    its own ``_load_env()`` reading the sentinel's (empty) ``.env`` instead of the real
+    workspace's is no loss — that file is exactly as model-writable as ``BH_AGENT_WORKSPACE/
+    agent_helpers.py`` and was never something the daemon should trust either. Nothing else
+    the daemon needs (sockets, logs, pid file) comes from ``BH_AGENT_WORKSPACE``.
+    """
+    d = Path(get_hermes_home()) / "cache" / "browser-use" / "ensure-step-sentinel"
+    d.mkdir(parents=True, exist_ok=True)
+    return str(d)
+
+
+def _ensure_step_env_and_cwd(env: dict) -> tuple[dict, str]:
+    """``(env, cwd)`` for the daemon-ensure half-step's own subprocess call
+    (``_run_cli_killing_process_group``): ``BH_AGENT_WORKSPACE`` repointed at
+    ``_ensure_step_sentinel_dir()``, same value used for ``cwd``. Every other env key
+    (``BH_RUNTIME_DIR``, ``BH_TMP_DIR``, the harness home, ...) is untouched — the daemon
+    ``ensure_daemon()`` spawns still needs them, and none of them is a path the model can
+    write code into that anything here imports."""
+    sentinel = _ensure_step_sentinel_dir()
+    return {**env, "BH_AGENT_WORKSPACE": sentinel}, sentinel
+
+
+def _browser_exec_dispatch_code(ensure_argv: list[str], exec_argv: list[str], code: str,
+                                env: dict, timeout: float) -> subprocess.CompletedProcess:
+    """Run the model's `code` the way ``browser_exec`` must: not jailed (``ensure_argv ==
+    exec_argv``), one call as before this split existed; jailed, the daemon-ensure
+    half-step first (on code we control, ``_ENSURE_DAEMON_CODE``, sharing the host PID
+    namespace, with its own env/cwd pinned away from anything the model can write --
+    ``_ensure_step_env_and_cwd``/``_ensure_step_sentinel_dir``), and only once THAT
+    succeeds does the model's own `code` run, through *exec_argv*'s own isolated
+    namespace, with ``BH_REQUIRE_EXISTING_DAEMON=1`` so the harness takes the
+    ``require_existing_daemon()`` path (ping + CDP health check only) instead of
+    ``ensure_daemon()`` (which spawns and publishes a pid that would be meaningless from
+    inside that namespace). Returns whichever step's ``CompletedProcess`` is the last one
+    run -- a failed ensure short-circuits, the model's own `code` never runs.
+    """
+    if ensure_argv == exec_argv:
+        return _run_cli_killing_process_group(exec_argv, code, env, timeout)  # not jailed: one call, as before
+    ensure_env, ensure_cwd = _ensure_step_env_and_cwd(env)
+    ensured = _run_cli_killing_process_group(
+        ensure_argv, _ENSURE_DAEMON_CODE, ensure_env, timeout, cwd=ensure_cwd)
+    if ensured.returncode != 0:
+        return ensured
+    run_env = {**env, "BH_REQUIRE_EXISTING_DAEMON": "1"}
+    return _run_cli_killing_process_group(exec_argv, code, run_env, timeout)
+
+
 def _browser_exec_argvs(cmd: list[str], extra_writable: list[str]) -> tuple[list[str], list[str]]:
     """``(ensure_argv, exec_argv)`` for one browser_exec call.
 
@@ -833,7 +916,7 @@ def _browser_exec_argvs(cmd: list[str], extra_writable: list[str]) -> tuple[list
     listing inside it reaches only its own command's descendants, never the gateway or any
     other process of the account (the 2026-12-15 06:28 outage this closes).
 
-    *ensure_argv* is the one exception, and only ever runs ``_ENSURE_DAEMON_CODE``: the
+    *ensure_argv* is the one exception: it keeps sharing the host PID namespace because the
     harness self-daemonizes on its first call and PUBLISHES ITS DAEMON'S OWN PID to a file
     (``harness_pid_file``) so a LATER, separate browser_exec call can find and own/stop it
     (``_own_harness_daemon``, ``stop_harness_daemons``). Under a PID namespace that publish
@@ -848,14 +931,29 @@ def _browser_exec_argvs(cmd: list[str], extra_writable: list[str]) -> tuple[list
     health check, no process spawn, no pid file write, so it is unaffected by running inside
     a fresh PID namespace.
 
+    *ensure_argv* does NOT skip importing the model's own files the way its stdin code
+    (``_ENSURE_DAEMON_CODE``, a fixed harmless string) might suggest: ``python -m``/``-c``-
+    importing ``browser_harness.run`` unconditionally execs ``<BH_AGENT_WORKSPACE>/
+    agent_helpers.py`` and reads its `.env`, both model-writable (round 2 finding). That is
+    why this step's own argv additionally carries ``-P`` (``PYTHONSAFEPATH`` — stop this
+    interpreter from prepending the inherited, possibly model-writable cwd to ``sys.path``),
+    and why ``browser_exec``'s ``dispatch()`` pins this call's env/cwd with
+    ``_ensure_step_env_and_cwd`` instead of this call's real workspace/inherited cwd — see
+    that function and ``_ensure_step_sentinel_dir`` for the full accounting. ``-P`` is added
+    only when jailing is actually in effect (below), so the argv stays byte-for-byte
+    unchanged outside a dispatcher-owned worker (next paragraph).
+
     Equal (the same list, in fact) when jailing is not in effect (no dispatcher worker, or
     the sandbox switched off): the caller skips the daemon-ensure half-step entirely then
     and runs *exec_argv* alone, exactly as before this split existed. Raises
     :class:`tools.worker_jail.WorkerJailUnavailable` the same way
     ``wrap_worker_subprocess_argv`` does.
     """
-    from tools.worker_jail import wrap_worker_subprocess_argv
-    ensure_argv = wrap_worker_subprocess_argv(cmd, extra_writable=extra_writable, pid_namespace=False)
+    from tools.worker_jail import jail_required, wrap_worker_subprocess_argv
+    ensure_cmd = cmd
+    if jail_required():
+        ensure_cmd = [cmd[0], "-P", *cmd[1:]]
+    ensure_argv = wrap_worker_subprocess_argv(ensure_cmd, extra_writable=extra_writable, pid_namespace=False)
     exec_argv = wrap_worker_subprocess_argv(cmd, extra_writable=extra_writable)
     return ensure_argv, exec_argv
 
@@ -924,9 +1022,9 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
     # (browser-harness reads it on stdin and exec()s it) — the same arbitrary-code-
     # execution surface tools/worker_jail.py already wraps for the terminal tool and
     # execute_code's kernel. It gets the SAME default, isolated PID namespace those get:
-    # see _browser_exec_argvs for the one call (the daemon-ensure half-step, which
-    # never runs the model's own code) that still keeps a shared-namespace exception,
-    # and why.
+    # see _browser_exec_argvs for the one call (the daemon-ensure half-step) that still
+    # keeps a shared-namespace exception, why, and how its own env/cwd are pinned away
+    # from anything the model can write (_ensure_step_env_and_cwd, below).
     from tools.worker_jail import WorkerJailUnavailable, worker_subprocess_scope_env
     try:
         ensure_argv, exec_argv = _browser_exec_argvs(cmd, _browser_exec_extra_writable(env, workspace))
@@ -953,21 +1051,7 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
         from agent.periodic_scheduler import schedule
         owning = schedule(lambda: _own_harness_daemon_until_owned(env), _OWN_DURING_CALL_S)
         try:
-            if ensure_argv != exec_argv:
-                # Jailed: ensure the daemon first, on code we control
-                # (_ENSURE_DAEMON_CODE), sharing the host PID namespace. Only once
-                # that succeeds does the model's own `code` run, through exec_argv's
-                # own isolated namespace, with BH_REQUIRE_EXISTING_DAEMON=1 so the
-                # harness takes the require_existing_daemon() path (ping + CDP health
-                # check only) instead of ensure_daemon() (which spawns and publishes
-                # a pid that would be meaningless from inside that namespace).
-                ensured = _run_cli_killing_process_group(ensure_argv, _ENSURE_DAEMON_CODE, env, timeout)
-                if ensured.returncode != 0:
-                    return {"proc": ensured}
-                run_env = {**env, "BH_REQUIRE_EXISTING_DAEMON": "1"}
-            else:
-                run_env = env  # not jailed (no dispatcher worker, or sandbox off): one call, as before.
-            return {"proc": _run_cli_killing_process_group(exec_argv, code, run_env, timeout)}
+            return {"proc": _browser_exec_dispatch_code(ensure_argv, exec_argv, code, env, timeout)}
         except subprocess.TimeoutExpired:
             return {"error_result": tool_error(
                 f"browser-use exec timed out after {timeout}s. The daemon may still be working; retry "

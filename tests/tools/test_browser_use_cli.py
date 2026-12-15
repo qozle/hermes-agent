@@ -270,6 +270,94 @@ class TestBrowserExecJailedSpawn:
         assert "error" in result
         assert "sandbox is required but unavailable" in result["error"]
 
+    # --- round 2 item 2: nothing pinned browser_exec's own ensure/exec routing ---
+
+    @requires_real_bwrap
+    def test_browser_exec_sends_model_code_only_through_pid_namespaced_exec_argv(
+            self, monkeypatch, _fake_supervisor_registry):
+        """The new live jail probe (test_worker_jail.py) drives ``_browser_exec_argvs``
+        directly; nothing pinned that ``browser_exec`` itself actually ROUTES the
+        model's own `code` through *exec_argv* rather than *ensure_argv*. A mutant that
+        swapped the dispatch call site to send `code` through ``ensure_argv`` left every
+        other browser/jail test green (676 passed) -- this test must go red on it.
+
+        Drives the real jailed routing end to end (``_browser_exec_argvs``'s real
+        ``wrap_worker_subprocess_argv``, not a stub, so a real ``--unshare-pid`` literally
+        has to appear), recording every ``_run_cli_killing_process_group`` call instead of
+        actually spawning browser-harness or a browser.
+        """
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_browser_route_probe")
+        monkeypatch.delenv("HERMES_KANBAN_NO_SANDBOX", raising=False)
+        monkeypatch.setattr(wj, "_sandbox_switch_enabled", lambda: True)
+        monkeypatch.setattr("hermes_cli.config_effective.load_user_config_effective", lambda: {"browser": {}})
+        monkeypatch.setattr("tools.browser_session_cdp.resolve_cdp_override", lambda url: url)
+        wj.reset_probe_cache()
+        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [sys.executable, "-m", "browser_harness.run"])
+
+        calls = []
+
+        def fake_run(cmd, code, env, timeout, cwd=None):
+            calls.append({"argv": list(cmd), "code": code, "env": dict(env), "cwd": cwd})
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+        monkeypatch.setattr(bu_cli, "_run_cli_killing_process_group", fake_run)
+        try:
+            result = json.loads(bu_cli.browser_exec("print('hi')", task_id="t_browser_route_probe"))
+        finally:
+            wj.reset_probe_cache()
+
+        assert result["success"] is True, result
+        # Two calls: the daemon-ensure half-step (no --unshare-pid, the fixed
+        # _ENSURE_DAEMON_CODE string), then the model's own code.
+        assert len(calls) == 2, calls
+        ensure_call, code_call = calls
+        assert "--unshare-pid" not in ensure_call["argv"], ensure_call
+        assert ensure_call["code"] == bu_cli._ENSURE_DAEMON_CODE, ensure_call
+        assert "--unshare-pid" in code_call["argv"], code_call
+        assert code_call["code"] == "print('hi')", code_call
+        assert code_call["env"].get("BH_REQUIRE_EXISTING_DAEMON") == "1", code_call
+        # Round 2: the ensure call's own cwd and BH_AGENT_WORKSPACE must be pinned away
+        # from this call's real (model-writable) workspace -- never the same value the
+        # model's own code call gets for BH_AGENT_WORKSPACE (that one must stay the real
+        # workspace: screenshots/recordings live there). A caller that stopped routing
+        # the ensure call through _ensure_step_env_and_cwd (reverting to the shared
+        # ``env`` dict with no cwd override) leaves these equal -- this must go red then.
+        assert ensure_call["cwd"] is not None, ensure_call
+        assert ensure_call["env"].get("BH_AGENT_WORKSPACE") != code_call["env"].get("BH_AGENT_WORKSPACE"), (
+            ensure_call, code_call)
+        assert ensure_call["cwd"] == ensure_call["env"].get("BH_AGENT_WORKSPACE"), ensure_call
+
+    @requires_real_bwrap
+    def test_browser_exec_never_sends_model_code_when_ensure_fails(
+            self, monkeypatch, _fake_supervisor_registry):
+        """A failed daemon-ensure half-step must short-circuit -- never fall through to
+        running the model's own code (which would otherwise run ensure_daemon() a second
+        time, inside exec_argv's own isolated namespace, publishing a namespace-local pid
+        meaningless to any later call trying to find the real daemon by it)."""
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_browser_route_probe2")
+        monkeypatch.delenv("HERMES_KANBAN_NO_SANDBOX", raising=False)
+        monkeypatch.setattr(wj, "_sandbox_switch_enabled", lambda: True)
+        monkeypatch.setattr("hermes_cli.config_effective.load_user_config_effective", lambda: {"browser": {}})
+        monkeypatch.setattr("tools.browser_session_cdp.resolve_cdp_override", lambda url: url)
+        wj.reset_probe_cache()
+        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [sys.executable, "-m", "browser_harness.run"])
+
+        calls = []
+
+        def fake_run(cmd, code, env, timeout, cwd=None):
+            calls.append({"argv": list(cmd), "code": code})
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="ensure failed")
+
+        monkeypatch.setattr(bu_cli, "_run_cli_killing_process_group", fake_run)
+        try:
+            result = json.loads(bu_cli.browser_exec("print('hi')", task_id="t_browser_route_probe2"))
+        finally:
+            wj.reset_probe_cache()
+
+        assert result["success"] is False, result
+        assert len(calls) == 1, calls  # the model's own code call never happened
+        assert calls[0]["code"] == bu_cli._ENSURE_DAEMON_CODE, calls
+
 
 class TestBackendSwapRetargetsDaemons:
     def test_browser_swap_restarts_every_daemon_on_the_new_endpoint(self, tmp_path, monkeypatch):

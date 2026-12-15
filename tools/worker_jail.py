@@ -52,8 +52,9 @@ jailed ``ps`` sees only its own command's descendants); the one jail that still
 asks for ``pid_namespace=False`` — a browser-harness daemon-ensure half-step,
 ``tools/browser_use_cli.py``'s ``_browser_exec_argvs``, needed only so its
 self-daemonizing process can publish a pid the unjailed host side can later
-find — never evaluates arbitrary code, so this residual has no code path left
-to reach it there)
+find — pins its own cwd and ``BH_AGENT_WORKSPACE`` away from anything the
+model can write (``_ensure_step_sentinel_dir``), so this residual has no
+code path left to reach it there)
 — the case the other two sources both miss: a display started with an
 explicit, non-default ``-auth <file>`` whose cookie sits at neither the
 env-named path nor any Bot Desktop location (see ``_x11_authority_binds`` and
@@ -686,12 +687,19 @@ def _base_args(*, pid_namespace: bool = True) -> list[str]:
     lands on pid 2 inside the new namespace -- measured directly), a small
     number meaningless (or worse, misleading: it could name an unrelated real
     process) from the unjailed host-side Python that later tries to signal it
-    by that pid. That one call -- which never evaluates the model's own code,
-    only a fixed, harmless string (``_ENSURE_DAEMON_CODE``) -- therefore keeps
-    sharing the host PID namespace: the one documented exception, not a reason
-    to drop the namespace for the call that actually runs the model's `code`
-    (``_browser_exec_argvs``'s *exec_argv*, the default, isolated namespace
-    like every other jailed command).
+    by that pid. That one call therefore keeps sharing the host PID namespace:
+    the one documented exception, not a reason to drop the namespace for the
+    call that actually runs the model's `code` (``_browser_exec_argvs``'s
+    *exec_argv*, the default, isolated namespace like every other jailed
+    command). Sharing the namespace is not the same as trusting the model's
+    own files: this one call's stdin code is a fixed, harmless string
+    (``_ENSURE_DAEMON_CODE``), but merely importing ``browser_harness.run``
+    would otherwise still exec a model-writable ``agent_helpers.py`` and read
+    a model-writable ``.env`` from the real task workspace (round 2 finding) —
+    closed by pinning this call's own cwd and ``BH_AGENT_WORKSPACE`` at a
+    fixed sentinel directory (``tools/browser_use_cli.py``'s
+    ``_ensure_step_sentinel_dir``/``_ensure_step_env_and_cwd``) plus ``-P`` on
+    its own argv, never the real workspace or this process's inherited cwd.
     """
     uid = os.getuid()
     args = [
