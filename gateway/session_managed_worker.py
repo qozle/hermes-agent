@@ -5,6 +5,7 @@ from collections import deque
 from dataclasses import asdict, replace
 from functools import partial
 import json
+import logging
 import os
 import queue
 import threading
@@ -17,6 +18,8 @@ import time
 from agent.managed_worker import accept_result, encode_frame, read_frame
 from gateway.session_worker_reservation import owner_worker_subject, reserve_admission_worker
 from hermes_state_runtime import RuntimeStoreError
+
+logger = logging.getLogger(__name__)
 
 # The interpreter only imports psutil before it introduces itself; a child silent this long
 # is wedged (loader/stdio stall), not slow.
@@ -80,10 +83,12 @@ def _bootstrap(authority, ref, row, policy, scope, text=None):
     config = _worker_config(authority, policy)
     hydrated = replace(policy, config_json=json.dumps(config), request_json=json.dumps(request),
                        terminal_json=json.dumps(terminal), credential_ref=None, config_secret_ref=None)
+    from tools.worker_jail import gateway_worker_scope_owner_token
     return {'version': 1, 'home': authority.profile_id, 'scope': scope,
             'policy': asdict(hydrated), 'api_key': route_launch_key(authority, policy, config),
             'text': row['payload']['text'] if text is None else text, 'route': live.route,
             **({'attachments_v1': row['payload']['attachments_v1']} if 'attachments_v1' in row['payload'] else {}),
+            'gateway_worker_scope_owner': gateway_worker_scope_owner_token(),
             'user_id': live.source.user_id, 'chat_id': live.source.chat_id,
             'turn_author': row_turn_author(policy, row),
             'safe_mode': policy.safe_mode, 'ignore_user_config': policy.ignore_user_config}
@@ -176,6 +181,13 @@ class ManagedWorker:
         self.stderr_drain = None
         # Exact secrets this worker was handed; the stderr sink scrubs them besides the patterns.
         self.secrets = []
+        # This worker's kanban task id when it is a kanban-sourced run, else None -- set by
+        # execute_managed() right after spawn (from the same policy.kanban_json _bootstrap
+        # reads). Used only by close()'s per-worker command-scope cleanup below: a worker
+        # ended by SIGTERM/SIGKILL never runs its own atexit-registered
+        # stop_recorded_worker_command_scopes, so the OWNER must stop that worker's own
+        # hermes-worker-cmd-* scopes itself once it has reaped the process.
+        self.kanban_task_scope_token = None
 
     def _write_controls(self):
         try:
@@ -317,6 +329,29 @@ class ManagedWorker:
                 pass
         (self.process.kill if kill else self.process.terminate)()
 
+    def _stop_own_command_scopes(self) -> None:
+        """Belt-and-braces: stop THIS worker's own ``hermes-worker-cmd-*`` scopes from
+        the OWNER side, after the process above is reaped -- whichever way its run
+        ended. A clean exit already ran the worker's own ``atexit``-registered
+        ``stop_recorded_worker_command_scopes`` (tools/worker_jail.py), but a worker
+        ended by SIGTERM or SIGKILL (a Stop, a runtime timeout, a reclaim) never runs
+        that hook at all, so without this its scopes stayed active until the next
+        gateway-wide sweep -- which can be days away (round 1 review finding). Scoped
+        to exactly this one worker's task token (never every worker's), so a sibling
+        worker still legitimately running its own commands is never touched; a no-op
+        for a non-kanban managed worker (no scopes are ever built for one) and
+        best-effort otherwise -- a cleanup failure must never break worker teardown.
+        """
+        if not self.kanban_task_scope_token:
+            return
+        try:
+            from tools.worker_jail import gateway_worker_scope_owner_token, stop_worker_command_scopes_for_task
+            stop_worker_command_scopes_for_task(gateway_worker_scope_owner_token(), self.kanban_task_scope_token)
+        except Exception:
+            logger.debug(
+                "Per-worker command-scope cleanup failed for kanban task %s",
+                self.kanban_task_scope_token, exc_info=True)
+
     def close(self):
         self.closed.set()
         self._demand.release()  # a reader parked between frames exits; one mid-read ends at EOF
@@ -333,6 +368,7 @@ class ManagedWorker:
                 self.process.wait(timeout=5)
         else:
             self._signal_worker(kill=True)
+        self._stop_own_command_scopes()
         if self.writer.ident is not None:
             self.writer.join(timeout=5)
         self.process.stdin.close()
@@ -664,6 +700,15 @@ async def execute_managed(authority, ref, row, policy):
     if spawned is None:
         return ''
     worker, process = spawned
+    if policy.kanban_json:
+        # close()'s per-worker command-scope cleanup needs this worker's own kanban
+        # task id (never every worker's) -- see ManagedWorker.kanban_task_scope_token's
+        # own docstring. Best-effort: a malformed/missing field just skips that cleanup,
+        # never breaks the turn.
+        try:
+            worker.kanban_task_scope_token = json.loads(policy.kanban_json).get('task_id')
+        except (ValueError, TypeError, AttributeError):
+            worker.kanban_task_scope_token = None
     workers = authority._managed_workers
     # A Stop acknowledged during the env/spawn awaits found no worker and was latched for this
     # generation; consume it in the same step that makes the worker reachable to interrupt_managed.

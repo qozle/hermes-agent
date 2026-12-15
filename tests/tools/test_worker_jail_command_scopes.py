@@ -24,7 +24,9 @@ covered here too.
 """
 from __future__ import annotations
 
+import fnmatch
 import shutil
+from unittest.mock import patch
 
 import pytest
 
@@ -53,8 +55,10 @@ def _reset_recorded_command_scopes():
     before AND after so a test that records scopes (or leaves the exit hook registered)
     cannot leak into its neighbours."""
     wj._reset_worker_command_scope_tracking_for_tests()
+    wj._reset_gateway_worker_scope_owner_token_cache_for_tests()
     yield
     wj._reset_worker_command_scope_tracking_for_tests()
+    wj._reset_gateway_worker_scope_owner_token_cache_for_tests()
 
 
 @pytest.mark.allow_real_home_io
@@ -90,26 +94,69 @@ def test_memory_scope_builds_no_record_when_systemd_unavailable(monkeypatch):
     assert wj._recorded_command_scopes == []
 
 
+def _real_jail_worker_env(monkeypatch):
+    """Like ``_worker_env``, but WITHOUT the fast fake jail (``_stub_jail``): this
+    test actually RUNS the wrapped command for real, through the production
+    foreground spawn site, so it needs the real ``bwrap``/``systemd-run`` binaries,
+    not a faked ``shutil.which``."""
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_test")
+    monkeypatch.delenv("HERMES_KANBAN_NO_SANDBOX", raising=False)
+    monkeypatch.setattr(wj, "_sandbox_switch_enabled", lambda: True)
+    wj.reset_probe_cache()
+
+
 @pytest.mark.allow_real_home_io
-def test_a_command_ending_does_not_stop_its_own_scope(monkeypatch):
-    """Item 3, the mutant that would send this red if the stop call were moved into
-    _memory_capped_scope_argv itself: wrapping (and 'running') one command must never
-    call _stop_systemd_unit by itself -- only stop_recorded_worker_command_scopes (the
-    worker-RUN-end call) may. This is what lets a command's own intentionally-detached
-    daemon (the browser-harness daemon) keep serving every LATER command in the same
-    run: if the scope were stopped the instant its own command's argv returned, that
-    daemon's cgroup would be torn down with it immediately."""
-    _worker_env(monkeypatch)
+def test_a_command_ending_does_not_stop_its_own_scope(monkeypatch, tmp_path):
+    """Item 3/6, the mutant that would send this red if a stop were added right after
+    a command's own return at the SPAWN SITE (``tools/environments/local.py``'s
+    foreground path), not just inside ``_memory_capped_scope_argv`` itself: only
+    ``stop_recorded_worker_command_scopes`` (the worker-RUN-end call) may ever stop a
+    command's own scope. ``test_memory_scope_records_the_unit_it_builds`` and its
+    neighbours above only drive ``wrap_worker_subprocess_argv`` directly -- a stop
+    added at the real foreground call site (after the command returns, never inside
+    ``wrap_worker_subprocess_argv`` itself) would stay green there. This drives the
+    REAL foreground spawn path (``LocalEnvironment.execute``, the same call site
+    ``tests/tools/test_worker_jail.py::TestLiveJailProbe::test_local_env_run_bash_call_site_is_jailed``
+    exercises) for two commands, the first leaving a detached child behind -- with
+    the real bwrap+systemd-run wrap, never a mocked Popen. ``_stop_systemd_unit`` is
+    replaced with a SPY, not a bare stub: it still performs the real stop, so the
+    run-end cleanup in the ``finally`` block genuinely tears down what this test
+    built instead of leaving a live scope (and a `sleep`) on the shared host."""
+    _real_jail_worker_env(monkeypatch)
     monkeypatch.setattr("tools.process_registry._systemd_run_user_scope_available", lambda: True)
     monkeypatch.setattr("tools.process_registry._systemd_scope_oompolicy_continue_available", lambda: True)
-    stop_calls = []
-    monkeypatch.setattr("tools.process_registry._stop_systemd_unit", lambda unit: stop_calls.append(unit) or True)
+    import tools.process_registry as pr
+    real_stop_systemd_unit = pr._stop_systemd_unit
+    stop_calls: list[str] = []
 
-    wj.wrap_worker_subprocess_argv(["true"])  # one command, built and "run" (simulated)
+    def _spy_stop(unit):
+        stop_calls.append(unit)
+        return real_stop_systemd_unit(unit)
 
-    assert stop_calls == [], "a single command's own scope must never be stopped by wrapping it"
-    assert len(wj._recorded_command_scopes) == 1  # still pending for the run's own end
-    wj.reset_probe_cache()
+    monkeypatch.setattr(pr, "_stop_systemd_unit", _spy_stop)
+
+    from tools.environments.local import LocalEnvironment
+    with patch.object(LocalEnvironment, "init_session", autospec=True, return_value=None):
+        env = LocalEnvironment(cwd=str(tmp_path), timeout=15)
+    try:
+        result1 = env.execute("setsid sleep 60 >/dev/null 2>&1 & disown; exit 0")
+        assert result1["returncode"] == 0, result1["output"]
+        assert stop_calls == [], (
+            "a single command's own scope must never be stopped by its own spawn "
+            f"site returning: {stop_calls}"
+        )
+        assert len(wj._recorded_command_scopes) == 1
+
+        result2 = env.execute("true")
+        assert result2["returncode"] == 0, result2["output"]
+        assert stop_calls == [], (
+            "a single command's own scope must never be stopped by its own spawn "
+            f"site returning: {stop_calls}"
+        )
+        assert len(wj._recorded_command_scopes) == 2
+    finally:
+        wj.stop_recorded_worker_command_scopes()
+        wj.reset_probe_cache()
 
 
 @pytest.mark.allow_real_home_io
@@ -174,12 +221,63 @@ def test_recording_registers_the_atexit_hook_exactly_once(monkeypatch):
     wj.reset_probe_cache()
 
 
-def test_stop_all_worker_command_scopes_sweeps_by_the_shared_glob(monkeypatch):
-    """The gateway's own belt-and-braces net (item 2): a fleet-wide sweep targets the
-    shared hermes-worker-cmd-* glob directly through _stop_systemd_unit, never a single
-    worker's own recorded list (that would miss a crashed worker's leftovers entirely,
-    the exact gap this function exists to close)."""
+def test_stop_all_worker_command_scopes_sweeps_by_this_gateways_own_glob(monkeypatch):
+    """The gateway's own belt-and-braces net (item 2): a fleet-wide sweep targets
+    THIS gateway's own ``hermes-worker-cmd-<owner_token>-*`` glob directly through
+    _stop_systemd_unit, never a single worker's own recorded list (that would miss a
+    crashed worker's leftovers entirely, the exact gap this function exists to
+    close) -- and never a BARE host-wide glob either (round 1 review finding: that
+    reached every OTHER profile's gateway sharing the same user systemd manager)."""
     calls = []
     monkeypatch.setattr("tools.process_registry._stop_systemd_unit", lambda unit: calls.append(unit) or True)
-    assert wj.stop_all_worker_command_scopes() is True
-    assert calls == [wj.WORKER_COMMAND_SCOPE_GLOB]
+    assert wj.stop_all_worker_command_scopes("hermes-gateway-profa") is True
+    assert calls == ["hermes-worker-cmd-hermes-gateway-profa-*"]
+
+
+def test_stop_all_worker_command_scopes_glob_differs_per_gateway_owner_token():
+    """Item 4: two different gateways (profiles) must never compute the same sweep
+    glob -- otherwise one profile's gateway restarting would still reach another's
+    in-flight workers, exactly the bug the round 1 review found."""
+    glob_a = wj._worker_command_scope_glob("hermes-gateway-profa")
+    glob_b = wj._worker_command_scope_glob("hermes-gateway-profb")
+    assert glob_a != glob_b
+    assert glob_a.startswith(wj._WORKER_COMMAND_SCOPE_PREFIX)
+    assert glob_b.startswith(wj._WORKER_COMMAND_SCOPE_PREFIX)
+
+
+def test_stop_worker_command_scopes_for_task_glob_is_narrower_than_the_gateway_sweep(monkeypatch):
+    """Item 2's owner-side per-worker stop must never reach a SIBLING worker of the
+    same gateway still legitimately running its own commands: its glob carries both
+    the gateway's own owner token AND this one worker's task token, which is strictly
+    narrower than (and still a match under) the gateway-wide sweep's own glob."""
+    calls = []
+    monkeypatch.setattr("tools.process_registry._stop_systemd_unit", lambda unit: calls.append(unit) or True)
+    assert wj.stop_worker_command_scopes_for_task("hermes-gateway-profa", "t_abc123") is True
+    assert calls == ["hermes-worker-cmd-hermes-gateway-profa-t_abc123-*"]
+    other_worker_glob = wj._worker_command_scope_glob("hermes-gateway-profa", "t_other")
+    assert other_worker_glob != calls[0]
+
+
+@pytest.mark.allow_real_home_io
+def test_memory_scope_unit_name_embeds_the_gateway_owner_and_task_tokens(monkeypatch):
+    """Item 2/4: the unit name a real command scope gets built with must carry BOTH
+    this gateway's own owner token (set via HERMES_GATEWAY_WORKER_SCOPE_OWNER at
+    worker spawn -- see gateway/session_kanban.py::bind_worker_context) and this
+    worker's own kanban task token, so both the gateway-wide sweep and the owner's
+    per-worker stop can find it by their own globs."""
+    _worker_env(monkeypatch)
+    monkeypatch.setenv("HERMES_GATEWAY_WORKER_SCOPE_OWNER", "hermes-gateway-profa")
+    monkeypatch.setattr("tools.process_registry._systemd_run_user_scope_available", lambda: True)
+    monkeypatch.setattr("tools.process_registry._systemd_scope_oompolicy_continue_available", lambda: True)
+
+    argv = wj.wrap_worker_subprocess_argv(["true"])
+
+    unit_name = argv[argv.index("--unit") + 1]
+    prefix = "hermes-worker-cmd-hermes-gateway-profa-t_test-"
+    assert unit_name.startswith(prefix), unit_name
+    suffix = unit_name[len(prefix):]
+    assert len(suffix) == 12 and all(c in "0123456789abcdef" for c in suffix), unit_name
+    assert fnmatch.fnmatch(f"{unit_name}.scope", wj._worker_command_scope_glob("hermes-gateway-profa"))
+    assert fnmatch.fnmatch(f"{unit_name}.scope", wj._worker_command_scope_glob("hermes-gateway-profa", "t_test"))
+    assert not fnmatch.fnmatch(f"{unit_name}.scope", wj._worker_command_scope_glob("hermes-gateway-profb"))
+    wj.reset_probe_cache()

@@ -150,7 +150,8 @@ class TestJailSharesTheNetworkNamespace:
             mutated = list(argv)
             sep = mutated.index("--")
             mutated.insert(sep, "--unshare-net")
-            result = subprocess.run(mutated, capture_output=True, text=True, timeout=30, check=False)
+            run_env = wj.worker_subprocess_scope_env(dict(os.environ))
+            result = subprocess.run(mutated, capture_output=True, text=True, timeout=30, env=run_env, check=False)
             assert result.returncode != 0, result.stdout + result.stderr
         finally:
             stop.set()

@@ -1884,7 +1884,8 @@ class TestLiveJailProbe:
                 break
         else:
             pytest.fail("expected a --ro-bind / / entry in the real jail argv to mutate")
-        result = subprocess.run(mutated, capture_output=True, text=True, timeout=30)
+        run_env = wj.worker_subprocess_scope_env(dict(os.environ))
+        result = subprocess.run(mutated, capture_output=True, text=True, timeout=30, env=run_env)
         assert result.returncode == 0, result.stdout + result.stderr
         assert target.exists()
 
@@ -2058,7 +2059,8 @@ class TestLiveJailProbe:
         correctly un-jailed command and give a false reading on the fix."""
         from ptyprocess import PtyProcess
         argv = wj.wrap_worker_subprocess_argv(["bash", "-c", "exec 3</dev/tty && echo ok"])
-        proc = PtyProcess.spawn(argv, dimensions=(30, 120))
+        run_env = wj.worker_subprocess_scope_env(dict(os.environ))
+        proc = PtyProcess.spawn(argv, dimensions=(30, 120), env=run_env)
         out = b""
         try:
             while True:
@@ -2197,6 +2199,7 @@ class TestLiveJailProbe:
         argv = wj.wrap_worker_subprocess_argv([sys.executable, str(script)])
         child_env = {k: v for k, v in os.environ.items() if k != "HERMES_KANBAN_TASK"}
         child_env["HERMES_KANBAN_DB"] = str(rig["board"])
+        child_env = wj.worker_subprocess_scope_env(child_env)
         result = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=child_env)
         combined = result.stdout + result.stderr
         # Proves the worker-marker-drop case actually reached past the early,

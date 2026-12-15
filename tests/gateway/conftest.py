@@ -41,6 +41,31 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def _stub_worker_command_scope_sweep(monkeypatch):
+    """Gateway shutdown/startup tests must never reach the REAL host-wide
+    ``systemctl --user stop hermes-worker-cmd-*`` sweep: on a shared host (a dev box,
+    a CI runner with other live kanban workers) that stops every in-flight worker's
+    command scope currently on the box, not just a fixture's own (round 1 review
+    finding -- 8 calls of the real sweep across test_gateway_shutdown.py alone).
+    Stubbed at the lowest level (``_stop_systemd_unit`` itself, the one function that
+    ever shells out to ``systemctl``) so every path that reaches it is caught --
+    ``stop_all_worker_command_scopes``, ``stop_worker_command_scopes_for_task`` and
+    ``stop_recorded_worker_command_scopes`` alike, whichever helper a test (or the
+    code under test) goes through. Yields the list of unit names/globs requested, for
+    a test that wants to assert on them."""
+    import tools.process_registry as pr
+
+    calls: list[str] = []
+
+    def _fake_stop_systemd_unit(unit_name: str) -> bool:
+        calls.append(unit_name)
+        return True
+
+    monkeypatch.setattr(pr, "_stop_systemd_unit", _fake_stop_systemd_unit)
+    yield calls
+
+
+@pytest.fixture(autouse=True)
 def _join_api_turn_workers():
     """Join the API turn workers a test left running, as its loop's teardown used to.
 

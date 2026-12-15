@@ -48,7 +48,7 @@ def _make_phase_runner(monkeypatch, events):
     )
     monkeypatch.setattr(
         "tools.worker_jail.stop_all_worker_command_scopes",
-        lambda: events.append(("stop_worker_command_scopes", threading.current_thread())) or True,
+        lambda owner_token: events.append(("stop_worker_command_scopes", threading.current_thread())) or True,
     )
     return runner, loop_thread
 

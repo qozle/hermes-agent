@@ -94,6 +94,7 @@ from __future__ import annotations
 import atexit
 import logging
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -1227,7 +1228,9 @@ def _memory_capped_scope_argv(argv: list[str]) -> list[str]:
             "systemd's default OOMPolicy=stop", exc)
         oom_continue = False
     extra_properties = ["OOMPolicy=continue"] if oom_continue else None
-    unit_suffix = f"cmd-{uuid.uuid4().hex[:12]}"
+    owner_token = _sanitize_scope_token(os.environ.get(GATEWAY_WORKER_SCOPE_OWNER_ENV, ""), "unscoped")
+    task_token = _sanitize_scope_token(os.environ.get("HERMES_KANBAN_TASK", ""), "notask")
+    unit_suffix = f"cmd-{owner_token}-{task_token}-{uuid.uuid4().hex[:12]}"
     try:
         wrapped = _build_systemd_scope_argv(
             argv, unit_suffix=unit_suffix, extra_properties=extra_properties)
@@ -1254,7 +1257,74 @@ _command_scope_exit_hook_registered = False
 # ``systemctl --user stop <name>`` and that command accepts a glob matching every
 # currently-loaded unit), so no slice membership is needed to find every one of
 # them later, whichever worker process created it.
-WORKER_COMMAND_SCOPE_GLOB = "hermes-worker-cmd-*"
+_WORKER_COMMAND_SCOPE_PREFIX = "hermes-worker-cmd-"
+
+# Characters systemd accepts bare in a unit name, conservatively: no escaping needed,
+# so a glob built from a sanitized token can never be misread as a shell/systemd
+# metacharacter. Anything else collapses to "_".
+_SCOPE_TOKEN_UNSAFE_RE = re.compile(r"[^A-Za-z0-9_.:-]")
+
+
+def _sanitize_scope_token(raw: str, fallback: str) -> str:
+    """*raw* made safe to embed bare in a systemd unit name, or *fallback* when *raw*
+    is empty after sanitizing (never an empty segment -- that would widen a glob built
+    from it into matching more than intended)."""
+    cleaned = _SCOPE_TOKEN_UNSAFE_RE.sub("_", raw.strip())
+    return cleaned or fallback
+
+
+# Env var the OWNER (the gateway process itself) sets once at worker spawn time (see
+# gateway/session_managed_worker.py::_bootstrap, gateway/session_kanban.py::bind_worker_context)
+# so a worker's own commands embed the SAME owner token the gateway's startup/shutdown
+# sweeps and ManagedWorker.close() use to build their stop globs -- computed exactly
+# once, by the gateway, via ``gateway_worker_scope_owner_token`` below, rather than
+# re-derived inside the worker (whose HERMES_HOME may be a routed/tiered profile under
+# multiplex and so would not reliably match the physical gateway process's own identity).
+GATEWAY_WORKER_SCOPE_OWNER_ENV = "HERMES_GATEWAY_WORKER_SCOPE_OWNER"
+
+_gateway_worker_scope_owner_token_cache: Optional[str] = None
+
+
+def gateway_worker_scope_owner_token() -> str:
+    """This GATEWAY PROCESS's own identity token for worker-command-scope naming --
+    called by the OWNER side only (gateway startup/shutdown sweeps, ManagedWorker.close(),
+    and the spawn-time env builder that hands the same value down to each worker).
+
+    Derived from ``hermes_cli.gateway.get_service_name()`` (``hermes-gateway`` for the
+    default install, ``hermes-gateway-<profile>``/``-<hash>`` otherwise -- see that
+    function's own docstring): stable across this gateway's restarts (so a STARTUP sweep
+    can still find a crashed previous run's leftovers by the same token) and distinct
+    per profile (round 1 review finding: a shared ``hermes-worker-cmd-*`` glob reached
+    every OTHER profile's gateway too, since Hermes runs one gateway per profile but they
+    all share one user systemd manager). Cached for the life of this process -- the
+    service name cannot change without a restart.
+    """
+    global _gateway_worker_scope_owner_token_cache
+    if _gateway_worker_scope_owner_token_cache is None:
+        try:
+            from hermes_cli.gateway import get_service_name
+            raw = get_service_name()
+        except Exception:
+            raw = ""
+        _gateway_worker_scope_owner_token_cache = _sanitize_scope_token(raw, "default")
+    return _gateway_worker_scope_owner_token_cache
+
+
+def _reset_gateway_worker_scope_owner_token_cache_for_tests() -> None:
+    global _gateway_worker_scope_owner_token_cache
+    _gateway_worker_scope_owner_token_cache = None
+
+
+def _worker_command_scope_glob(owner_token: str, task_token: Optional[str] = None) -> str:
+    """Unit-name glob for every scope tagged with *owner_token* (this gateway's own),
+    optionally narrowed further to one worker's *task_token*. Never a bare, host-wide
+    ``hermes-worker-cmd-*`` -- see ``gateway_worker_scope_owner_token``'s docstring for
+    why that used to reach every other gateway sharing this host's user systemd manager."""
+    owner = _sanitize_scope_token(owner_token, "unscoped")
+    if task_token is None:
+        return f"{_WORKER_COMMAND_SCOPE_PREFIX}{owner}-*"
+    task = _sanitize_scope_token(task_token, "notask")
+    return f"{_WORKER_COMMAND_SCOPE_PREFIX}{owner}-{task}-*"
 
 
 def _record_worker_command_scope(unit_name: str) -> None:
@@ -1301,26 +1371,57 @@ def stop_recorded_worker_command_scopes() -> None:
         _stop_systemd_unit(unit)
 
 
-def stop_all_worker_command_scopes() -> bool:
-    """Stop EVERY per-command scope on the host at once, any worker's, by the
-    shared ``hermes-worker-cmd-*`` naming glob (``_stop_systemd_unit`` forwards it
+def stop_all_worker_command_scopes(owner_token: str) -> bool:
+    """Stop EVERY per-command scope THIS GATEWAY's own workers have built, by the
+    ``hermes-worker-cmd-<owner_token>-*`` glob (``_stop_systemd_unit`` forwards it
     straight to ``systemctl --user stop``, which accepts a unit-name glob matching
     every currently loaded unit).
 
-    This is the GATEWAY's own stop/restart belt-and-braces net — never a single
+    This is the GATEWAY's own startup/stop/restart belt-and-braces net -- never a single
     worker's own cleanup (``stop_recorded_worker_command_scopes``), which must only
-    ever touch the scopes it personally recorded. It exists for the worker that
-    never got to run its own exit hook at all: SIGKILLed, OOM-killed, or crashed
-    hard enough that ``atexit`` never fired. A gateway stop/restart already
-    interrupts every worker process sharing this host, so sweeping all of them
-    here can never reach a scope some OTHER still-legitimately-running worker
-    needs — by the time the gateway calls this, there is no such worker left.
+    ever touch the scopes it personally recorded, and never a single worker's
+    owner-side reap (``stop_worker_command_scopes_for_task``), which only ever touches
+    ONE worker's own scopes. It exists for the worker that never got to run its own exit
+    hook at all: SIGKILLed, OOM-killed, or crashed hard enough that ``atexit`` never
+    fired -- called both at gateway shutdown/restart AND at gateway startup (a crash,
+    the shutdown watchdog's ``os._exit``, or a SIGKILL past ``TimeoutStopSec`` all skip
+    the graceful shutdown sweep, and ``Restart=always`` means those leftovers outlive
+    the restart unless startup sweeps them too).
+
+    *owner_token* -- always this gateway's own (``gateway_worker_scope_owner_token()``)
+    -- keeps the glob from reaching another profile's gateway: Hermes runs one gateway
+    PER PROFILE, all sharing one user systemd manager, so a bare ``hermes-worker-cmd-*``
+    glob used to stop every OTHER profile's in-flight worker commands too the instant any
+    one profile's gateway stopped or restarted (round 1 review finding). A gateway
+    stop/restart/startup only ever needs to interrupt the workers IT spawned.
 
     True when the sweep landed (stopped something, or there was nothing to stop);
     False only when ``systemctl`` itself is unavailable.
     """
     from tools.process_registry import _stop_systemd_unit
-    return _stop_systemd_unit(WORKER_COMMAND_SCOPE_GLOB)
+    return _stop_systemd_unit(_worker_command_scope_glob(owner_token))
+
+
+def stop_worker_command_scopes_for_task(owner_token: str, task_token: str) -> bool:
+    """Stop every per-command scope ONE worker run (*task_token*, its kanban task id)
+    built, by the ``hermes-worker-cmd-<owner_token>-<task_token>-*`` glob -- the OWNER
+    (gateway) side's per-worker belt-and-braces net, called from
+    ``gateway/session_managed_worker.py::ManagedWorker.close()`` right after the owner
+    has reaped the worker process, whichever way that worker's run ended.
+
+    A worker ended by SIGTERM or SIGKILL (a Stop, a runtime timeout, a reclaim) never
+    runs its own ``atexit``-registered ``stop_recorded_worker_command_scopes`` -- only
+    a clean interpreter exit does -- so without this, its scopes would stay active until
+    the next gateway-wide sweep (``stop_all_worker_command_scopes``), which can be days
+    away. Safe to call unconditionally on every worker close (a clean exit already
+    stopped its own scopes, so this glob then matches nothing and is a harmless no-op):
+    the caller only needs to know the worker was a kanban-sourced one (*task_token* set).
+
+    True when the sweep landed (stopped something, or there was nothing to stop);
+    False only when ``systemctl`` itself is unavailable.
+    """
+    from tools.process_registry import _stop_systemd_unit
+    return _stop_systemd_unit(_worker_command_scope_glob(owner_token, task_token))
 
 
 def _reset_worker_command_scope_tracking_for_tests() -> None:
