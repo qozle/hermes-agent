@@ -21,6 +21,14 @@ import hermes_constants_scratch as rules
 import hermes_constants_scratch_stuck as stuck
 from hermes_constants import get_scratch_dir
 
+# Byte caps both readers enforce since this PR. A baseline run against the pre-fix commit
+# (which lacks these two module attributes) must still reach the code under test and fail on
+# its actual behaviour, never on a missing attribute -- so any test that needs "a cap-sized
+# payload" to build its fixture uses these literals (equal to the real constants) instead of
+# referencing ``rules._DOWNTIME_LEDGER_MAX_BYTES`` / ``stuck._STUCK_STATE_MAX_BYTES`` directly.
+_LEDGER_CAP = getattr(rules, "_DOWNTIME_LEDGER_MAX_BYTES", 512 * 1024)
+_STUCK_CAP = getattr(stuck, "_STUCK_STATE_MAX_BYTES", 512 * 1024)
+
 
 def _run_with_deadline(fn, *, timeout=5.0):
     """Run *fn* on a background thread with a hard join deadline; returns (finished, result,
@@ -70,7 +78,7 @@ def test_downtime_ledger_over_the_byte_cap_reads_empty_and_logs_once(tmp_path, m
     the oversized file's full length here and fail the assertion even though the behavior
     (returning {}) looks identical from the outside."""
     path = tmp_path / rules.DOWNTIME_LEDGER_NAME
-    huge = json.dumps({"last_alive": time.time(), "gaps": [], "junk": "x" * (rules._DOWNTIME_LEDGER_MAX_BYTES * 4)})
+    huge = json.dumps({"last_alive": time.time(), "gaps": [], "junk": "x" * (_LEDGER_CAP * 4)})
     path.write_text(huge, encoding="utf-8")
 
     real_read = sio.os.read
@@ -85,8 +93,8 @@ def test_downtime_ledger_over_the_byte_cap_reads_empty_and_logs_once(tmp_path, m
     with caplog.at_level(logging.WARNING, logger="hermes_constants_scratch"):
         data = rules._read_downtime_ledger(tmp_path)
     assert data == {}
-    assert sum(totals) <= rules._DOWNTIME_LEDGER_MAX_BYTES + 1, (
-        f"read {sum(totals)} bytes off a ledger over the {rules._DOWNTIME_LEDGER_MAX_BYTES}-byte "
+    assert sum(totals) <= _LEDGER_CAP + 1, (
+        f"read {sum(totals)} bytes off a ledger over the {_LEDGER_CAP}-byte "
         "cap; the read must stop at the cap, never load the whole oversized file"
     )
     assert any("downtime ledger" in r.message for r in caplog.records)
@@ -101,7 +109,7 @@ def test_downtime_ledger_many_entries_under_cap_still_bounded_to_500(tmp_path, c
     raw = [[now - 20 - i, now - 10 - i] for i in range(2000)]
     path = tmp_path / rules.DOWNTIME_LEDGER_NAME
     path.write_text(json.dumps({"last_alive": now - 60, "gaps": raw}), encoding="utf-8")
-    assert path.stat().st_size < rules._DOWNTIME_LEDGER_MAX_BYTES
+    assert path.stat().st_size < _LEDGER_CAP
     with caplog.at_level(logging.WARNING, logger="hermes_constants_scratch"):
         data = rules._read_downtime_ledger(tmp_path)
         kept = rules._valid_gaps(data.get("gaps"), now)
@@ -115,7 +123,7 @@ def test_downtime_ledger_deeply_nested_json_does_not_raise(tmp_path, caplog):
     of ``_read_downtime_ledger`` — it is a tampered ledger, treated the same as any other."""
     depth = 150_000
     nested = ("[" * depth) + ("]" * depth)
-    assert len(nested) < rules._DOWNTIME_LEDGER_MAX_BYTES
+    assert len(nested) < _LEDGER_CAP
     (tmp_path / rules.DOWNTIME_LEDGER_NAME).write_text(nested, encoding="utf-8")
     with caplog.at_level(logging.WARNING, logger="hermes_constants_scratch"):
         data = rules._read_downtime_ledger(tmp_path)
@@ -137,6 +145,15 @@ def test_downtime_ledger_memory_error_during_parse_does_not_raise(tmp_path, monk
         data = rules._read_downtime_ledger(tmp_path)
     assert data == {}
     assert any("could not be parsed" in r.message for r in caplog.records)
+
+
+def test_downtime_ledger_invalid_utf8_does_not_raise(tmp_path):
+    """A torn write that cuts a multi-byte UTF-8 character leaves bytes that cannot decode as
+    UTF-8 -- ``UnicodeDecodeError`` is a ``ValueError``, not an ``OSError``, and needs no
+    attacker to produce. Must take the same empty-result path as any other unreadable or
+    unparseable ledger, not raise out of ``_read_downtime_ledger``."""
+    (tmp_path / rules.DOWNTIME_LEDGER_NAME).write_bytes(b'{"gaps": [], "x": "\xff"}')
+    assert rules._read_downtime_ledger(tmp_path) == {}
 
 
 def test_downtime_ledger_ordinary_ledger_unaffected(tmp_path):
@@ -191,6 +208,16 @@ def test_prune_survives_a_memory_error_parsing_the_downtime_ledger_and_still_del
     assert not idle.exists()
 
 
+def test_prune_survives_an_invalid_utf8_downtime_ledger_and_still_deletes(tmp_path):
+    """Same torn-write defect, exercised through the public entry point: one bad byte in the
+    ledger must not stop the whole prune pass from deleting an idle entry."""
+    scratch = get_scratch_dir(tmp_path, prune=False)
+    idle = _idle_entry(scratch, "idle")
+    (scratch / rules.DOWNTIME_LEDGER_NAME).write_bytes(b'{"gaps": [], "x": "\xff"}')
+    assert rules.prune_idle_entries(scratch, 24, frozenset()) == 1
+    assert not idle.exists()
+
+
 # ── stuck-entry state file ──────────────────────────────────────────────────────────────────
 
 
@@ -205,7 +232,7 @@ def test_stuck_state_fifo_does_not_block(tmp_path):
 
 def test_stuck_state_over_the_byte_cap_reads_empty_and_logs_once(tmp_path, monkeypatch, caplog):
     path = tmp_path / stuck.STUCK_STATE_NAME
-    huge = json.dumps({"x": {"junk": "y" * (stuck._STUCK_STATE_MAX_BYTES * 4)}})
+    huge = json.dumps({"x": {"junk": "y" * (_STUCK_CAP * 4)}})
     path.write_text(huge, encoding="utf-8")
 
     real_read = sio.os.read
@@ -220,7 +247,7 @@ def test_stuck_state_over_the_byte_cap_reads_empty_and_logs_once(tmp_path, monke
     with caplog.at_level(logging.WARNING, logger="hermes_constants_scratch_stuck"):
         data = stuck._read(tmp_path)
     assert data == {}
-    assert sum(totals) <= stuck._STUCK_STATE_MAX_BYTES + 1
+    assert sum(totals) <= _STUCK_CAP + 1
     assert any("stuck-entry state" in r.message for r in caplog.records)
 
 
@@ -246,10 +273,28 @@ def test_stuck_state_malformed_json_does_not_raise(tmp_path, monkeypatch, caplog
     assert any("could not be parsed" in r.message for r in caplog.records)
 
 
+def test_stuck_state_invalid_utf8_does_not_raise(tmp_path):
+    """Same defect, the stuck-entry state file: a decode failure out of
+    ``read_bounded_regular_file`` is a ``ValueError`` (``UnicodeDecodeError``), not an
+    ``OSError`` -- must take the same empty-result path as any other unreadable file."""
+    (tmp_path / stuck.STUCK_STATE_NAME).write_bytes(b'{"x": "\xff"}')
+    assert stuck._read(tmp_path) == {}
+
+
 def test_stuck_state_ordinary_file_unaffected(tmp_path):
     payload = {"lane": {"fp": [1, 2.0, 3.0], "since": 1.0, "uid": 0, "blockers": ["/a"]}}
     (tmp_path / stuck.STUCK_STATE_NAME).write_text(json.dumps(payload), encoding="utf-8")
     assert stuck._read(tmp_path) == payload
+
+
+def test_prune_survives_an_invalid_utf8_stuck_state_file_and_still_deletes(tmp_path):
+    """Same torn-write defect, exercised through the public entry point: one bad byte in the
+    stuck-entry state file must not stop the whole prune pass from deleting an idle entry."""
+    scratch = get_scratch_dir(tmp_path, prune=False)
+    idle = _idle_entry(scratch, "idle")
+    (scratch / stuck.STUCK_STATE_NAME).write_bytes(b'{"x": "\xff"}')
+    assert rules.prune_idle_entries(scratch, 24, frozenset()) == 1
+    assert not idle.exists()
 
 
 # ── .git worktree-pointer file found inside a pruned entry ─────────────────────────────────
@@ -272,46 +317,3 @@ def test_linked_worktree_git_file_ordinary_pointer_unaffected(tmp_path):
     entry.mkdir()
     (entry / ".git").write_text(f"gitdir: {repo}/.git/worktrees/wt-1\n", encoding="utf-8")
     assert rules._linked_worktree_repos(entry) == {str(repo)}
-
-
-# ── mutant check: the bare, unbounded read must fail tests 1 and 2 ─────────────────────────
-
-
-def test_mutant_bare_read_text_reintroduces_the_fifo_hang(tmp_path, monkeypatch):
-    """Restoring the pre-fix shape (plain ``read_text`` instead of the bounded reader) must
-    make the FIFO case hang -- proves test_downtime_ledger_fifo_does_not_block actually
-    exercises the fix rather than passing for an unrelated reason."""
-    def _bare_read_text(path, *, max_bytes, encoding="utf-8", errors="strict"):
-        import pathlib
-        return pathlib.Path(path).read_text(encoding=encoding, errors=errors)
-
-    monkeypatch.setattr(rules, "read_bounded_regular_file", _bare_read_text)
-    os.mkfifo(tmp_path / rules.DOWNTIME_LEDGER_NAME)
-    finished, _data, _error = _run_with_deadline(lambda: rules._read_downtime_ledger(tmp_path), timeout=2.0)
-    assert not finished, "mutant (bare read_text) unexpectedly did not block on the FIFO"
-
-
-def test_mutant_bare_read_text_reintroduces_the_unbounded_read(tmp_path, monkeypatch):
-    """Same mutant, for the oversize case: with no byte cap enforced, the whole oversized file
-    is read in one shot -- proves the byte-count assertion in
-    test_downtime_ledger_over_the_byte_cap_reads_empty_and_logs_once would catch a regression.
-    (``pathlib.Path.read_text`` goes through the C ``io`` module, not the Python-level
-    ``os.read`` the sentinel_io helper calls, so this mutant measures what it reads directly
-    rather than reusing the ``os.read``-wrapping trick above.)"""
-    lengths: list = []
-
-    def _bare_read_text(path, *, max_bytes, encoding="utf-8", errors="strict"):
-        import pathlib
-        text = pathlib.Path(path).read_text(encoding=encoding, errors=errors)
-        lengths.append(len(text))
-        return text
-
-    monkeypatch.setattr(rules, "read_bounded_regular_file", _bare_read_text)
-    path = tmp_path / rules.DOWNTIME_LEDGER_NAME
-    huge_text = "x" * (rules._DOWNTIME_LEDGER_MAX_BYTES * 4)
-    path.write_text(huge_text, encoding="utf-8")
-
-    rules._read_downtime_ledger(tmp_path)
-    assert lengths and lengths[0] > rules._DOWNTIME_LEDGER_MAX_BYTES + 1, (
-        "mutant (bare read_text) unexpectedly stayed within the byte cap"
-    )

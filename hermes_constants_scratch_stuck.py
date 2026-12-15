@@ -87,9 +87,10 @@ def _still_stuck(root: Path, name: str, rec: dict, now: float) -> bool:
 
 def _read(root: Path) -> dict[str, dict]:
     """Read the stuck-entry state file as untrusted input: never blocks, never reads past the
-    byte cap, and never raises out of a parse failure (a torn write, a hand edit, or a
-    deliberately planted FIFO/oversized/deeply-nested file all take the same empty-result
-    path -- the worst case is one extra re-walk and one log line)."""
+    byte cap, and never raises out of a read, decode or parse failure (a torn write, a hand
+    edit, a deliberately planted FIFO/oversized/deeply-nested file, or invalid UTF-8 bytes --
+    ``UnicodeDecodeError`` is a ``ValueError``, not an ``OSError`` -- all take the same
+    empty-result path; the worst case is one extra re-walk and one log line)."""
     path = root / STUCK_STATE_NAME
     try:
         raw_text = read_bounded_regular_file(path, max_bytes=_STUCK_STATE_MAX_BYTES, encoding="utf-8-sig")
@@ -104,6 +105,11 @@ def _read(root: Path) -> dict[str, dict]:
             )
         else:
             logger.debug("scratch prune: stuck-entry state in %s is unreadable: %s", root, exc)
+        return {}
+    except ValueError as exc:
+        # A torn write that cuts a multi-byte UTF-8 character raises UnicodeDecodeError here --
+        # no attacker needed. Same empty-result path as an unreadable or over-the-cap file.
+        logger.debug("scratch prune: stuck-entry state in %s is not valid utf-8: %s", root, exc)
         return {}
     try:
         data = json.loads(raw_text)

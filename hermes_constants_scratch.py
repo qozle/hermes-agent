@@ -192,9 +192,12 @@ def _host_boot_time() -> float | None:
 
 def _read_downtime_ledger(root: Path) -> dict:
     """Read the downtime ledger as untrusted input: never blocks, never reads past the byte
-    cap, and never raises out of a parse failure (including ``MemoryError``/``RecursionError``,
-    neither of which is an ``OSError`` or a ``ValueError``). Any failure -- unreadable, not a
-    regular file, over the cap, or unparseable -- takes the same empty-result path."""
+    cap, and never raises out of a read, decode or parse failure (including
+    ``UnicodeDecodeError`` -- a ``ValueError``, not an ``OSError``, raised by the strict decode
+    inside ``read_bounded_regular_file`` on a torn write that cuts a multi-byte UTF-8 character
+    -- or ``MemoryError``/``RecursionError`` during ``json.loads``, neither of which is an
+    ``OSError`` or a ``ValueError`` either). Any failure -- unreadable, not a regular file, over
+    the cap, undecodable, or unparseable -- takes the same empty-result path."""
     path = root / DOWNTIME_LEDGER_NAME
     try:
         raw_text = read_bounded_regular_file(path, max_bytes=_DOWNTIME_LEDGER_MAX_BYTES, encoding="utf-8")
@@ -209,6 +212,11 @@ def _read_downtime_ledger(root: Path) -> dict:
             )
         else:
             logger.debug("scratch prune: downtime ledger in %s is unreadable: %s", root, exc)
+        return {}
+    except ValueError as exc:
+        # A torn write that cuts a multi-byte UTF-8 character raises UnicodeDecodeError here --
+        # no attacker needed. Same empty-result path as an unreadable or over-the-cap ledger.
+        logger.debug("scratch prune: downtime ledger in %s is not valid utf-8: %s", root, exc)
         return {}
     try:
         data = json.loads(raw_text)
