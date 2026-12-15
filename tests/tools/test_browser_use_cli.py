@@ -296,8 +296,9 @@ class TestBrowserExecJailedSpawn:
 
         calls = []
 
-        def fake_run(cmd, code, env, timeout, cwd=None):
-            calls.append({"argv": list(cmd), "code": code, "env": dict(env), "cwd": cwd})
+        def fake_run(cmd, code, env, timeout, cwd=None, capture_via_files=False):
+            calls.append({"argv": list(cmd), "code": code, "env": dict(env), "cwd": cwd,
+                          "capture_via_files": capture_via_files})
             return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
 
         monkeypatch.setattr(bu_cli, "_run_cli_killing_process_group", fake_run)
@@ -307,8 +308,8 @@ class TestBrowserExecJailedSpawn:
             wj.reset_probe_cache()
 
         assert result["success"] is True, result
-        # Two calls: the daemon-ensure half-step (its own isolated PID namespace since
-        # round 3, the fixed _ENSURE_DAEMON_CODE string), then the model's own code.
+        # Two calls: the daemon-ensure half-step (its own isolated PID namespace, the
+        # fixed _ENSURE_DAEMON_CODE string), then the model's own code.
         assert len(calls) == 2, calls
         ensure_call, code_call = calls
         assert "--unshare-pid" in ensure_call["argv"], ensure_call
@@ -316,7 +317,7 @@ class TestBrowserExecJailedSpawn:
         assert "--unshare-pid" in code_call["argv"], code_call
         assert code_call["code"] == "print('hi')", code_call
         assert code_call["env"].get("BH_REQUIRE_EXISTING_DAEMON") == "1", code_call
-        # Round 2: the ensure call's own cwd and BH_AGENT_WORKSPACE must be pinned away
+        # The ensure call's own cwd and BH_AGENT_WORKSPACE must be pinned away
         # from this call's real (model-writable) workspace -- never the same value the
         # model's own code call gets for BH_AGENT_WORKSPACE (that one must stay the real
         # workspace: screenshots/recordings live there). A caller that stopped routing
@@ -326,6 +327,12 @@ class TestBrowserExecJailedSpawn:
         assert ensure_call["env"].get("BH_AGENT_WORKSPACE") != code_call["env"].get("BH_AGENT_WORKSPACE"), (
             ensure_call, code_call)
         assert ensure_call["cwd"] == ensure_call["env"].get("BH_AGENT_WORKSPACE"), ensure_call
+        # Only the ensure call captures via files (it starts a daemon that must outlive it,
+        # under a jailed namespace whose reaper would otherwise hold a captured pipe open
+        # and make the call wait for the daemon instead of itself -- see
+        # _run_cli_capturing_output_via_files); the model's own code call still uses pipes.
+        assert ensure_call["capture_via_files"] is True, ensure_call
+        assert code_call["capture_via_files"] is False, code_call
 
     @requires_real_bwrap
     def test_browser_exec_never_sends_model_code_when_ensure_fails(
@@ -344,7 +351,7 @@ class TestBrowserExecJailedSpawn:
 
         calls = []
 
-        def fake_run(cmd, code, env, timeout, cwd=None):
+        def fake_run(cmd, code, env, timeout, cwd=None, capture_via_files=False):
             calls.append({"argv": list(cmd), "code": code})
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="ensure failed")
 

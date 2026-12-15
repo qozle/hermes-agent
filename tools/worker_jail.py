@@ -46,13 +46,11 @@ that cookie reaches a terminal-tool command's run_env (``tools/environments/
 local.py``'s ``_make_run_env``) without ever touching this (or any) process's
 own ``os.environ``; and the file named after ``-auth`` in the argv of any
 running X server (``Xvfb``/``Xorg``/``Xvnc``/``Xtigervnc``/``Xwayland``, read
-from ``/proc/<pid>/cmdline`` — the jail never shares the host's PID namespace
-(``_base_args``'s ``pid_namespace`` flag, on by default and, as of round 3,
-with no caller left asking for the opposite: a jailed ``ps``/``kill`` reaches
-only its own command's descendants, the browser-harness daemon-ensure
-half-step included — see ``tools/browser_use_cli.py``'s ``_browser_exec_argvs``
-and this file's own ``_base_args`` docstring for why that half-step no longer
-needs the host namespace either)
+from ``/proc/<pid>/cmdline`` — the jail always gives the command its own PID
+namespace (``_base_args``'s unconditional ``--unshare-pid``): a jailed
+``ps``/``kill`` reaches only its own command's descendants, the
+browser-harness daemon-ensure half-step included — see
+``tools/browser_use_cli.py``'s ``_browser_exec_argvs``)
 — the case the other two sources both miss: a display started with an
 explicit, non-default ``-auth <file>`` whose cookie sits at neither the
 env-named path nor any Bot Desktop location (see ``_x11_authority_binds`` and
@@ -637,15 +635,15 @@ def _ssh_auth_sock_bind(uid: int) -> list[str]:
 _GUI_HANDLE_ENV_VARS = ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS")
 
 
-def _base_args(*, pid_namespace: bool = True) -> list[str]:
+def _base_args() -> list[str]:
     """Built fresh each call: cheap stat/env checks, and the PTY controlling-
     terminal decision depends on the live kernel sysctl, so this must not be a
     frozen module-level constant.
 
-    ``pid_namespace`` (default True) adds ``--unshare-pid``: the jailed command
-    gets its own PID namespace, so ``--proc /proc`` (already unconditional,
-    below) mounts a procfs scoped to THAT namespace instead of the host's --
-    the 2026-12-15 06:28 fix. Before this, a jailed command shared the host's
+    Always adds ``--unshare-pid``: the jailed command gets its own PID
+    namespace, so ``--proc /proc`` (already unconditional, below) mounts a
+    procfs scoped to THAT namespace instead of the host's -- the 2026-12-15
+    06:28 fix. Before this, a jailed command shared the host's
     PID namespace end to end: it could list and signal every process of the
     account, the gateway and the user's own ``systemd --user``
     included -- which is exactly how a jailed `pkill -u <user> -f "systemd
@@ -675,36 +673,34 @@ def _base_args(*, pid_namespace: bool = True) -> list[str]:
     --die-with-parent would silently defeat for every such command, not just
     the crash case the name suggests.
 
-    Round 1-2 kept one caller sharing the host PID namespace: the browser-harness
-    daemon-ensure half-step (``tools/browser_use_cli.py``'s ``_browser_exec_argvs``),
-    because the harness (a separate, vendored package this fork does not control)
-    self-daemonizes on its first call and PUBLISHES ITS OWN PID to a file so a later,
-    unrelated jailed call can find and stop it (``harness_pid_file``/``_own_harness_daemon``/
-    ``stop_harness_daemons``). Round 3 finding: that exception let a jailed, PID-namespaced
-    command signal ANY host pid it named, by planting a fake daemon behind a writable
-    runtime-dir symlink — the ensure step, still sharing the host namespace, ran
-    ``admin.py``'s own ``restart_daemon()``, which SIGTERMs whatever pid the "daemon"
-    reports over IPC, straight at a real host process the fake daemon simply named.
-
-    Dropped: every jailed call, the ensure half-step included, now gets the same isolated
-    namespace. This costs nothing a worker actually uses — ``_own_harness_daemon`` returns
-    False before ever reading the published pid whenever ``is_worker_process()`` is true
-    (``tools/browser_use_cli.py:724``), and this module's own jailing gate
-    (``is_dispatcher_owned_worker_process()``) is true only inside exactly that kind of
-    process — so the namespace-local pid the harness publishes from inside its own sandbox
-    (bwrap's own COMMAND always lands on pid 2 there -- measured directly) is never read by
-    anything that would misinterpret it. The harness daemon itself still survives the ensure
-    call returning: it self-daemonizes into its own detached session
-    (``ipc.spawn_kwargs()``), and a detached child outlives bwrap's own top-level process
-    exiting the same way any other backgrounded command does inside an ``--unshare-pid`` jail
-    (measured directly, round 3: a ``setsid long_runner &`` backgrounded from inside the jail
-    keeps appending to a file on the shared writable bind for several seconds after the
-    wrapping bwrap call itself has already returned). The ensure step still gets ``-P`` and
-    its own cwd/``BH_AGENT_WORKSPACE`` pinned at a fixed sentinel directory (round 2:
-    ``tools/browser_use_cli.py``'s ``_ensure_step_sentinel_dir``/``_ensure_step_env_and_cwd``)
-    — defense in depth that no longer depends on PID-namespace sharing to matter, since a
-    model-planted ``agent_helpers.py``/cwd module must never run even inside this call's own,
-    now-isolated namespace.
+    Every jailed call gets this same isolated namespace, including the
+    browser-harness daemon-ensure half-step (``tools/browser_use_cli.py``'s
+    ``_browser_exec_argvs``): the harness (a separate, vendored package this fork
+    does not control) self-daemonizes on its first call and publishes its own pid to
+    a file so a LATER, separate jailed call can find and stop it
+    (``harness_pid_file``/``_own_harness_daemon``/``stop_harness_daemons``), but
+    nothing reads that pid from inside this call's own namespace: ``_own_harness_daemon``
+    returns False before ever looking at it whenever ``is_worker_process()`` is true,
+    which is true in exactly the processes this jail ever wraps
+    (``is_dispatcher_owned_worker_process()``). A namespace-local pid (bwrap's own
+    COMMAND always lands on pid 2 inside a fresh namespace — measured directly) is
+    therefore never read by anything that would misinterpret it. The harness daemon
+    itself still survives the ensure call returning: it self-daemonizes into its own
+    detached session (``ipc.spawn_kwargs()``), and a detached child outlives bwrap's
+    own top-level process exiting the same way any other backgrounded command does
+    inside an ``--unshare-pid`` jail (measured directly: a ``setsid long_runner &``
+    backgrounded from inside the jail keeps appending to a file on the shared
+    writable bind for several seconds after the wrapping bwrap call itself has
+    already returned). The ensure step also gets ``-P`` and its own cwd/
+    ``BH_AGENT_WORKSPACE`` pinned at a fixed sentinel directory
+    (``tools/browser_use_cli.py``'s ``_ensure_step_sentinel_dir``/``_ensure_step_env_and_cwd``),
+    since a model-planted ``agent_helpers.py``/cwd module must never run even inside
+    this call's own, isolated namespace; and the call that starts the daemon captures
+    its own stdout/stderr through real files instead of pipes
+    (``_run_cli_killing_process_group``'s own ``capture_via_files``), since the
+    namespace's reaper process keeps a captured pipe's write end open for as long as
+    the daemon lives, which would otherwise make that call wait for the DAEMON to
+    exit rather than for itself.
     """
     uid = os.getuid()
     args = [
@@ -724,14 +720,13 @@ def _base_args(*, pid_namespace: bool = True) -> list[str]:
         # tmux server's socket (or anything else live there) is not reachable.
         "--tmpfs", "/tmp",
         "--tmpfs", "/var/tmp",
-    ]
-    if pid_namespace:
         # Own PID namespace: a jailed `ps`/`/proc` listing and `kill -0`/`kill`
         # reach only this command's own descendants, never the gateway, the
         # user's systemd --user, or any other process of the account (see this
         # function's own docstring for the incident this closes and why it is
         # deliberately never paired with --die-with-parent).
-        args.append("--unshare-pid")
+        "--unshare-pid",
+    ]
     # Take away the HANDLE a jailed command would otherwise use to find a local
     # GUI display and its auth cookie by name (module docstring: this does not
     # close the display's abstract-namespace socket, only the discoverable
@@ -1130,21 +1125,13 @@ def reset_probe_cache() -> None:
         _probe_result = None
 
 
-def build_jail_argv(command: list[str], *, extra_writable: list[str] | None = None,
-                    pid_namespace: bool = True) -> list[str]:
+def build_jail_argv(command: list[str], *, extra_writable: list[str] | None = None) -> list[str]:
     """The real bwrap invocation wrapping *command*.
 
     Raises :class:`WorkerJailUnavailable` when bwrap is missing or a minimal jail
     fails to build — the caller must refuse the command rather than run it bare.
-
-    ``pid_namespace`` (default True) is ``_base_args``'s own flag, forwarded
-    here. Round 1-2 had exactly one caller ask for ``pid_namespace=False`` (the
-    browser-harness daemon-ensure half-step); round 3 closed that exception after
-    measuring it let a jailed, PID-namespaced command signal an arbitrary host pid
-    through it (see ``_base_args``'s own docstring) — every caller in this codebase
-    takes the default, isolated namespace today. The parameter itself stays: a test
-    exercises both branches directly (``tests/tools/test_worker_jail.py``), and it
-    remains the mechanism a future legitimately-shared-namespace need would use.
+    Every caller gets the same isolated PID namespace (``_base_args``'s own,
+    unconditional ``--unshare-pid``) — there is no shared-namespace escape hatch.
     """
     usable, reason = _bwrap_usable()
     if not usable:
@@ -1152,7 +1139,7 @@ def build_jail_argv(command: list[str], *, extra_writable: list[str] | None = No
     bwrap = shutil.which("bwrap")
     pairs = writable_allowlist_pairs(extra_writable)
     writable_dirs: list[str] = []
-    args = [bwrap, *_base_args(pid_namespace=pid_namespace)]
+    args = [bwrap, *_base_args()]
     for real, literal, git_dir_only in pairs:
         real_path = Path(real)
         looks_like_git = _looks_like_git_dir(real_path)
@@ -1185,8 +1172,7 @@ def build_jail_argv(command: list[str], *, extra_writable: list[str] | None = No
     return args
 
 
-def wrap_worker_subprocess_argv(command: list[str], *, extra_writable: list[str] | None = None,
-                                pid_namespace: bool = True) -> list[str]:
+def wrap_worker_subprocess_argv(command: list[str], *, extra_writable: list[str] | None = None) -> list[str]:
     """Entry point for every local-backend subprocess spawn (the terminal tool's
     foreground and background commands, the execute_code kernel, browser_exec's
     harness CLI process): *command* unchanged outside a dispatcher-owned worker
@@ -1195,14 +1181,9 @@ def wrap_worker_subprocess_argv(command: list[str], *, extra_writable: list[str]
     switch is on but no working jail can be built. Never a silent bare run when
     jailing is required.
 
-    ``pid_namespace`` (default True, forwarded to ``build_jail_argv`` /
-    ``_base_args``): every call site in this codebase keeps the default today.
-    Round 1-2 had one exception (``browser_use_cli.py``'s daemon-ensure half-step,
-    ``_browser_exec_argvs``'s *ensure_argv*, passing False); round 3 closed it
-    after measuring that the shared namespace let a jailed, PID-namespaced
-    command signal an arbitrary host pid through that half-step — see
-    ``_base_args``'s own docstring for the finding and why dropping the
-    exception costs nothing a worker actually uses.
+    Every call site gets the same isolated PID namespace (forwarded to
+    ``build_jail_argv`` / ``_base_args``) — there is no shared-namespace
+    exception anywhere in this codebase.
 
     The jailed argv is additionally wrapped in its own ``systemd-run --user
     --scope`` with a ``MemoryMax`` cap (``_memory_capped_scope_argv``), so a
@@ -1225,7 +1206,7 @@ def wrap_worker_subprocess_argv(command: list[str], *, extra_writable: list[str]
     """
     if not jail_required():
         return command
-    argv = build_jail_argv(command, extra_writable=extra_writable, pid_namespace=pid_namespace)
+    argv = build_jail_argv(command, extra_writable=extra_writable)
     return _memory_capped_scope_argv(argv)
 
 

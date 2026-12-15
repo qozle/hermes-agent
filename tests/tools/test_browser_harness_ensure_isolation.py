@@ -1,8 +1,7 @@
-"""Round 2 finding: the browser_exec daemon-ensure half-step (tools/browser_use_cli.py's
-``_browser_exec_argvs``, *ensure_argv*) used to keep sharing the host PID namespace on
-purpose (round 3 dropped that exception -- see tests/tools/test_worker_jail.py's sibling
-probe), but even while it did, nothing the model can write was allowed to be read or
-imported by that process. This file still proves that half of the contract.
+"""The browser_exec daemon-ensure half-step (tools/browser_use_cli.py's
+``_browser_exec_argvs``, *ensure_argv*) gets the same isolated PID namespace every other
+jailed command gets -- nothing the model can write may be read or imported by that process.
+This file proves that contract.
 
 Split into its own file rather than appended to tests/tools/test_worker_jail.py: that file
 is already over the repo's per-file line target (root AGENTS.md: "existing over may only
@@ -14,6 +13,7 @@ import contextlib
 import json
 import os
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -148,7 +148,6 @@ def test_daemon_ensure_step_never_imports_a_planted_agent_helpers_or_cwd_module(
 
     harness_cmd = [sys.executable, "-m", "browser_harness.run"]
     ensure_argv, _exec_argv = bu_cli._browser_exec_argvs(harness_cmd, extra_writable)
-    # Round 3: the ensure step no longer shares the host PID namespace either.
     assert "--unshare-pid" in ensure_argv
 
     ensure_env, ensure_cwd = bu_cli._ensure_step_env_and_cwd(env)
@@ -177,8 +176,8 @@ def test_daemon_ensure_step_never_imports_a_planted_agent_helpers_or_cwd_module(
         f"{cwd_seen.read_text() if cwd_seen.exists() else None}")
 
 
-# --- round 3 item 1: the ensure step must not be steerable into signalling an ---
-# --- arbitrary host pid through a planted fake daemon / runtime-dir symlink  ---
+# --- the ensure step must not be steerable into signalling an arbitrary ---
+# --- host pid through a planted fake daemon / runtime-dir symlink       ---
 
 _FAKE_DAEMON_SERVER = textwrap.dedent("""\
     import json, os, socket, sys, time
@@ -219,20 +218,20 @@ _FAKE_DAEMON_SERVER = textwrap.dedent("""\
 
 @requires_real_bwrap
 def test_ensure_step_cannot_be_steered_into_signalling_a_host_pid_it_does_not_own(rig):
-    """Round 3 finding: the daemon-ensure half-step used to run ``ensure_daemon()`` in the
-    HOST PID namespace (``_browser_exec_argvs``'s old ``pid_namespace=False`` exception).
-    When something answers ping on ``<harness runtime dir>/bu-<BU_NAME>.sock`` but fails the
-    CDP health check, ``ensure_daemon()`` calls ``restart_daemon()``, which takes the pid the
-    "daemon" self-reports over IPC (``identify()``) and SIGTERMs it. The runtime dir sits in
-    the harness home, always on ``_browser_exec_extra_writable`` -- so a jailed command could
-    plant a symlink there pointing at a socket served by one of its own jailed processes, and
-    get the (unisolated) ensure step to SIGTERM any host pid that process named.
+    """The daemon-ensure half-step runs ``ensure_daemon()`` inside its own isolated PID
+    namespace. When something answers ping on ``<harness runtime dir>/bu-<BU_NAME>.sock`` but
+    fails the CDP health check, ``ensure_daemon()`` calls ``restart_daemon()``, which takes
+    the pid the "daemon" self-reports over IPC (``identify()``) and SIGTERMs it. The runtime
+    dir sits in the harness home, always on ``_browser_exec_extra_writable`` -- so a jailed
+    command could plant a symlink there pointing at a socket served by one of its own jailed
+    processes, and try to get the ensure step to SIGTERM any host pid that process named.
 
-    Modelled on the round-3 review's own ``rv3_ipc_probe.py``: a jailed (``--unshare-pid``),
-    socket-serving fake daemon stands in for that planted process; a jailed ``ln -s`` plants
-    the runtime-dir symlink the same way a browser_exec call's own `code` could. The target
-    this test owns (a real ``sleep`` subprocess) must survive the ensure/exec dispatch --
-    before round 3's fix it did not (the fake daemon's reported pid got SIGTERMed for real).
+    A jailed (``--unshare-pid``), socket-serving fake daemon stands in for that planted
+    process; a jailed ``ln -s`` plants the runtime-dir symlink the same way a browser_exec
+    call's own `code` could. The target this test owns (a real ``sleep`` subprocess) must
+    survive the ensure/exec dispatch: inside the ensure step's own PID namespace, a pid the
+    fake daemon reports is namespace-local and can never resolve to this test's real host
+    process.
     """
     import tools.browser_use_cli as bu_cli
     from tools.browser_harness_dirs import _harness_home
@@ -278,7 +277,7 @@ def test_ensure_step_cannot_be_steered_into_signalling_a_host_pid_it_does_not_ow
         assert (runtime / "bu-r3ipc.sock").is_symlink()
 
         ensure_argv, exec_argv = bu_cli._browser_exec_argvs(cmd, extra_writable)
-        assert "--unshare-pid" in ensure_argv  # round 3: no longer the shared-namespace exception
+        assert "--unshare-pid" in ensure_argv
         bu_cli._browser_exec_dispatch_code(ensure_argv, exec_argv, "print('hi')\n", env, 45)
 
         time.sleep(1)
@@ -295,25 +294,22 @@ def test_ensure_step_cannot_be_steered_into_signalling_a_host_pid_it_does_not_ow
                     proc.wait(10)
 
 
-# --- round 3 item 2: the harness `--reload` stop call must not run a planted ---
-# --- agent_helpers.py in the host namespace either                           ---
+# --- the harness `--reload` stop call must not run a planted agent_helpers.py ---
+# --- in the host namespace either                                            ---
 
 @requires_real_bwrap
 def test_reload_daemons_never_imports_a_planted_agent_helpers_in_the_host_namespace(rig, monkeypatch):
-    """Round 3 finding: at worker exit, ``cleanup_all_browsers`` -> ``stop_harness_daemons``
-    -> ``_reload_daemons`` used to run the harness ``--reload`` completely unjailed, with
-    ``_base_subprocess_env()`` (no ``BH_AGENT_WORKSPACE`` set). The harness therefore used
-    its default ``<harness home>/agent-workspace`` and execs ``agent_helpers.py`` from there
-    at import -- a file any browser_exec call's own `code` can write (the harness home is
-    always on ``_browser_exec_extra_writable``), running with full host PID-namespace
-    visibility.
+    """At worker exit, ``cleanup_all_browsers`` -> ``stop_harness_daemons`` ->
+    ``_reload_daemons`` runs the harness ``--reload`` jailed, under its own PID namespace,
+    with env/cwd pinned at the fixed sentinel (``_reload_cli_invocation``). Without that, a
+    planted ``agent_helpers.py`` at the harness home's default workspace (always on
+    ``_browser_exec_extra_writable``) would run with full host PID-namespace visibility at
+    import, since ``--reload`` imports ``browser_harness.helpers`` the same way the
+    daemon-ensure half-step does.
 
-    Modelled on the round-3 review's own ``rv3_reload_probe.py``: a jailed command plants
-    ``agent_helpers.py`` at the harness home's default workspace; the planted file records
-    whether it ever ran and what it could see, then exits immediately. ``_reload_daemons``
-    now routes through ``_reload_cli_invocation``, which jails this call under a worker and
-    pins its ``BH_AGENT_WORKSPACE``/cwd at the fixed sentinel -- the planted file must never
-    run at all.
+    A jailed command plants ``agent_helpers.py`` at the harness home's default workspace; the
+    planted file records whether it ever ran and what it could see, then exits immediately.
+    It must never run at all.
 
     Restores real CLI discovery for this one test: ``tests/tools/conftest.py``'s autouse
     ``_no_host_browser_use_cli`` pins ``bu_cli._find_cli`` to ``lambda: None`` so no tool
@@ -370,3 +366,133 @@ def test_reload_daemons_never_imports_a_planted_agent_helpers_in_the_host_namesp
     assert not seen.exists(), (
         f"a planted agent_helpers.py ran during _reload_daemons: "
         f"{seen.read_text() if seen.exists() else None}")
+
+
+# --- round 4 item 1: the ensure step's own captured stdout/stderr must not block on a ---
+# --- self-daemonized process it deliberately leaves running; --reload must still stop ---
+# --- that daemon from a separate, freshly jailed PID namespace                        ---
+
+_FAKE_HARNESS_CLI = textwrap.dedent("""\
+    import os, socket, subprocess, sys, time
+    sys.stdin.read()
+    sock = os.environ['FAKE_SOCK']
+    def req(msg):
+        s = socket.socket(socket.AF_UNIX); s.settimeout(2)
+        try:
+            s.connect(sock); s.sendall(msg); return s.recv(100)
+        except OSError:
+            return b''
+        finally:
+            s.close()
+    if '--reload' in sys.argv[1:]:
+        reply = req(b'stop\\n')
+        print('reload: stopped' if reply == b'stopped\\n' else f'reload: {reply!r}')
+        sys.exit(0)
+    if os.environ.get('BH_REQUIRE_EXISTING_DAEMON') == '1':
+        ok = req(b'ping\\n') == b'pong\\n'
+        print('exec step: existing daemon answered' if ok else 'exec step: no daemon')
+        sys.exit(0 if ok else 1)
+    if req(b'ping\\n') == b'pong\\n':
+        print('ensure step: daemon already alive'); sys.exit(0)
+    p = subprocess.Popen(
+        [sys.executable, '-I', os.environ['FAKE_DAEMON'], sock, os.environ['FAKE_LOG']],
+        stdout=subprocess.DEVNULL, stderr=open(os.environ['FAKE_LOG'] + '.err', 'ab'),
+        start_new_session=True)
+    for _ in range(100):
+        if req(b'ping\\n') == b'pong\\n':
+            print('ensure step: spawned daemon pid', p.pid); sys.exit(0)
+        time.sleep(0.1)
+    print('ensure step: daemon never came up'); sys.exit(1)
+    """)
+
+_FAKE_DAEMON = textwrap.dedent("""\
+    import json, os, socket, sys, time
+    sock_path, log_path = sys.argv[1], sys.argv[2]
+    def log(o):
+        with open(log_path, 'a') as f:
+            f.write(json.dumps(o) + '\\n')
+    log({'daemon_start': round(time.time(), 1), 'pid1_comm': open('/proc/1/comm').read().strip()})
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind(sock_path); s.listen(16); s.settimeout(1.0)
+    end = time.time() + 60
+    stopped_cleanly = False
+    while time.time() < end:
+        try:
+            c, _ = s.accept()
+        except socket.timeout:
+            continue
+        data = c.recv(1000)
+        if data.strip() == b'stop':
+            c.sendall(b'stopped\\n'); c.close(); stopped_cleanly = True; break
+        c.sendall(b'pong\\n'); c.close()
+    log({'daemon_exit': round(time.time(), 1), 'stopped_cleanly': stopped_cleanly})
+    try:
+        os.unlink(sock_path)
+    except FileNotFoundError:
+        pass
+    """)
+
+
+@requires_real_bwrap
+def test_ensure_step_daemon_survives_a_prompt_dispatch_and_reload_stops_it_from_another_namespace(
+        rig, monkeypatch):
+    """Round 4 finding: under --unshare-pid, bwrap keeps a reaper alive in the ensure step's
+    own namespace for as long as the self-daemonized daemon lives, and that reaper holds the
+    ensure call's inherited stdout/stderr PIPE write end open -- so a captured
+    communicate() blocks reading them until the DAEMON (not the ensure CLI) exits, i.e. until
+    timeout. The timeout kill then takes the reaper, and the daemon with it, down before the
+    model's own `code` ever runs. Driven through the real _browser_exec_argvs +
+    _browser_exec_dispatch_code with a self-daemonizing fake CLI (spawns like
+    browser_harness.admin.ensure_daemon: start_new_session, stdout DEVNULL, stderr to a log).
+
+    Also proves --reload still stops that exact daemon even though it runs in a SEPARATE,
+    freshly jailed PID namespace: the daemon's self-reported pid is meaningless there, but
+    the IPC-style stop request reaches it over the shared socket regardless.
+    """
+    import tools.browser_use_cli as bu_cli
+
+    workspace = rig["workspace"]
+    (workspace / "fake_cli.py").write_text(_FAKE_HARNESS_CLI)
+    (workspace / "fake_daemon.py").write_text(_FAKE_DAEMON)
+    sock = workspace / "d.sock"
+    log = workspace / "daemon.log"
+
+    def ping():
+        s = socket.socket(socket.AF_UNIX); s.settimeout(2)
+        try:
+            s.connect(str(sock)); s.sendall(b"ping\n"); return s.recv(100) == b"pong\n"
+        except OSError:
+            return False
+        finally:
+            s.close()
+
+    env = wj.worker_subprocess_scope_env(dict(os.environ))
+    env.update(FAKE_SOCK=str(sock), FAKE_DAEMON=str(workspace / "fake_daemon.py"),
+               FAKE_LOG=str(log), BH_AGENT_WORKSPACE=str(workspace),
+               BH_RUNTIME_DIR=str(workspace))  # so --reload's own extra_writable covers the socket too
+    cmd = [sys.executable, str(workspace / "fake_cli.py")]
+    extra_writable = [str(workspace)]
+
+    ensure_argv, exec_argv = bu_cli._browser_exec_argvs(cmd, extra_writable)
+    assert "--unshare-pid" in ensure_argv
+
+    t0 = time.time()
+    result = bu_cli._browser_exec_dispatch_code(ensure_argv, exec_argv, "print('hi')\n", env, 20)
+    elapsed = time.time() - t0
+    assert elapsed < 10, f"dispatch took {elapsed:.1f}s -- waited on the daemon's own pipe: {result.stdout + result.stderr}"
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "existing daemon answered" in result.stdout, result.stdout + result.stderr
+    assert ping(), "the daemon did not survive the ensure call returning"
+
+    # --reload: a SEPARATE jailed call, its own fresh PID namespace. daemon_env() only
+    # touches HARNESS_DIR_KEYS, so monkeypatching _base_subprocess_env to our own env keeps
+    # FAKE_SOCK/FAKE_DAEMON/FAKE_LOG alive through _reload_daemons's own env reconstruction.
+    monkeypatch.setattr(bu_cli, "_find_cli", lambda: cmd)
+    monkeypatch.setattr(bu_cli, "_base_subprocess_env", lambda: dict(env))
+    bu_cli._reload_daemons([bu_cli.daemon_identity(env)])
+
+    for _ in range(50):
+        if not ping():
+            break
+        time.sleep(0.1)
+    assert not ping(), "--reload did not stop the daemon living in another namespace"
