@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -904,6 +905,12 @@ def test_build_jail_argv_shape(monkeypatch, tmp_path):
     argv = wj.build_jail_argv(["bash", "-c", "true"])
     assert argv[0] == "/usr/bin/bwrap"
     assert "--ro-bind" in argv and argv[argv.index("--ro-bind") + 1: argv.index("--ro-bind") + 3] == ["/", "/"]
+    # Own PID namespace by default (a jailed command must not see or signal
+    # the account's other processes); never paired with --die-with-parent
+    # (see _base_args's own docstring for why that would kill a
+    # legitimately-detached background command the instant this one call
+    # returns, worker-process survival aside).
+    assert "--unshare-pid" in argv
     assert "--die-with-parent" not in argv
     # /run/user/<uid>, /tmp and /var/tmp are hidden behind a private tmpfs, never a
     # real bind of the host's own copy (the escape-vector fix).
@@ -1336,6 +1343,128 @@ class TestLiveJailProbe:
         result = self._run(f"echo ok > {rig['workspace']}/probe.txt && cat {rig['workspace']}/probe.txt")
         assert result.returncode == 0, result.stdout + result.stderr
         assert result.stdout.strip() == "ok"
+
+    # --- a jailed command must not see or signal the account's other
+    # processes (the 2026-12-15 06:28 outage) ---
+
+    def test_jailed_command_cannot_see_or_signal_other_host_processes(self, rig):
+        """2026-12-15 06:28: a card worker ran `pkill -u <user> -f
+        "/lib/systemd/systemd --user"` from inside the jail to stop a test
+        daemon it had started; the pattern also matched the REAL user service
+        manager, which stopped every user service -- the gateway included --
+        because the jail shared the host's PID namespace end to end: a jailed
+        command could list and signal every process of the account.
+
+        Proof, through the real ``wrap_worker_subprocess_argv`` spawn path
+        (``--unshare-pid``, on by default — ``tools/worker_jail.py::_base_args``):
+        this TEST's own (real host) pid -- a process of the account that is
+        none of the jailed command's business -- is neither listed in its
+        `/proc` nor signalable with `kill -0` (ESRCH: no such process, from
+        the jailed command's own point of view).
+
+        ``kill -0 1`` from inside is deliberately NOT asserted to fail: pid 1
+        inside an ``--unshare-pid`` jail is bwrap's own minimal reaper, a
+        LEGITIMATE member of THIS ONE command's own sandbox (bwrap(1): "bwrap
+        is running a minimal pid 1 process ... responsible for reaping
+        zombies") -- not the host's real init/systemd, and signaling it is
+        signaling its own command's tree, not another process of the account.
+        What actually proves the two are different processes is comparing
+        ``/proc/1/comm`` from both sides: the host's real pid 1 (captured
+        here, outside the jail) is never what the jailed command's own "1"
+        names.
+        """
+        host_pid = os.getpid()
+        with open("/proc/1/comm", encoding="utf-8") as f:
+            host_pid1_comm = f.read().strip()
+        probe_py = textwrap.dedent(f"""\
+            import json
+            import os
+
+            def signalable(pid):
+                try:
+                    os.kill(pid, 0)
+                    return True
+                except ProcessLookupError:
+                    return False
+                except PermissionError:
+                    return True  # exists (and is reachable enough to matter), just not ours to touch
+
+            result = {{
+                "pids": sorted(int(p) for p in os.listdir("/proc") if p.isdigit()),
+                "own_host_pid_signalable": signalable({host_pid}),
+                "pid1_signalable": signalable(1),
+            }}
+            try:
+                with open("/proc/1/comm", encoding="utf-8") as f:
+                    result["pid1_comm"] = f.read().strip()
+            except OSError:
+                result["pid1_comm"] = None
+            print(json.dumps(result))
+            """)
+        result = self._run(f"python3 -c {shlex.quote(probe_py)}")
+        assert result.returncode == 0, result.stdout + result.stderr
+        seen = json.loads(result.stdout)
+        assert host_pid not in seen["pids"], seen
+        assert seen["own_host_pid_signalable"] is False, seen
+        assert seen["pid1_comm"] != host_pid1_comm, seen
+
+    def test_browser_exec_style_jailed_command_cannot_see_or_signal_other_host_processes(self, rig):
+        """browser_exec's harness CLI process is the one that evaluates the model's own
+        `code` (tools/browser_use_cli.py's own comment on its call site says so): it must
+        be as isolated as every other jailed command, exactly like the sibling test just
+        above. The daemon-ensure half-step gets the same isolated namespace as the model's
+        own code call -- no caller is left asking for the host's shared namespace -- closing
+        the vector where a jailed command could reach it through a planted runtime-dir
+        symlink and get it to signal a host pid (see the sibling probe just below for that
+        half of the contract).
+
+        Proof mirrors the sibling test above, but drives the probe through BOTH elements
+        ``tools.browser_use_cli._browser_exec_argvs`` returns, so a regression that dropped
+        ``--unshare-pid`` from either call (or any other jail bypass specific to
+        browser_exec's own wrapping) would be caught here even if the generic jail builder
+        above stayed correct.
+        """
+        from tools.browser_use_cli import _browser_exec_argvs
+        host_pid = os.getpid()
+        with open("/proc/1/comm", encoding="utf-8") as f:
+            host_pid1_comm = f.read().strip()
+        probe_py = textwrap.dedent(f"""\
+            import json
+            import os
+
+            def signalable(pid):
+                try:
+                    os.kill(pid, 0)
+                    return True
+                except ProcessLookupError:
+                    return False
+                except PermissionError:
+                    return True  # exists (and is reachable enough to matter), just not ours to touch
+
+            result = {{
+                "pids": sorted(int(p) for p in os.listdir("/proc") if p.isdigit()),
+                "own_host_pid_signalable": signalable({host_pid}),
+            }}
+            try:
+                with open("/proc/1/comm", encoding="utf-8") as f:
+                    result["pid1_comm"] = f.read().strip()
+            except OSError:
+                result["pid1_comm"] = None
+            print(json.dumps(result))
+            """)
+        shell_cmd = f"python3 -c {shlex.quote(probe_py)}"
+        ensure_argv, exec_argv = _browser_exec_argvs(["bash", "-c", shell_cmd], [])
+        # The split is still real (different cwd/env/argv -P), but both halves get the
+        # same isolated PID namespace -- no caller shares the host's.
+        assert "--unshare-pid" in ensure_argv
+        assert "--unshare-pid" in exec_argv
+        run_env = wj.worker_subprocess_scope_env(dict(os.environ))
+        result = subprocess.run(exec_argv, capture_output=True, text=True, timeout=30, env=run_env)
+        assert result.returncode == 0, result.stdout + result.stderr
+        seen = json.loads(result.stdout)
+        assert host_pid not in seen["pids"], seen
+        assert seen["own_host_pid_signalable"] is False, seen
+        assert seen["pid1_comm"] != host_pid1_comm, seen
 
     # --- memory-cap scope: give every worker command its own cgroup (#114892) ---
 
