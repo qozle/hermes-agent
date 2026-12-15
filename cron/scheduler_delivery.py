@@ -17,6 +17,7 @@ import os
 import threading
 from dataclasses import dataclass
 from typing import Any, List, Optional
+from cron import scheduler_delivery_mirror as _mirror
 
 
 # Log-record parity with the origin module.
@@ -181,14 +182,13 @@ def _redact_cron_payload(text: str, what: str) -> str:
 
 
 def _cron_display_name(job: dict) -> str:
-    """Job name/id as it appears in outward-facing text. The mirror sinks and the thread title
-    splice the job *name* around the redacted payload, and the name is user-controlled config — a
-    name embedding a credential would re-leak it next to the scrubbed body."""
+    """Job name/id as it appears in outward-facing text; splices the redacted payload in the
+    mirror sinks and thread title — a name embedding a credential would re-leak it there."""
     return _redact_cron_payload(job.get("name") or job.get("id", "cron"), "job name")
 
 
 def _cron_mirror_message(job: dict, text: str) -> str:
-    return f"[Cron delivery: {_cron_display_name(job)}]\n{text}"
+    return _mirror.build_mirror_message(_cron_display_name(job), text)
 
 
 def _maybe_mirror_cron_delivery(
