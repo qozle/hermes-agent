@@ -46,8 +46,12 @@ that cookie reaches a terminal-tool command's run_env (``tools/environments/
 local.py``'s ``_make_run_env``) without ever touching this (or any) process's
 own ``os.environ``; and the file named after ``-auth`` in the argv of any
 running X server (``Xvfb``/``Xorg``/``Xvnc``/``Xtigervnc``/``Xwayland``, read
-from ``/proc/<pid>/cmdline`` — this jail shares the host's PID namespace, so a
-jailed ``ps`` already shows that argv regardless of anything this file does)
+from ``/proc/<pid>/cmdline`` — the default jail no longer shares the host's
+PID namespace (``_base_args``'s ``pid_namespace`` flag, on by default: a
+jailed ``ps`` sees only its own command's descendants), but the one jail that
+keeps ``pid_namespace=False`` — the browser-harness CLI wrap, which must share
+the host PID namespace so its self-daemonizing process can publish a pid the
+unjailed host side can later find — still sees that argv the same as before)
 — the case the other two sources both miss: a display started with an
 explicit, non-default ``-auth <file>`` whose cookie sits at neither the
 env-named path nor any Bot Desktop location (see ``_x11_authority_binds`` and
@@ -55,7 +59,8 @@ env-named path nor any Bot Desktop location (see ``_x11_authority_binds`` and
 covered: a cookie COPY at a path none of the three sources names; a cookie
 that happens to sit inside this invocation's own writable allow-list (left
 alone on purpose — not this function's business); the X server's argv itself,
-still visible to a jailed ``ps`` because this jail has no PID namespace; and
+still visible to a jailed ``ps`` sharing the host PID namespace (today, only
+the browser-harness wrap — see above); and
 the abstract socket itself for a display with no authentication at all, or
 one whose number a jailed command guesses (X11 access control is opt-in per
 display) — a host configuration question (turn on real authentication for
@@ -631,10 +636,57 @@ def _ssh_auth_sock_bind(uid: int) -> list[str]:
 _GUI_HANDLE_ENV_VARS = ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS")
 
 
-def _base_args() -> list[str]:
+def _base_args(*, pid_namespace: bool = True) -> list[str]:
     """Built fresh each call: cheap stat/env checks, and the PTY controlling-
     terminal decision depends on the live kernel sysctl, so this must not be a
-    frozen module-level constant."""
+    frozen module-level constant.
+
+    ``pid_namespace`` (default True) adds ``--unshare-pid``: the jailed command
+    gets its own PID namespace, so ``--proc /proc`` (already unconditional,
+    below) mounts a procfs scoped to THAT namespace instead of the host's --
+    the 2026-12-15 06:28 fix (card t_f27c5b93). Before this, a jailed command
+    shared the host's PID namespace end to end: it could list and signal every
+    process of the account, the gateway and the user's own ``systemd --user``
+    included -- which is exactly how a jailed `pkill -u maxterd -f "systemd
+    --user"` (meant to stop a test daemon) also matched and stopped the real
+    user service manager that morning, taking the gateway down with it until a
+    human logged in over ssh. With the namespace, a jailed `ps`/`kill -0`/
+    `/proc` listing sees only its own command's descendants; the X-server-argv
+    residual the module docstring and ``_x11_server_auth_files`` used to name
+    (\"still visible to a jailed ps because this jail has no PID namespace\")
+    is closed by the same change, not a separate fix.
+
+    Deliberately NOT paired with ``--die-with-parent`` (confirmed live,
+    2026-12-15: bwrap's own docs say --die-with-parent kills every sandboxed
+    process \"when bwrap OR bwrap's parent dies\", and the unprivileged outer
+    bwrap process it actually spawns exits as soon as the given COMMAND exits
+    -- long before any detached grandchild inside the new namespace is done.
+    Measured directly: a `setsid long_runner &` backgrounded from inside an
+    `--unshare-pid` jail survives past the wrapping bwrap call returning (the
+    namespace's own internal reaper keeps it alive, exactly as bwrap's man
+    page describes -- \"the pid 1 process exits ... when there are no other
+    processes in the sandbox left\"); add --die-with-parent and it is SIGKILLed
+    immediately instead, regardless of whether the worker process that spawned
+    bwrap ever dies at all. A dispatcher-owned worker's own long-running
+    background command (`terminal(background=true)`) needs exactly this
+    survival -- the restart-safe systemd scope (``_memory_capped_scope_argv``)
+    exists so it can keep running past the worker process's own exit, which
+    --die-with-parent would silently defeat for every such command, not just
+    the crash case the name suggests.
+
+    The one caller that asks for ``pid_namespace=False`` is the browser-harness
+    CLI wrap (``tools/browser_use_cli.py``): the harness (a separate, vendored
+    package this fork does not control) self-daemonizes on its first call and
+    PUBLISHES ITS OWN PID to a file so a later, unrelated jailed call can find
+    and stop it (``harness_pid_file``/``_own_harness_daemon``/
+    ``stop_harness_daemons``). Under a PID namespace the daemon would publish
+    its NAMESPACE-LOCAL pid (bwrap's own COMMAND always lands on pid 2 inside
+    the new namespace -- measured directly), a small number meaningless (or
+    worse, misleading: it could name an unrelated real process) from the
+    unjailed host-side Python that later tries to signal it by that pid. That
+    one call therefore keeps sharing the host PID namespace -- the one
+    documented exception, not a reason to drop the namespace everywhere else.
+    """
     uid = os.getuid()
     args = [
         "--ro-bind", "/", "/",
@@ -654,6 +706,13 @@ def _base_args() -> list[str]:
         "--tmpfs", "/tmp",
         "--tmpfs", "/var/tmp",
     ]
+    if pid_namespace:
+        # Own PID namespace: a jailed `ps`/`/proc` listing and `kill -0`/`kill`
+        # reach only this command's own descendants, never the gateway, the
+        # user's systemd --user, or any other process of the account (see this
+        # function's own docstring for the incident this closes and why it is
+        # deliberately never paired with --die-with-parent).
+        args.append("--unshare-pid")
     # Take away the HANDLE a jailed command would otherwise use to find a local
     # GUI display and its auth cookie by name (module docstring: this does not
     # close the display's abstract-namespace socket, only the discoverable
@@ -832,19 +891,25 @@ def _is_regular_xauth_like_file(path: str) -> bool:
 def _x11_server_auth_files(proc_root: str = "/proc") -> list[str]:
     """The file named after ``-auth`` in the argv of every running X server
     process, read straight from ``<proc_root>/<pid>/cmdline`` (the NUL-
-    separated argv Linux exposes per process — the same source a jailed
-    ``ps`` already reads, since this jail shares the host's PID namespace;
-    this function exists only to hide the FILE that argv names, never the
-    argv itself — see ``_x11_authority_binds``).
+    separated argv Linux exposes per process — this function itself runs at
+    the HOST level, while building the jail's own argv, so it sees every
+    process regardless of which namespace spawned it, the same as any other
+    system-wide ``/proc`` scan; a jailed ``ps`` sees it too only when that
+    jailed command shares the host's PID namespace — today, only the
+    browser-harness CLI wrap, see ``_base_args``'s docstring. This function
+    exists only to hide the FILE that argv names, never the argv itself —
+    see ``_x11_authority_binds``).
 
     Both the process's identity and the ``-auth`` value itself are input
     THE PROCESS BEING SCANNED CHOSE, not a fact this jail can trust on its
     own: ``argv[0]`` is one `exec -a NAME` away from reading ``Xvfb`` for a
     process that is nothing of the kind, and the ``-auth`` argument is free
     text that needs no file on disk at all (round 3 security review — a
-    command running INSIDE a jail is one shell line away from starting such
-    a process, because this jail shares the host's PID namespace by design).
-    So a process counts as an X server only when BOTH
+    command running inside ANY jailed command's own process tree can start
+    such a process, and it is still visible to this HOST-level scanner
+    regardless of whether that jailed command's own PID namespace is shared
+    or private: an ancestor namespace always sees every descendant namespace's
+    processes, by construction). So a process counts as an X server only when BOTH
     ``os.path.basename(argv[0])`` AND ``os.path.basename(os.readlink(.../exe))``
     are one of ``_X11_SERVER_BASENAMES`` (Xvfb, Xorg, Xvnc, Xtigervnc,
     Xwayland) — ``argv[0]`` is forgeable, ``/proc/<pid>/exe`` names the real
@@ -868,7 +933,8 @@ def _x11_server_auth_files(proc_root: str = "/proc") -> list[str]:
     controls a real X-server binary's PID (none of these processes run as
     this jail's confined party in the first place) still passes every check
     here, and the argv of a genuine or forged candidate alike stays visible
-    to a jailed ``ps`` regardless (no --unshare-pid) — see the module and
+    to a jailed ``ps`` that shares the host PID namespace (today, only the
+    browser-harness wrap — see the module and
     ``_x11_authority_binds`` docstrings for the full residual.
     """
     found: list[str] = []
@@ -938,9 +1004,10 @@ def _x11_authority_binds(writable_dirs: list[str], uid: int, proc_root: str = "/
     cookie sits at neither the env-named path, ``~/.Xauthority``, nor any Bot
     Desktop location — the live case the round 2 review measured (a host
     with no Bot Desktop and no XAUTHORITY set, where a real X server still
-    listens with its own ``-auth`` cookie). The jail shares the host's PID
-    namespace (no --unshare-pid), so a jailed ``ps`` already shows that
-    server's argv; reading ``/proc/<pid>/cmdline`` here only to hide the FILE
+    listens with its own ``-auth`` cookie). A jailed ``ps`` sharing the host's
+    PID namespace (today, only the browser-harness CLI wrap — see
+    ``_base_args``'s docstring) already shows that server's argv; reading
+    ``/proc/<pid>/cmdline`` here only to hide the FILE
     it names, not the argv itself. Unlike the other two, THIS source is input
     a process running inside a jail can choose (round 3 security review: one
     ``exec -a Xvfb ... -auth <anything>`` line, no file on disk required) —
@@ -963,7 +1030,8 @@ def _x11_authority_binds(writable_dirs: list[str], uid: int, proc_root: str = "/
     this function's business); a GENUINE X server's own real cookie file can
     still be named by a forged process and gets hidden (working as intended,
     not a gap); the X server's argv itself, still visible to a jailed ``ps``
-    because this jail has no PID namespace; and the display's
+    that shares the host PID namespace (today, only the browser-harness
+    wrap); and the display's
     abstract-namespace socket itself for a display with no authentication at
     all, or one whose number a jailed command guesses (module docstring) —
     none of that is something this filesystem-only jail can close.
@@ -1043,11 +1111,17 @@ def reset_probe_cache() -> None:
         _probe_result = None
 
 
-def build_jail_argv(command: list[str], *, extra_writable: list[str] | None = None) -> list[str]:
+def build_jail_argv(command: list[str], *, extra_writable: list[str] | None = None,
+                    pid_namespace: bool = True) -> list[str]:
     """The real bwrap invocation wrapping *command*.
 
     Raises :class:`WorkerJailUnavailable` when bwrap is missing or a minimal jail
     fails to build — the caller must refuse the command rather than run it bare.
+
+    ``pid_namespace`` (default True) is ``_base_args``'s own flag, forwarded
+    here so a caller whose command legitimately cannot run inside one (today,
+    only the browser-harness CLI wrap — see ``_base_args``'s docstring) can
+    ask for the shared-PID-namespace jail of the other wraps unchanged.
     """
     usable, reason = _bwrap_usable()
     if not usable:
@@ -1055,7 +1129,7 @@ def build_jail_argv(command: list[str], *, extra_writable: list[str] | None = No
     bwrap = shutil.which("bwrap")
     pairs = writable_allowlist_pairs(extra_writable)
     writable_dirs: list[str] = []
-    args = [bwrap, *_base_args()]
+    args = [bwrap, *_base_args(pid_namespace=pid_namespace)]
     for real, literal, git_dir_only in pairs:
         real_path = Path(real)
         looks_like_git = _looks_like_git_dir(real_path)
@@ -1088,7 +1162,8 @@ def build_jail_argv(command: list[str], *, extra_writable: list[str] | None = No
     return args
 
 
-def wrap_worker_subprocess_argv(command: list[str], *, extra_writable: list[str] | None = None) -> list[str]:
+def wrap_worker_subprocess_argv(command: list[str], *, extra_writable: list[str] | None = None,
+                                pid_namespace: bool = True) -> list[str]:
     """Entry point for every local-backend subprocess spawn (the terminal tool's
     foreground and background commands, the execute_code kernel, browser_exec's
     harness CLI process): *command* unchanged outside a dispatcher-owned worker
@@ -1096,6 +1171,14 @@ def wrap_worker_subprocess_argv(command: list[str], *, extra_writable: list[str]
     bwrap wrapper — or a refusal (:class:`WorkerJailUnavailable`) when the
     switch is on but no working jail can be built. Never a silent bare run when
     jailing is required.
+
+    ``pid_namespace`` (default True, forwarded to ``build_jail_argv`` /
+    ``_base_args``): every call site keeps the default except
+    ``browser_use_cli.py``'s harness-CLI wrap, which passes False — see
+    ``_base_args``'s own docstring for why that one command cannot run inside
+    its own PID namespace (it self-daemonizes and publishes its daemon's pid
+    for a LATER, separate jailed call to find, which only works when that pid
+    is the real host one).
 
     The jailed argv is additionally wrapped in its own ``systemd-run --user
     --scope`` with a ``MemoryMax`` cap (``_memory_capped_scope_argv``), so a
@@ -1118,7 +1201,7 @@ def wrap_worker_subprocess_argv(command: list[str], *, extra_writable: list[str]
     """
     if not jail_required():
         return command
-    argv = build_jail_argv(command, extra_writable=extra_writable)
+    argv = build_jail_argv(command, extra_writable=extra_writable, pid_namespace=pid_namespace)
     return _memory_capped_scope_argv(argv)
 
 

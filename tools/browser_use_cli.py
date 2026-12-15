@@ -884,9 +884,22 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
     # for the terminal tool and execute_code's kernel, which this PR originally
     # missed. Jailed exactly the same way; outside a dispatcher-owned worker
     # process (an interactive session) wrap_worker_subprocess_argv is a no-op.
+    #
+    # pid_namespace=False (card t_f27c5b93): unlike every other jailed command,
+    # this harness CLI process self-daemonizes on its first call and PUBLISHES
+    # its daemon's own pid to harness_pid_file so a LATER, separate browser_exec
+    # call can find and own/stop it (_own_harness_daemon, stop_harness_daemons).
+    # Under a PID namespace the daemon would publish the namespace-local pid
+    # bwrap gives its own COMMAND (always 2, measured directly) instead of its
+    # real host pid -- meaningless, or worse misleading, to the unjailed code
+    # here that later tries to signal it by that number. browser-harness is a
+    # separate, vendored package this fork does not restructure, so this one
+    # call keeps sharing the host PID namespace; every other jailed command
+    # (terminal, PTY, execute_code's kernel) gets the default, isolated one.
     from tools.worker_jail import WorkerJailUnavailable, wrap_worker_subprocess_argv, worker_subprocess_scope_env
     try:
-        cmd = wrap_worker_subprocess_argv(cmd, extra_writable=_browser_exec_extra_writable(env, workspace))
+        cmd = wrap_worker_subprocess_argv(cmd, extra_writable=_browser_exec_extra_writable(env, workspace),
+                                          pid_namespace=False)
     except WorkerJailUnavailable as exc:
         return tool_error(
             f"browser_exec refused: the dispatcher worker sandbox is required but "
