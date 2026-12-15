@@ -48,10 +48,12 @@ own ``os.environ``; and the file named after ``-auth`` in the argv of any
 running X server (``Xvfb``/``Xorg``/``Xvnc``/``Xtigervnc``/``Xwayland``, read
 from ``/proc/<pid>/cmdline`` — the default jail no longer shares the host's
 PID namespace (``_base_args``'s ``pid_namespace`` flag, on by default: a
-jailed ``ps`` sees only its own command's descendants), but the one jail that
-keeps ``pid_namespace=False`` — the browser-harness CLI wrap, which must share
-the host PID namespace so its self-daemonizing process can publish a pid the
-unjailed host side can later find — still sees that argv the same as before)
+jailed ``ps`` sees only its own command's descendants); the one jail that still
+asks for ``pid_namespace=False`` — a browser-harness daemon-ensure half-step,
+``tools/browser_use_cli.py``'s ``_browser_exec_argvs``, needed only so its
+self-daemonizing process can publish a pid the unjailed host side can later
+find — never evaluates arbitrary code, so this residual has no code path left
+to reach it there)
 — the case the other two sources both miss: a display started with an
 explicit, non-default ``-auth <file>`` whose cookie sits at neither the
 env-named path nor any Bot Desktop location (see ``_x11_authority_binds`` and
@@ -644,10 +646,10 @@ def _base_args(*, pid_namespace: bool = True) -> list[str]:
     ``pid_namespace`` (default True) adds ``--unshare-pid``: the jailed command
     gets its own PID namespace, so ``--proc /proc`` (already unconditional,
     below) mounts a procfs scoped to THAT namespace instead of the host's --
-    the 2026-12-15 06:28 fix (card t_f27c5b93). Before this, a jailed command
-    shared the host's PID namespace end to end: it could list and signal every
-    process of the account, the gateway and the user's own ``systemd --user``
-    included -- which is exactly how a jailed `pkill -u maxterd -f "systemd
+    the 2026-12-15 06:28 fix. Before this, a jailed command shared the host's
+    PID namespace end to end: it could list and signal every process of the
+    account, the gateway and the user's own ``systemd --user``
+    included -- which is exactly how a jailed `pkill -u <user> -f "systemd
     --user"` (meant to stop a test daemon) also matched and stopped the real
     user service manager that morning, taking the gateway down with it until a
     human logged in over ssh. With the namespace, a jailed `ps`/`kill -0`/
@@ -675,17 +677,21 @@ def _base_args(*, pid_namespace: bool = True) -> list[str]:
     the crash case the name suggests.
 
     The one caller that asks for ``pid_namespace=False`` is the browser-harness
-    CLI wrap (``tools/browser_use_cli.py``): the harness (a separate, vendored
-    package this fork does not control) self-daemonizes on its first call and
-    PUBLISHES ITS OWN PID to a file so a later, unrelated jailed call can find
-    and stop it (``harness_pid_file``/``_own_harness_daemon``/
-    ``stop_harness_daemons``). Under a PID namespace the daemon would publish
-    its NAMESPACE-LOCAL pid (bwrap's own COMMAND always lands on pid 2 inside
-    the new namespace -- measured directly), a small number meaningless (or
-    worse, misleading: it could name an unrelated real process) from the
-    unjailed host-side Python that later tries to signal it by that pid. That
-    one call therefore keeps sharing the host PID namespace -- the one
-    documented exception, not a reason to drop the namespace everywhere else.
+    daemon-ensure half-step (``tools/browser_use_cli.py``'s ``_browser_exec_argvs``):
+    the harness (a separate, vendored package this fork does not control)
+    self-daemonizes on its first call and PUBLISHES ITS OWN PID to a file so a
+    later, unrelated jailed call can find and stop it (``harness_pid_file``/
+    ``_own_harness_daemon``/``stop_harness_daemons``). Under a PID namespace the
+    daemon would publish its NAMESPACE-LOCAL pid (bwrap's own COMMAND always
+    lands on pid 2 inside the new namespace -- measured directly), a small
+    number meaningless (or worse, misleading: it could name an unrelated real
+    process) from the unjailed host-side Python that later tries to signal it
+    by that pid. That one call -- which never evaluates the model's own code,
+    only a fixed, harmless string (``_ENSURE_DAEMON_CODE``) -- therefore keeps
+    sharing the host PID namespace: the one documented exception, not a reason
+    to drop the namespace for the call that actually runs the model's `code`
+    (``_browser_exec_argvs``'s *exec_argv*, the default, isolated namespace
+    like every other jailed command).
     """
     uid = os.getuid()
     args = [
@@ -1120,8 +1126,9 @@ def build_jail_argv(command: list[str], *, extra_writable: list[str] | None = No
 
     ``pid_namespace`` (default True) is ``_base_args``'s own flag, forwarded
     here so a caller whose command legitimately cannot run inside one (today,
-    only the browser-harness CLI wrap — see ``_base_args``'s docstring) can
-    ask for the shared-PID-namespace jail of the other wraps unchanged.
+    only the browser-harness daemon-ensure half-step — see ``_base_args``'s
+    docstring) can ask for the shared-PID-namespace jail of the other wraps
+    unchanged.
     """
     usable, reason = _bwrap_usable()
     if not usable:
@@ -1174,11 +1181,13 @@ def wrap_worker_subprocess_argv(command: list[str], *, extra_writable: list[str]
 
     ``pid_namespace`` (default True, forwarded to ``build_jail_argv`` /
     ``_base_args``): every call site keeps the default except
-    ``browser_use_cli.py``'s harness-CLI wrap, which passes False — see
-    ``_base_args``'s own docstring for why that one command cannot run inside
-    its own PID namespace (it self-daemonizes and publishes its daemon's pid
-    for a LATER, separate jailed call to find, which only works when that pid
-    is the real host one).
+    ``browser_use_cli.py``'s daemon-ensure half-step (``_browser_exec_argvs``'s
+    *ensure_argv*), which passes False — see ``_base_args``'s own docstring for
+    why that one call cannot run inside its own PID namespace (it
+    self-daemonizes and publishes its daemon's pid for a LATER, separate jailed
+    call to find, which only works when that pid is the real host one). The
+    call that runs the model's own `code` (*exec_argv*) always gets the
+    default, isolated namespace, same as every other jailed command.
 
     The jailed argv is additionally wrapped in its own ``systemd-run --user
     --scope`` with a ``MemoryMax`` cap (``_memory_capped_scope_argv``), so a

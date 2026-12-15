@@ -818,6 +818,48 @@ def _browser_exec_extra_writable(env: dict, workspace: Optional[str]) -> list[st
     return extra
 
 
+# Trivial, fixed code the daemon-ensure half-step runs (``_browser_exec_argvs``) — never
+# the model's own `code`. Non-empty: the harness CLI's own `_read_task` treats all-whitespace
+# stdin as a usage error and never reaches ensure_daemon() (or the real exec) at all.
+_ENSURE_DAEMON_CODE = "pass\n"
+
+
+def _browser_exec_argvs(cmd: list[str], extra_writable: list[str]) -> tuple[list[str], list[str]]:
+    """``(ensure_argv, exec_argv)`` for one browser_exec call.
+
+    *exec_argv* is what actually runs the model's own `code` (browser-harness reads it on
+    stdin and ``exec()``s it): it gets the SAME default, isolated PID namespace every other
+    jailed command gets (terminal, PTY, execute_code's kernel) — a jailed `ps`/`kill`/`/proc`
+    listing inside it reaches only its own command's descendants, never the gateway or any
+    other process of the account (the 2026-12-15 06:28 outage this closes).
+
+    *ensure_argv* is the one exception, and only ever runs ``_ENSURE_DAEMON_CODE``: the
+    harness self-daemonizes on its first call and PUBLISHES ITS DAEMON'S OWN PID to a file
+    (``harness_pid_file``) so a LATER, separate browser_exec call can find and own/stop it
+    (``_own_harness_daemon``, ``stop_harness_daemons``). Under a PID namespace that publish
+    would be the NAMESPACE-LOCAL pid bwrap gives its own COMMAND (always 2, measured
+    directly) — meaningless, or worse misleading, to the unjailed code here that later tries
+    to signal it by that number; browser-harness is a separate, vendored package this fork
+    does not restructure. ``browser_exec`` runs *ensure_argv* first, and only once it
+    succeeds runs *exec_argv* on the model's real `code`, with
+    ``BH_REQUIRE_EXISTING_DAEMON=1`` so the harness's own ensure/pid-publish logic
+    (``admin.py``'s ``ensure_daemon``/``_publish_pid``) never runs a second time inside
+    *exec_argv*'s own namespace — ``require_existing_daemon()`` only pings and does a CDP
+    health check, no process spawn, no pid file write, so it is unaffected by running inside
+    a fresh PID namespace.
+
+    Equal (the same list, in fact) when jailing is not in effect (no dispatcher worker, or
+    the sandbox switched off): the caller skips the daemon-ensure half-step entirely then
+    and runs *exec_argv* alone, exactly as before this split existed. Raises
+    :class:`tools.worker_jail.WorkerJailUnavailable` the same way
+    ``wrap_worker_subprocess_argv`` does.
+    """
+    from tools.worker_jail import wrap_worker_subprocess_argv
+    ensure_argv = wrap_worker_subprocess_argv(cmd, extra_writable=extra_writable, pid_namespace=False)
+    exec_argv = wrap_worker_subprocess_argv(cmd, extra_writable=extra_writable)
+    return ensure_argv, exec_argv
+
+
 def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT_S,
                  task_id: Optional[str] = None, local: bool = False):
     """Run Python code through the browser-use CLI, and return its output"""
@@ -878,34 +920,22 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
     if "BU_AUTOSPAWN" not in env and is_legacy_browser_use_cloud_config(_read_browser_cfg()):
         env["BU_AUTOSPAWN"] = "1"
 
-    # Round 2 item 4: this is the process that actually evaluates the model's own
-    # `code` argument (browser-harness reads it on stdin and exec()s it) — the
-    # same arbitrary-code-execution surface tools/worker_jail.py already wraps
-    # for the terminal tool and execute_code's kernel, which this PR originally
-    # missed. Jailed exactly the same way; outside a dispatcher-owned worker
-    # process (an interactive session) wrap_worker_subprocess_argv is a no-op.
-    #
-    # pid_namespace=False (card t_f27c5b93): unlike every other jailed command,
-    # this harness CLI process self-daemonizes on its first call and PUBLISHES
-    # its daemon's own pid to harness_pid_file so a LATER, separate browser_exec
-    # call can find and own/stop it (_own_harness_daemon, stop_harness_daemons).
-    # Under a PID namespace the daemon would publish the namespace-local pid
-    # bwrap gives its own COMMAND (always 2, measured directly) instead of its
-    # real host pid -- meaningless, or worse misleading, to the unjailed code
-    # here that later tries to signal it by that number. browser-harness is a
-    # separate, vendored package this fork does not restructure, so this one
-    # call keeps sharing the host PID namespace; every other jailed command
-    # (terminal, PTY, execute_code's kernel) gets the default, isolated one.
-    from tools.worker_jail import WorkerJailUnavailable, wrap_worker_subprocess_argv, worker_subprocess_scope_env
+    # This is the process that actually evaluates the model's own `code` argument
+    # (browser-harness reads it on stdin and exec()s it) — the same arbitrary-code-
+    # execution surface tools/worker_jail.py already wraps for the terminal tool and
+    # execute_code's kernel. It gets the SAME default, isolated PID namespace those get:
+    # see _browser_exec_argvs for the one call (the daemon-ensure half-step, which
+    # never runs the model's own code) that still keeps a shared-namespace exception,
+    # and why.
+    from tools.worker_jail import WorkerJailUnavailable, worker_subprocess_scope_env
     try:
-        cmd = wrap_worker_subprocess_argv(cmd, extra_writable=_browser_exec_extra_writable(env, workspace),
-                                          pid_namespace=False)
+        ensure_argv, exec_argv = _browser_exec_argvs(cmd, _browser_exec_extra_writable(env, workspace))
     except WorkerJailUnavailable as exc:
         return tool_error(
             f"browser_exec refused: the dispatcher worker sandbox is required but "
             f"unavailable ({exc}); set kanban.sandbox_workers: false or "
             f"HERMES_KANBAN_NO_SANDBOX=1 to run unjailed instead")
-    # cmd may now be a systemd-run --user --scope wrapper (MemoryMax cap) around the
+    # Both argvs may now be a systemd-run --user --scope wrapper (MemoryMax cap) around the
     # jailed harness process: systemd-run itself needs the real user-bus pair to
     # register the scope, which this already-sanitized env can otherwise drop.
     env = worker_subprocess_scope_env(env)
@@ -923,7 +953,21 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
         from agent.periodic_scheduler import schedule
         owning = schedule(lambda: _own_harness_daemon_until_owned(env), _OWN_DURING_CALL_S)
         try:
-            return {"proc": _run_cli_killing_process_group(cmd, code, env, timeout)}
+            if ensure_argv != exec_argv:
+                # Jailed: ensure the daemon first, on code we control
+                # (_ENSURE_DAEMON_CODE), sharing the host PID namespace. Only once
+                # that succeeds does the model's own `code` run, through exec_argv's
+                # own isolated namespace, with BH_REQUIRE_EXISTING_DAEMON=1 so the
+                # harness takes the require_existing_daemon() path (ping + CDP health
+                # check only) instead of ensure_daemon() (which spawns and publishes
+                # a pid that would be meaningless from inside that namespace).
+                ensured = _run_cli_killing_process_group(ensure_argv, _ENSURE_DAEMON_CODE, env, timeout)
+                if ensured.returncode != 0:
+                    return {"proc": ensured}
+                run_env = {**env, "BH_REQUIRE_EXISTING_DAEMON": "1"}
+            else:
+                run_env = env  # not jailed (no dispatcher worker, or sandbox off): one call, as before.
+            return {"proc": _run_cli_killing_process_group(exec_argv, code, run_env, timeout)}
         except subprocess.TimeoutExpired:
             return {"error_result": tool_error(
                 f"browser-use exec timed out after {timeout}s. The daemon may still be working; retry "
