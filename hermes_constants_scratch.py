@@ -18,6 +18,7 @@ import logging
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -157,9 +158,11 @@ def _scan_subtree(path: Path, cutoff: float) -> tuple[str, str | None]:
 #
 # The ledger is a file inside the very folder this module prunes, so anything that can write an
 # entry there can edit it too: it is read as untrusted input, never as a trusted record, and every
-# bound below exists because of that, not because of how Hermes itself happens to write it.
+# bound below exists because of that, not because of how Hermes itself happens to write it. The
+# same is true of the temp file the write side uses: it lives in this same directory, so it gets
+# an unpredictable name (see _write_downtime_ledger) rather than a fixed one anybody could plant
+# ahead of time.
 DOWNTIME_LEDGER_NAME = ".prune-downtime.json"
-_DOWNTIME_LEDGER_TMP = DOWNTIME_LEDGER_NAME + ".tmp"
 # Gaps that ended this long ago are dropped from the ledger; no window reaches back that far.
 # Also the cap on a single gap's length and on the total a whole ledger may push a cutoff back
 # by: no gap, and no sum of gaps, may claim more downtime than this.
@@ -232,12 +235,38 @@ def _read_downtime_ledger(root: Path) -> dict:
 
 
 def _write_downtime_ledger(root: Path, data: dict) -> None:
-    tmp = root / _DOWNTIME_LEDGER_TMP
+    """Write the ledger through a fresh, unpredictable temp name in *root* -- the same
+    untrusted directory the ledger itself lives in (see the module comment above
+    ``DOWNTIME_LEDGER_NAME``), so a fixed temp name here would be exactly as plantable as the
+    ledger file. ``tempfile.mkstemp`` opens with ``O_CREAT | O_EXCL`` (plus ``O_NOFOLLOW`` on
+    POSIX) at a name nobody could have pre-created: the open fails outright the instant
+    anything -- a FIFO, a symlink, a stale leftover -- already sits there, instead of blocking
+    forever waiting for a reader that will never come (what the old fixed ``.tmp`` name let a
+    planted FIFO do to every single pass). Same approach
+    ``hermes_constants_scratch_stuck.py``'s ``_write`` already uses for its own state file.
+    The temp is removed on every failure path, not only an ``OSError`` one: a non-``OSError``
+    raised after ``mkstemp`` (an unserialisable payload, a parse/encode failure) would otherwise
+    leave the temp behind too, so the cleanup catches ``BaseException`` and only ``OSError`` is
+    swallowed (logged, fire-and-forget, matching every other reader/writer in this module);
+    anything else is a programming error and is re-raised once the temp is gone.
+    """
     try:
-        tmp.write_text(json.dumps(data), encoding="utf-8")
+        fd, tmp = tempfile.mkstemp(dir=root, prefix=DOWNTIME_LEDGER_NAME + ".", suffix=".tmp")
+    except OSError as exc:
+        logger.debug("scratch prune: could not create a temp file for the downtime ledger in %s: %s", root, exc)
+        return
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(data))
         os.replace(tmp, root / DOWNTIME_LEDGER_NAME)
     except OSError as exc:
         logger.debug("scratch prune: could not write the downtime ledger in %s: %s", root, exc)
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 def _bound_gaps(gaps: list[tuple[float, float]], now: float) -> list[tuple[float, float]]:
@@ -641,7 +670,7 @@ def _prune_idle_entries(
     # Entries already known to hold files this user cannot read or delete are skipped before
     # any walk, until that is fixed (hermes_constants_scratch_stuck).
     skip_names = (skip_names | stuck.load_skips(root) | {stuck.STUCK_STATE_NAME, stuck.STUCK_LOCK_NAME}
-                  | {DOWNTIME_LEDGER_NAME, _DOWNTIME_LEDGER_TMP})
+                  | {DOWNTIME_LEDGER_NAME})
     try:
         entries = [e for e in root.iterdir() if e.name not in skip_names]
     except OSError:
