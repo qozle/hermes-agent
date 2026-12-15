@@ -2867,7 +2867,7 @@ def _apply_default_assignee(
             conn.execute(
                 "UPDATE tasks SET assignee = ? WHERE id = ? "
                 "AND (assignee IS NULL OR assignee = '')",
-                (assignee, task_id),
+                (assignee := _kb._canonical_assignee(assignee) or assignee, task_id),  # validated too (#F1780)
             )
             _kb._append_event(
                 conn, task_id, "assigned",
