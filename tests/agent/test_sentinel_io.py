@@ -134,3 +134,36 @@ def test_reason_non_ascii_passes_through():
 def test_reason_default_cap_is_120():
     assert sio.DEFAULT_MAX_REASON_CHARS == 120
     assert len(sio.normalize_reason_text("x" * 500)) == 120
+
+
+def test_reason_bidi_override_dropped():
+    """F-bidi: a RIGHT-TO-LEFT OVERRIDE (U+202E, category Cf) can reorder how the reason
+    displays without changing its bytes. The old hand-built ASCII-range filter let it straight
+    through (only C0/DEL/C1 were dropped); this is red on the base."""
+    raw = "paused by worker\u202e reversed tail"
+    out = sio.normalize_reason_text(raw, max_chars=120)
+    assert "\u202e" not in out
+
+
+def test_reason_isolate_control_dropped():
+    """F-isolate: a directional isolate (U+2066-U+2069, category Cf) is a format character the
+    old ASCII-range filter also let through unchanged; this is red on the base."""
+    for isolate in ("\u2066", "\u2067", "\u2068", "\u2069"):
+        out = sio.normalize_reason_text(f"before{isolate}after", max_chars=120)
+        assert isolate not in out, f"{isolate!r} survived normalize_reason_text"
+
+
+def test_reason_line_separator_character_dropped():
+    """U+2028 (LINE SEPARATOR) must not reach the caller either way: REASON_BREAKS collapses it
+    to a space before the printable filter ever runs, and the filter itself (every non-printable
+    code point, category Zl included) would catch it even if that first pass did not."""
+    out = sio.normalize_reason_text("before\u2028after", max_chars=120)
+    assert "\u2028" not in out
+
+
+def test_reason_ordinary_non_ascii_text_survives_the_widened_filter():
+    """The widened filter must stay a category test (Cc/Cf/Zl/Zp/Zs-minus-space), not an
+    ASCII-only one: accented Latin text and CJK text carry no control/format/separator code
+    points and must come back byte-for-byte."""
+    raw = "café naïve déjà vu — 日本語のテスト文章"
+    assert sio.normalize_reason_text(raw, max_chars=200) == raw

@@ -92,10 +92,12 @@ def normalize_reason_text(raw: Any, *, max_chars: int = DEFAULT_MAX_REASON_CHARS
     text = str(raw)
     for brk in REASON_BREAKS:
         text = text.replace(brk, " ")
-    # Drop any remaining control character (C0 minus the ones just turned into spaces, DEL,
-    # C1); every other code point (including non-ASCII text) passes through untouched.
-    text = "".join(
-        ch for ch in text
-        if ch == " " or ("\x20" <= ch and ch != "\x7f" and not ("\x80" <= ch <= "\x9f"))
-    )
+    # Drop every remaining non-printable code point: any Unicode control (Cc), format
+    # character (Cf — including a bidi override such as U+202E or an isolate such as
+    # U+2066-U+2069), or non-ASCII separator (most of the line/paragraph breaks above are
+    # already gone, but a format character has no break-collapse equivalent and must be
+    # caught here). ``str.isprintable()`` is this same test; the ASCII space is the one
+    # character it treats as printable, so ordinary text (including non-ASCII letters) is
+    # untouched.
+    text = "".join(ch for ch in text if ch.isprintable())
     return text.strip()[:max_chars]
