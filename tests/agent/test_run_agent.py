@@ -23,6 +23,7 @@ import run_agent
 from run_agent import AIAgent
 from agent.error_classifier import FailoverReason
 from agent.memory_manager import MemoryManager
+from tests.waiting import bounded_fake_sleep
 from agent.prompt_builder import DEFAULT_AGENT_IDENTITY
 from tui_gateway import server as tui_server
 
@@ -3746,10 +3747,9 @@ class TestRunConversation:
         monkeypatch.setattr(_conv_loop.time, "time", lambda: clock["t"])
 
         sleep_calls = []
-
-        def _fake_sleep(secs):
-            sleep_calls.append(secs)
-            clock["t"] += secs
+        # Bounded: interruptible_backoff_sleep's own time.time() deadline is what ends this
+        # wait; removing it would let this stub spin unboundedly (F1444 shape, test_worker_pause.py).
+        _fake_sleep = bounded_fake_sleep(sleep_calls, clock, "t", label="interruptible_backoff_sleep")
 
         monkeypatch.setattr(time, "sleep", _fake_sleep)
         monkeypatch.setattr(_conv_loop.time, "sleep", _fake_sleep)

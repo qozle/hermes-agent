@@ -155,3 +155,29 @@ def test_default_spawn_raises_instead_of_launching_unconfined_when_jail_unbuilda
     with pytest.raises(KanbanSandboxUnavailable):
         kbd._default_spawn(_make_task(kb), str(workspace))
     assert "cmd" not in captured, "worker must never spawn when the jail cannot be built"
+
+
+def test_default_spawn_with_sandbox_workers_false_launches_bare(monkeypatch, tmp_path):
+    """The gate's OFF branch, exercised with working infra (not the escape hatch, and not a
+    missing wrapper/bwrap): ``kanban.sandbox_workers: false``, a real executable wrapper file,
+    and ``bwrap`` genuinely on PATH. ``_default_spawn`` must still launch the bare command,
+    because the config explicitly turned sandboxing off -- the ``true`` branch of this same
+    gate already has ``test_default_spawn_wraps_the_launched_argv_in_the_real_jail`` above;
+    this is its missing ``false`` sibling.
+
+    Red if the gate's ``if not (...).get("sandbox_workers", True):`` is ever inverted to
+    ``if (...).get("sandbox_workers", True):`` -- with the config explicitly False that flips
+    to ``if False:``, falling through to the wrapper/bwrap checks and wrapping the command
+    anyway. See ``mut_fixcard.py``'s ``sandbox_gate`` mutant for the red/green proof."""
+    kb, kbd, root, workspace = _rig(monkeypatch, tmp_path)
+    _set_sandbox_config(monkeypatch, sandbox_workers=False)
+    _make_executable_wrapper(root)  # present and executable: the only reason to skip is the config gate
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+    monkeypatch.delenv("HERMES_KANBAN_NO_SANDBOX", raising=False)
+
+    captured = _spawn_capturing_popen(monkeypatch)
+    pid = kbd._default_spawn(_make_task(kb), str(workspace))
+
+    assert pid == 9999
+    assert captured["cmd"] == [sys.executable, "-m", "hermes_cli.kanban_worker_client"], (
+        f"worker launched jailed even though kanban.sandbox_workers is false: {captured['cmd']}")
