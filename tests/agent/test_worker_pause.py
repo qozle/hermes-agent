@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -37,11 +38,46 @@ def _agent():
 
 
 class _Clock:
+    """Fake clock + ``sleep_fn``/``now_fn`` stub for ``wait_out_worker_pause``.
+
+    F1444: ``sleep(...)`` never actually sleeps -- it only advances a virtual
+    clock -- so if a mutant removes any one of the loop's release guards (the
+    ``MAX_PAUSE_S`` ceiling, the ``until``/``RESUME_GRACE_S`` check, the
+    unreadable-poll limit, the interrupt check) with a sentinel that never
+    otherwise lifts, ``wait_out_worker_pause``'s ``while True:`` spins as fast
+    as the CPU allows: every iteration still calls this stub's ``sleep``, so
+    ``self.sleeps`` (and the agent's own ``touches``) grow without bound --
+    measured at about 7 MB/s; two such runs reached several gigabytes of RSS
+    before anyone noticed, because nothing here ever failed the test, only the
+    file's own per-process timeout eventually did. A hard poll budget plus a
+    real wall-clock deadline turn that into a named ``AssertionError`` within a
+    fraction of a second instead -- whichever bound trips first -- so a
+    regression here fails fast, in-process, with no dependency on an external
+    timeout to even notice.
+    """
+
+    MAX_POLLS = 2000
+    DEADLINE_S = 5.0
+
     def __init__(self, start=1_000_000.0):
         self.now = start
         self.sleeps = []
+        self._real_start = time.monotonic()
 
     def sleep(self, seconds):
+        real_elapsed = time.monotonic() - self._real_start
+        if real_elapsed >= self.DEADLINE_S:
+            raise AssertionError(
+                f"wait_out_worker_pause did not release within {self.DEADLINE_S}s of real "
+                f"time ({len(self.sleeps)} simulated polls so far) -- a release guard in the "
+                "pause loop is probably gone and it is spinning"
+            )
+        if len(self.sleeps) >= self.MAX_POLLS:
+            raise AssertionError(
+                f"wait_out_worker_pause called sleep_fn over {self.MAX_POLLS} times without "
+                "releasing -- a release guard in the pause loop is probably gone and it is "
+                "spinning"
+            )
         self.sleeps.append(seconds)
         self.now += seconds
 
@@ -160,6 +196,29 @@ def test_releases_at_the_maximum_pause_when_until_never_resolves(board_home, cap
     assert (board_home / wp.PAUSE_SENTINEL).exists()  # the guard never removed it either
     assert len(clock.sleeps) == 1  # one poll past the ceiling and it lets go
     assert any("maximum" in r.message and "resuming" in r.message for r in caplog.records)
+
+
+def test_bounded_clock_fails_fast_when_the_max_pause_guard_is_gone(board_home, monkeypatch):
+    """F1444 mutation proof: simulate the exact regression the finding measured
+    by neutralising the ``MAX_PAUSE_S`` release guard (the module constant it
+    compares against, not a deleted line, so this exercises the real
+    ``wait_out_worker_pause`` loop end to end) with a sentinel that has no
+    ``until`` and is never removed -- nothing else can release this loop. On
+    the un-bounded ``_Clock`` this hangs forever, growing ``sleeps`` without
+    limit; on the bounded stub it must instead raise a clear assertion, and do
+    so within a couple of real seconds, not by an external per-file timeout."""
+    monkeypatch.setattr(wp, "MAX_PAUSE_S", float("inf"))
+    _write_sentinel(board_home, until=None)
+    clock = _Clock()
+    agent = _agent()
+    start = time.monotonic()
+    with pytest.raises(AssertionError, match="release guard"):
+        wp.wait_out_worker_pause(
+            agent, sleep_fn=clock.sleep, now_fn=clock.time, heartbeat_fn=lambda n: True,
+        )
+    elapsed = time.monotonic() - start
+    assert elapsed < 2.0, (
+        f"the bounded clock itself took {elapsed:.2f}s to trip -- too slow to count as 'fails fast'")
 
 
 def test_unreadable_sentinel_stops_pausing_after_the_poll_allowance(tmp_path, monkeypatch, caplog):
