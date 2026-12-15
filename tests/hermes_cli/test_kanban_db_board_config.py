@@ -93,3 +93,56 @@ def test_board_config_oversized_falls_back_to_active_config(tmp_path, monkeypatc
     kan = kb.board_kanban_config()
     assert isinstance(kan, dict)
     assert kan.get("default_assignee") != "should-never-be-read"
+
+
+def _nested_alias_bomb_yaml(levels: int) -> str:
+    """A YAML document well inside MAX_BOARD_CONFIG_BYTES whose ``kanban:`` section expands
+    multiplicatively under plain alias resolution: each level merges two aliases to the
+    previous level (``<<: [*prev, *prev]``), so construction cost is O(2**levels) even though
+    the document itself is a few hundred bytes. See _board_config_safe_load's docstring."""
+    lines = ["a0: &a0", "  k0: \"lol\""]
+    for i in range(1, levels):
+        lines.append(f"a{i}: &a{i}")
+        lines.append(f"  <<: [*a{i - 1}, *a{i - 1}]")
+    lines.append(f"kanban:\n  <<: *a{levels - 1}\n  default_assignee: should-never-be-read")
+    return "\n".join(lines) + "\n"
+
+
+def test_board_config_nested_alias_bomb_does_not_expand(tmp_path, monkeypatch):
+    """The security fix: a byte cap bounds what is READ, not what ``safe_load`` turns it into.
+    A board config.yaml with nested YAML merge-key aliases is a few hundred bytes — comfortably
+    inside MAX_BOARD_CONFIG_BYTES — but costs the parser roughly O(2**levels) time/memory to
+    construct (measured on this parser's plain safe_load: 23 levels/631 bytes took several
+    seconds and climbs exponentially with each added level). Run the call on a background
+    thread with a hard deadline, as the FIFO test above does: pre-fix, the call is still inside
+    yaml parsing when the deadline passes; post-fix, the alias is refused at composition time
+    and the call returns almost immediately with the ACTIVE config's policy, never the board
+    config's poisoned value."""
+    from hermes_cli.config import get_config_path
+
+    get_config_path().parent.mkdir(parents=True, exist_ok=True)
+    get_config_path().write_text(
+        "kanban:\n  review_max_rounds: 7\n", encoding="utf-8",
+    )
+
+    board_root = tmp_path / "board_bomb"
+    board_root.mkdir()
+    (board_root / "config.yaml").write_text(_nested_alias_bomb_yaml(24), encoding="utf-8")
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(board_root))
+
+    result: dict = {}
+
+    def _call():
+        result["kan"] = kb.board_kanban_config()
+
+    thread = threading.Thread(target=_call, daemon=True)
+    thread.start()
+    thread.join(timeout=2.0)
+    assert not thread.is_alive(), (
+        "board_kanban_config() expanded a nested-alias board config.yaml instead of "
+        "refusing the alias and returning promptly"
+    )
+    kan = result.get("kan")
+    assert isinstance(kan, dict)
+    assert kan.get("review_max_rounds") == 7
+    assert kan.get("default_assignee") != "should-never-be-read"
