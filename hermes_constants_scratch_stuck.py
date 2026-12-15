@@ -20,6 +20,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import json
+import logging
 import os
 import shlex
 import shutil
@@ -28,6 +29,10 @@ import tempfile
 import time
 from pathlib import Path
 
+from agent.sentinel_io import read_bounded_regular_file
+
+logger = logging.getLogger(__name__)
+
 STUCK_STATE_NAME = ".prune_stuck.json"
 STUCK_LOCK_NAME = STUCK_STATE_NAME + ".lock"
 # Bounded retry: even a record whose blockers still look inaccessible is re-judged weekly, so a
@@ -35,6 +40,12 @@ STUCK_LOCK_NAME = STUCK_STATE_NAME + ".lock"
 RECHECK_AFTER_SECONDS = 7 * 24 * 3600
 # A record keeps this many blocking dirs; checking a subset can only re-judge early, never skip longer.
 _MAX_BLOCKERS = 16
+# One record per stuck entry -- a fingerprint, a timestamp, a uid, and up to _MAX_BLOCKERS short
+# paths. The cap below holds any realistic count of stuck entries many times over, while still
+# bounding the read to a fixed size: this file lives inside the very tree the prune is walking,
+# so anything that can write an entry into that tree can plant an oversized or non-regular file
+# at this name too.
+_STUCK_STATE_MAX_BYTES = 512 * 1024
 _PERMISSION_ERRNOS = frozenset({errno.EACCES, errno.EPERM})
 
 
@@ -75,10 +86,34 @@ def _still_stuck(root: Path, name: str, rec: dict, now: float) -> bool:
 
 
 def _read(root: Path) -> dict[str, dict]:
-    # A torn or hand-edited file reads as empty: the worst case is one re-walk and one line.
+    """Read the stuck-entry state file as untrusted input: never blocks, never reads past the
+    byte cap, and never raises out of a parse failure (a torn write, a hand edit, or a
+    deliberately planted FIFO/oversized/deeply-nested file all take the same empty-result
+    path -- the worst case is one extra re-walk and one log line)."""
+    path = root / STUCK_STATE_NAME
     try:
-        data = json.loads((root / STUCK_STATE_NAME).read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
+        raw_text = read_bounded_regular_file(path, max_bytes=_STUCK_STATE_MAX_BYTES, encoding="utf-8-sig")
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        if exc.errno == errno.EFBIG:
+            logger.warning(
+                "scratch prune: stuck-entry state in %s is over the %d-byte read cap; the "
+                "file is treated as untrusted input and ignored for this pass",
+                root, _STUCK_STATE_MAX_BYTES,
+            )
+        else:
+            logger.debug("scratch prune: stuck-entry state in %s is unreadable: %s", root, exc)
+        return {}
+    try:
+        data = json.loads(raw_text)
+    # health: allow BLE001 -- untrusted-input parse: json.loads can raise ValueError subclasses, RecursionError (deep nesting) or MemoryError, none an OSError/ValueError; any of them means a tampered/torn file, never a reason to crash the prune
+    except Exception as exc:
+        logger.warning(
+            "scratch prune: stuck-entry state in %s could not be parsed (%s: %s); the file is "
+            "treated as untrusted input and ignored for this pass",
+            root, type(exc).__name__, exc,
+        )
         return {}
     return {k: v for k, v in data.items() if isinstance(v, dict)} if isinstance(data, dict) else {}
 
