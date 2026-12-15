@@ -17,6 +17,7 @@ from urllib.parse import unquote_plus
 # drift: a blocked file_tools read that falls back to ``cat`` is still caught.
 from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES as _ENV_FILE_BASENAMES
 from agent.redact_connstr import _KV_CONNSTR_GATE_RE, _redact_kv_connection_strings
+from agent.redact_display import strip_display_unsafe
 from agent.redact_headers import (
     _COOKIE_HEADER_JSON_RE, _COOKIE_HEADER_JSON_UNTERMINATED_RE, _SECRET_HEADER_JSON_RE,
     _SECRET_HEADER_JSON_UNTERMINATED_RE, json_header_value_is_credential, redact_cookie_assignments,
@@ -914,9 +915,8 @@ def _mask_control_split_tokens(text: str, mask_fn) -> str:
     return "".join(out)
 
 
-# mask_secret strips EVERY control char (incl. \n/\t, C1, DEL, zero-width) so a
-# masked secret never emits multiline or invisible bytes into display output.
-_DISPLAY_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f\x80-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u2064]")
+# mask_secret drops every non-printable code point before masking (agent/redact_display.py::
+# strip_display_unsafe) so a masked secret never emits multiline, invisible or reordering bytes.
 
 
 def mask_secret(value: str, *, head: int = 4, tail: int = 4, floor: int = 12,
@@ -924,7 +924,7 @@ def mask_secret(value: str, *, head: int = 4, tail: int = 4, floor: int = 12,
     """Mask a secret for display (``hermes config`` / ``status`` / ``dump``):
     ``sk-p...7890``; shorter than ``floor`` (after control-byte stripping) →
     ``placeholder``; falsy → ``empty``."""
-    value = _DISPLAY_CONTROL_RE.sub("", value) if value else value
+    value = strip_display_unsafe(value) if value else value
     if not value:
         return empty
     return placeholder if len(value) < floor else f"{value[:head]}...{value[-tail:]}"
