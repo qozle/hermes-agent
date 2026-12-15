@@ -1027,12 +1027,12 @@ def _validate_model_override(model: Optional[str], provider: Optional[str]) -> t
 
 
 def _canonical_assignee(assignee: Optional[str]) -> Optional[str]:
-    """Lowercase-assignee normalization for Kanban rows (dashboard/CLI parity)."""
+    """Normalize AND validate an assignee (dashboard/CLI parity); refuses what ``validate_profile_name`` would refuse, e.g. an embedded newline (#F1780)."""
     if assignee is None:
         return None
-    from hermes_cli.profiles import normalize_profile_name
-
-    return normalize_profile_name(assignee)
+    from hermes_cli.profiles import normalize_profile_name, validate_profile_name
+    validate_profile_name(normalized := normalize_profile_name(assignee))
+    return normalized
 
 
 def _resolve_project_link(
