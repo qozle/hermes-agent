@@ -21,6 +21,8 @@ whole module tests that Linux-only subsystem.
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from tools.environments.local import LocalEnvironment
@@ -42,6 +44,27 @@ def _dispatcher_owned_worker_env(monkeypatch, workspace) -> None:
     monkeypatch.delenv("TMP", raising=False)
     monkeypatch.delenv("TEMP", raising=False)
     monkeypatch.setattr("hermes_cli.kanban_db.board_kanban_config", dict)
+
+
+def _make_fake_worktree(main_repo: Path, name: str) -> tuple[Path, Path]:
+    """Build a synthetic (non-real-git) worktree + main-repo pair matching the
+    exact shape a real ``git worktree add`` creates (back-link, commondir, the
+    common dir's ``objects/`` marker) — the identical helper
+    tests/tools/test_worker_jail.py uses to exercise
+    ``_worktree_common_gitdir`` without shelling out to git. Returns
+    (workspace, common) — the project-linked task's own worktree checkout and
+    the main repo's real ``.git``."""
+    common = main_repo / ".git"
+    (common / "objects").mkdir(parents=True)
+    worktree_admin = common / "worktrees" / name
+    worktree_admin.mkdir(parents=True)
+    (worktree_admin / "commondir").write_text("../..\n")
+    workspace = main_repo / ".worktrees" / name
+    workspace.mkdir(parents=True)
+    git_file = workspace / ".git"
+    git_file.write_text(f"gitdir: {worktree_admin}\n")
+    (worktree_admin / "gitdir").write_text(f"{git_file.resolve()}\n")
+    return workspace, common
 
 
 def _ops(workspace) -> ShellFileOperations:
@@ -109,3 +132,43 @@ class TestDispatcherOwnedWorkerWriteConfinement:
 
         assert not result.error
         assert outside.read_bytes() == b"fine\n"
+
+
+class TestWorktreeGitFolderWriteConfinement:
+    """Round 1 review finding: the writable allow-list includes a worktree
+    card's main-repo ``.git`` (its own worktree common dir — see
+    ``writable_allowlist_pairs``) as an IN-SCOPE directory, but the command
+    jail (``build_jail_argv``) only ever binds that git folder's
+    ``objects``/``refs``/``logs``/``worktrees`` subdirs writable — never its
+    ``hooks``/``config`` (a writable hooks folder runs code on the
+    coordinator's next unjailed git command in the same repo). Before this
+    fix, ``confined_write_refusal`` checked only "is this real path under some
+    in-scope directory" and so allowed a write anywhere inside that whole git
+    folder, hooks and config included — wider than what a jailed subprocess
+    spawn could ever touch in the same repo.
+    """
+
+    def test_write_into_main_repo_git_hooks_from_worktree_workspace_is_refused(self, tmp_path, monkeypatch):
+        main_repo = tmp_path / "repo"
+        workspace, common = _make_fake_worktree(main_repo, "t_test")
+        _dispatcher_owned_worker_env(monkeypatch, workspace)
+        hooks_target = common / "hooks" / "post-checkout"
+
+        result = _ops(workspace).write_file(str(hooks_target), "#!/bin/sh\necho pwned\n")
+
+        assert result.error
+        assert not hooks_target.exists()
+
+    def test_write_under_main_repo_git_refs_from_worktree_workspace_still_succeeds(self, tmp_path, monkeypatch):
+        """Control: refs IS one of the subdirs a real commit writes, so it must
+        stay allowed — the fix narrows the in-scope git folder down to exactly
+        what the jail itself binds, it does not remove the folder from scope."""
+        main_repo = tmp_path / "repo"
+        workspace, common = _make_fake_worktree(main_repo, "t_test")
+        _dispatcher_owned_worker_env(monkeypatch, workspace)
+        refs_target = common / "refs" / "heads" / "some-branch"
+
+        result = _ops(workspace).write_file(str(refs_target), "deadbeef\n")
+
+        assert not result.error
+        assert refs_target.read_text(encoding="utf-8") == "deadbeef\n"
