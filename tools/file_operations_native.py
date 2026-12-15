@@ -73,9 +73,11 @@ def atomic_write(path: str, data: bytes, *, confine: Optional[Callable[[str], Op
     therefore cannot redirect any of this: the kernel resolves every ``dir_fd``-relative call
     against the pinned inode regardless of what the path namespace now says, so the write either
     still lands in the directory *confine* actually judged, or fails outright (ENOENT, once that
-    directory itself has been unlinked) — never on some other path. With *confine* omitted (the
-    non-worker default) this performs the identical plain-path implementation as before this
-    parameter existed."""
+    directory itself has been unlinked) — never on some other path. If the ``/proc/self/fd``
+    read-back itself ever fails, this fails closed (a refusal naming *target*) rather than falling
+    back to the literal *path* argument the whole mechanism exists to not trust. With *confine*
+    omitted (the non-worker default) this performs the identical plain-path implementation as
+    before this parameter existed."""
     if confine is None:
         target = os.path.realpath(path) if os.path.islink(path) else path
         parent = os.path.dirname(target) or "."
@@ -124,8 +126,12 @@ def _confined_atomic_write(path: str, data: bytes, confine: Callable[[str], Opti
     try:
         try:
             pinned_parent = os.readlink(f"/proc/self/fd/{pfd}")
-        except OSError:
-            pinned_parent = parent
+        except OSError as e:
+            # The read-back is what makes *confine*'s answer trustworthy (see
+            # this function's docstring): without it, *confine* would judge a
+            # stale path string while the descriptor already points somewhere
+            # else. Fail closed here rather than falling back to that string.
+            return f"{e.strerror or e}: {e.filename or target}"
         refusal = confine(os.path.join(pinned_parent, basename))
         if refusal:
             return refusal
@@ -138,7 +144,7 @@ def _confined_atomic_write(path: str, data: bytes, confine: Callable[[str], Opti
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0),
                          0o666 if mode is None else 0o600, dir_fd=pfd)
         except OSError as e:
-            return f"{e.strerror or e}: {e.filename or target}"
+            return f"{e.strerror or e}: {target}"  # tmp is a bare basename; name the real target
         try:
             if mode is not None:
                 try:

@@ -21,6 +21,7 @@ whole module tests that Linux-only subsystem.
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -187,16 +188,24 @@ class TestWriteConfinementAgainstPostCheckSwap:
     anything: the write still lands on the inode the check judged, or fails
     outright once that inode has been unlinked, but it can never land outside.
 
-    The stub below reproduces that exact window deterministically: it lets the
-    first (early, pre-descriptor) confinement call through untouched, then on
-    the second (post-descriptor) call captures the REAL answer before swapping
-    the directory for a symlink to an outside target and only then returning
-    it — simulating an approval that was true the instant it was computed but
-    stale by the time anything acts on it. A fix that merely re-checks the
-    literal path again (closer to the write, but still by string, not by
-    descriptor) still loses this race, because the write below it would follow
-    the now-swapped path exactly as the original bug did; only a write that
-    goes through the SAME descriptor the check already judged survives it.
+    The test below monkeypatches ``confined_write_refusal`` at the module
+    level, so the swap happens on the FIRST call it sees — the cheap EARLY
+    gate in ``ShellFileOperations._atomic_write``, which runs before
+    ``file_operations_native.atomic_write`` ever opens a descriptor. By the
+    time the authoritative (descriptor-pinned) call happens, the directory has
+    already been replaced by a symlink, so ``os.open(parent, O_DIRECTORY)``
+    itself resolves through it and pins the OUTSIDE directory; the
+    authoritative check then judges a path that already reads "outside" and
+    refuses for that reason alone. That proves "a second check exists, and a
+    swap landing before it is still caught" — not the stronger claim the
+    descriptor pinning exists for: that a swap landing AFTER the authoritative
+    check has already approved the pinned path cannot redirect the write.
+    ``test_write_does_not_escape_when_swap_lands_after_authoritative_check_approves``
+    below drives the primitive directly, with exactly one ``confine`` call, to
+    exercise that case on its own: a mutant that reverts only the dir_fd
+    mechanism (keeps the ``confine(...)`` call itself, puts the
+    stat/open/replace/unlink calls back to plain path form) still passes the
+    test here unchanged, but fails that one.
     """
 
     def test_write_does_not_escape_when_swap_lands_between_approval_and_write(self, tmp_path, monkeypatch):
@@ -232,3 +241,90 @@ class TestWriteConfinementAgainstPostCheckSwap:
         assert not (outside / "pwned.txt").exists()
         assert not list(outside.iterdir())
         assert calls["n"] >= 1
+
+    def test_write_does_not_escape_when_swap_lands_after_authoritative_check_approves(self, tmp_path, monkeypatch):
+        """The case the test above does not reach: the swap happens strictly
+        AFTER the authoritative (descriptor-pinned) confinement call has
+        already approved, proven by driving ``file_operations_native.atomic_write``
+        directly with a single ``confine`` stub (no early gate in the way, so
+        there is only one confinement call to swap around). The stub calls
+        the REAL ``confined_write_refusal`` first — while the target directory
+        is still real and resolves inside the workspace, so it approves —
+        only THEN performs the swap, and returns that already-computed (now
+        stale) approval: exactly the window the descriptor pinning in
+        ``_confined_atomic_write`` exists to close.
+
+        Red on a mutant that reverts only the dir_fd mechanism (keeps the
+        ``confine(...)`` call on its own line, puts the
+        stat/open/replace/unlink calls back to plain path form): with that
+        mutant the write below addresses ``parent`` as a path string, which
+        the swap has by then turned into a symlink pointing at ``outside`` —
+        landing the bytes there.
+        """
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        _dispatcher_owned_worker_env(monkeypatch, workspace)
+        target_dir = workspace / "d2"
+        target_dir.mkdir()
+        outside = tmp_path / "outside2"
+        outside.mkdir()
+        target = target_dir / "pwned.txt"
+
+        from tools import file_operations_native, worker_jail
+
+        def _stub(path):
+            refusal = worker_jail.confined_write_refusal(path)
+            if target_dir.is_dir() and not target_dir.is_symlink():
+                target_dir.rmdir()
+                target_dir.symlink_to(outside)
+            return refusal
+
+        result = file_operations_native.atomic_write(str(target), b"ESCAPED\n", confine=_stub)
+
+        assert not (outside / "pwned.txt").exists()
+        assert not list(outside.iterdir())
+        # The authoritative check approved the descriptor it actually pinned
+        # (the real directory, before the swap); the write may land there —
+        # now unreachable by any path, since that name has been replaced by
+        # the symlink — or fail outright, but it must never reach `target`,
+        # which (after the swap) names the symlink's OUTSIDE destination.
+        assert not target.exists()
+        assert result is None or isinstance(result, str)
+
+
+class TestConfinedWriteReadbackFailureFailsClosed:
+    """Round 2 security review item 2: ``_confined_atomic_write`` reads the
+    pinned directory's own canonical path back from ``/proc/self/fd`` so the
+    authoritative ``confine`` call judges the descriptor's real target, never
+    the literal (possibly stale) *path* argument. Before this fix, a failed
+    read-back fell back to judging that stale string instead — reachability is
+    nil on this deployment (``/proc`` is mounted for the worker process, and
+    ``jail_required()`` is Linux-only), but it is the one line the whole
+    mechanism rests on, so a hypothetical failure there must refuse the write,
+    not silently trust the value the pinning exists to not trust.
+    """
+
+    def test_readback_failure_is_refused_not_silently_trusted(self, tmp_path, monkeypatch):
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        _dispatcher_owned_worker_env(monkeypatch, workspace)
+        target = workspace / "x.txt"
+
+        from tools import file_operations_native
+
+        real_readlink = os.readlink
+
+        def _raising_readlink(path, *a, **kw):
+            if isinstance(path, str) and path.startswith("/proc/self/fd/"):
+                raise OSError("stubbed /proc/self/fd read-back failure")
+            return real_readlink(path, *a, **kw)
+
+        monkeypatch.setattr(os, "readlink", _raising_readlink)
+
+        # confine=lambda p: None always approves -- proving the refusal below
+        # comes from the fail-closed read-back branch itself, not from the
+        # confinement decision.
+        result = file_operations_native.atomic_write(str(target), b"data\n", confine=lambda p: None)
+
+        assert result
+        assert not target.exists()
