@@ -146,6 +146,36 @@ def test_board_config_well_formed_wins_over_active_config(tmp_path, monkeypatch)
     assert kan.get("default_assignee") == "sonnet-x"
 
 
+def test_board_config_impossible_date_falls_back_to_active_config(tmp_path, monkeypatch):
+    """Round-1 fixes regression: ruamel's safe constructor raises a plain builtin
+    ``ValueError`` (not ``ruamel.yaml.YAMLError``) for an impossible calendar date like
+    ``2024-02-30`` anywhere in the document — even outside the ``kanban:`` section. The
+    pre-fix except clause around the parse step caught only ``(YAMLError,
+    _BoardConfigAliasRefused)``, so this ``ValueError`` escaped to the outer ``except
+    Exception: return {}`` — losing every kanban policy key instead of the documented
+    fall-through to the active config. Bytes decode fine and are well under the byte cap;
+    only construction of the date scalar fails. Prove the active config's section comes
+    back rather than ``{}``."""
+    from hermes_cli.config import get_config_path
+
+    get_config_path().parent.mkdir(parents=True, exist_ok=True)
+    get_config_path().write_text(
+        "kanban:\n  review_max_rounds: 7\n", encoding="utf-8",
+    )
+
+    board_root = tmp_path / "board_baddate"
+    board_root.mkdir()
+    (board_root / "config.yaml").write_text(
+        "kanban:\n  default_assignee: should-never-be-read\nnote_date: 2024-02-30\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(board_root))
+
+    kan = kb.board_kanban_config()
+    assert kan.get("review_max_rounds") == 7
+    assert kan.get("default_assignee") != "should-never-be-read"
+
+
 def _nested_alias_bomb_yaml(levels: int) -> str:
     """A YAML document well inside MAX_BOARD_CONFIG_BYTES whose ``kanban:`` section expands
     multiplicatively under plain alias resolution: each level merges two aliases to the

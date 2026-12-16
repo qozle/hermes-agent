@@ -49,9 +49,11 @@ def _board_config_safe_load(text: str) -> Any:
     same nested-alias document that raises ``_BoardConfigAliasRefused`` under ``pure=True``
     parses straight through, uninspected, under ``pure=False``.
 
-    Any other malformed board config.yaml (bad syntax, an unresolvable tag, ...) still raises a
-    plain ``ruamel.yaml.YAMLError`` here, unchanged from before this function existed; only an
-    alias reference raises ``_BoardConfigAliasRefused``.
+    Any other malformed board config.yaml (bad syntax, an unresolvable tag, an impossible
+    date/time such as ``2024-02-30``, deeply nested flow collections, ...) can still raise a
+    plain ``ruamel.yaml.YAMLError``, or a builtin exception the safe constructor itself raises
+    — ``ValueError`` for an impossible date/time, ``RecursionError`` for deep nesting — unchanged
+    from before this function existed; only an alias reference raises ``_BoardConfigAliasRefused``.
     """
     from ruamel.yaml import YAML
     from ruamel.yaml.composer import Composer
@@ -126,15 +128,19 @@ def board_kanban_config() -> dict:
                 # kanban policy key over a transient/malformed read.
                 text = None
             if text is not None:
-                from ruamel.yaml.error import YAMLError
-
                 try:
                     data = _board_config_safe_load(text)
-                except (YAMLError, _BoardConfigAliasRefused) as exc:
-                    # Malformed YAML (bad syntax, an unresolvable tag, a refused alias, or any
-                    # other parse failure _board_config_safe_load can raise) is the same case
-                    # as an unreadable file: fall through to the active config below rather
-                    # than losing every kanban policy key to a bad board config.
+                # health: allow BLE001 -- deliberate catch-all parser boundary: every exception _board_config_safe_load can raise (YAMLError, _BoardConfigAliasRefused, or a builtin ValueError/RecursionError from ruamel's safe constructor) must fall through to the active config below, never discard all kanban policy; logged at debug, not exception, since a malformed board config.yaml is routine, not a bug to alert on.
+                except Exception as exc:
+                    # Malformed YAML (bad syntax, an unresolvable tag, a refused alias) raises
+                    # ruamel.yaml.YAMLError / _BoardConfigAliasRefused; ruamel's safe constructor
+                    # itself also raises plain builtin exceptions for some documents — ValueError
+                    # for an impossible date/time (e.g. 2024-02-30), RecursionError for deeply
+                    # nested flow collections — that are neither of those. Any of it is the same
+                    # case as an unreadable file: fall through to the active config below rather
+                    # than losing every kanban policy key to a bad board config. Catching
+                    # Exception here (not a narrower tuple) is deliberate: this is the one call
+                    # that must never let a parser implementation detail escape.
                     logger.debug("board config.yaml %s unparseable: %s", board_cfg, exc)
                     data = None
                 else:
