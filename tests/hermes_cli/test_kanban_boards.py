@@ -431,3 +431,25 @@ class TestBoardResurrection:
         assert meta["name"] == "My Board"
         assert "keepname" in [b["slug"] for b in kb.list_boards(include_archived=True)]
         assert "keepname" not in [b["slug"] for b in kb.list_boards(include_archived=False)]
+
+
+class TestBoardMetadataMalformed:
+    """``read_board_metadata``'s docstring promises ``Never raises — a missing/malformed
+    file yields the synthesized entry``, but the pre-fix guard was ``except (OSError,
+    json.JSONDecodeError)``, which does not cover every way a malformed ``board.json`` can
+    fail to parse."""
+
+    def test_invalid_utf8_returns_synthesized_default_entry(self, fresh_home):
+        """Invalid-UTF-8 bytes raise ``UnicodeDecodeError`` out of ``Path.read_text()``
+        before ``json.loads()`` is ever called — a ``ValueError`` subclass neither ``OSError``
+        nor ``json.JSONDecodeError`` catches. Pre-fix this escaped read_board_metadata
+        entirely instead of yielding the synthesized default entry."""
+        slug = "badutf8"
+        path = kb.board_metadata_path(slug)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b'{"name": "\xff\xfe bad utf8"}')
+
+        meta = kb.read_board_metadata(slug)
+        assert meta["slug"] == slug
+        assert meta["archived"] is False
+        assert "\xff" not in meta["name"]
