@@ -58,7 +58,13 @@ def test_alias_only_bomb_through_load_config_is_refused_quickly(tmp_path):
         # Refused (degrades to defaults, like any other malformed config.yaml) well under the
         # 11.2s this exact shape took at the pre-fix head — the point is speed, not a particular
         # return shape, since load_config() never raises for a bad user file.
-        _call_with_hard_timeout(load_config, timeout=5.0)
+        config = _call_with_hard_timeout(load_config, timeout=5.0)
+        # Pin the refusal itself, not just the wall clock: a cap that silently stopped refusing
+        # (e.g. raised so high it never trips) would still pass the timeout check above by
+        # returning fast with the bomb's own keys loaded — assert the bad file's keys never
+        # reached the live config, same as any other malformed config.yaml.
+        assert "a6" not in config
+        assert "a0" not in config
 
 
 def test_alias_reuse_of_realistic_size_still_loads_unchanged(tmp_path):

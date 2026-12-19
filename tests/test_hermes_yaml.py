@@ -181,6 +181,23 @@ def test_oversized_document_refused_even_without_a_source():
         yaml.safe_load(oversized)
 
 
+def test_self_referencing_anchor_never_raises_recursionerror():
+    """A node whose own value contains an alias back to itself (``&a [1, *a]`` /
+    ``&a {x: 1, y: *a}``) composes to the same Node object reached again while the expansion-cap
+    walk is still inside it. The old recursive walk only recorded a node as visited after its
+    children finished, so it never recognized the self-reference and recursed without end —
+    observed as ``RecursionError``, which is not a ``YAMLError`` and would escape every
+    ``except YAMLError`` / ``except yaml.YAMLError`` call site in the tree. Either outcome below
+    is acceptable (refuse, or compute a size and move on); only ``RecursionError`` is not."""
+    for doc in ("a: &a [1, *a]\n", "a: &a {x: 1, y: *a}\n"):
+        try:
+            yaml.safe_load(doc)
+        except yaml.YamlSafetyError:
+            pass
+        except RecursionError:
+            pytest.fail(f"safe_load raised RecursionError (not a YAMLError) on {doc!r}")
+
+
 def test_normal_documents_of_realistic_size_still_parse_unchanged():
     """The cap must not refuse what the real system produces: a config.yaml-sized document (the
     largest one measured in this tree, ~27 KB) and ordinary merge-key use both parse exactly as

@@ -82,3 +82,24 @@ def test_normal_feed_still_reports_an_update(tmp_path):
     result = check_provenanced(prov, fetch=stub_fetch, ls_remote=_never_called)
     assert "unparseable" not in result.reason
     assert result.latest == "9.9.9"
+
+
+def test_feed_with_a_self_referencing_anchor_is_refused_not_crashed(tmp_path):
+    """A pre-fix expansion-cap walk visited a node that refers back to itself (``&a [1, *a]``)
+    by recursing once per level and only marking it visited once its children finished, so this
+    14-byte feed recursed forever and raised ``RecursionError`` out of ``parse_feed_yml`` — which
+    catches only ``yaml.YAMLError`` and re-raises as ``ValueError``, so a ``RecursionError``
+    passed straight through — and then out of ``check_provenanced``, whose own ``try`` around
+    the parse catches only ``ValueError``. A few bytes from any update feed must degrade the same
+    way any other unparseable feed does, never crash the caller."""
+    feed_url = "https://example.invalid/feed.yml"
+    prov = _git_provenance(tmp_path, update_url=feed_url)
+
+    def stub_fetch(url: str) -> str:
+        assert url == feed_url
+        return "version: '1'\na: &a [1, *a]\n"
+
+    result = check_provenanced(prov, fetch=stub_fetch, ls_remote=_never_called)
+    assert result.reason.startswith("feed unparseable:")
+    assert result.update_available is None
+    assert result.latest is None

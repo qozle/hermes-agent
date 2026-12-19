@@ -86,3 +86,24 @@ def test_config_read_of_a_normal_file_is_unaffected(tmp_path):
     }
     # Cached re-read returns the identical object without re-parsing.
     assert utils.load_yaml_file_readonly(path) is data
+
+
+def _nested_list_depth(value) -> int:
+    depth = 0
+    while isinstance(value, list):
+        depth += 1
+        value = value[0] if value else None
+    return depth
+
+
+@pytest.mark.parametrize("depth", [600, 3000])
+def test_config_read_parses_deeply_nested_documents_like_dev(tmp_path, depth):
+    """The expansion-cap walk used to recurse once per nesting level with no cap of its own, so
+    a document this deep raised ``RecursionError`` (not a ``YAMLError``) straight out of
+    ``load_yaml_file_readonly`` — a document dev parses without complaint, since only
+    ``MAX_YAML_DOCUMENT_BYTES`` and ``MAX_YAML_MERGE_EXPANSIONS`` are meant to refuse anything,
+    and this shape (no repeated references anywhere) trips neither."""
+    path = tmp_path / "config.yaml"
+    path.write_text("a: " + "[" * depth + "]" * depth + "\n", encoding="utf-8")
+    data = utils.load_yaml_file_readonly(path)
+    assert _nested_list_depth(data["a"]) == depth

@@ -102,19 +102,40 @@ def _named(exc: YamlSafetyError, source: str | None) -> YamlSafetyError:
     return YamlSafetyError(f"{exc} (source: {source})") if source else exc
 
 
+def _expansion_children(node: Any):
+    """Yield *node*'s direct composed children in the same order the old recursive walk
+    visited them (key then value per mapping entry, items in order for a sequence) — a
+    generator, so each call allocates one lightweight iterator rather than a list."""
+    if isinstance(node, MappingNode):
+        for key_node, value_node in node.value:
+            yield key_node
+            yield value_node
+    elif isinstance(node, SequenceNode):
+        yield from node.value
+
+
+def _add_expansion_charge(amount: int, charged: list[int]) -> None:
+    charged[0] += amount
+    if charged[0] > MAX_YAML_MERGE_EXPANSIONS:
+        raise YamlSafetyError(
+            f"YAML document refused: merge-key/alias expansion exceeds the "
+            f"{MAX_YAML_MERGE_EXPANSIONS}-entry cap"
+        )
+
+
 def _charge_expansion(node: Any, memo: dict[int, int], charged: list[int]) -> int:
-    """Depth-first size of a composed (pre-construction) YAML node, memoized by node identity,
-    charging ``charged[0]`` for every *repeat* reference to an already-visited node — a second
-    alias to the same anchor, a merge key (``<<``) pulling the same anchor back in — and raising
-    once that running total exceeds ``MAX_YAML_MERGE_EXPANSIONS``.
+    """Size of a composed (pre-construction) YAML node, memoized by node identity, charging
+    ``charged[0]`` for every *repeat* reference to an already-visited node — a second alias to
+    the same anchor, a merge key (``<<``) pulling the same anchor back in — and raising once
+    that running total exceeds ``MAX_YAML_MERGE_EXPANSIONS``.
 
     A node's "size" is 1 for a scalar, or 1 plus its children's sizes for a mapping/sequence —
     the size a *non-sharing* walk (``_expand_env_vars``, or ruamel's own merge-key flattening)
     would pay to rebuild it. The first time a node is reached, that cost is free (it is ordinary
     document size, charged nowhere) and its size is cached. Every later reference to the exact
-    same node re-adds the cached size to ``charged`` instead of recursing again — recursing again
-    would make *this check itself* exponential, and skipping the charge entirely would let a
-    merge/alias bomb through, since its only "crime" is being referenced many times. A document
+    same node re-adds the cached size to ``charged`` instead of visiting it again — visiting it
+    again would make *this check itself* exponential, and skipping the charge entirely would let
+    a merge/alias bomb through, since its only "crime" is being referenced many times. A document
     with no repeated references anywhere — however large — therefore costs nothing here beyond
     its own node count (already bounded separately by ``MAX_YAML_DOCUMENT_BYTES``); only reuse
     is charged, which is exactly what makes ``<<: [*prev, *prev]`` and plain ``[*prev, *prev,
@@ -123,28 +144,71 @@ def _charge_expansion(node: Any, memo: dict[int, int], charged: list[int]) -> in
     Each node's own cached size is clamped to ``MAX_YAML_MERGE_EXPANSIONS + 1`` so a charge that
     is already astronomically large (true for a document many levels past the cap) never forces
     the running sums into slow arbitrary-precision arithmetic.
+
+    The walk itself is iterative (an explicit stack of in-progress frames), not Python
+    recursion: a composed document can nest far deeper than the interpreter's call stack allows
+    (plain nested lists/mappings parse to several thousand levels on this tree with no cap of
+    their own), and a recursive walk also never terminates on a node that refers back to
+    itself — an anchor whose own value contains an alias to itself composes to the *same node
+    object* reached again while it is still being walked, and the old code only recorded a node
+    in ``memo`` after all of its children finished, so that self-reference was never recognized
+    as "already visited" and the recursion ran forever (observed as ``RecursionError``, which is
+    not a ``YAMLError`` and escaped every caller's ``except YAMLError``). ``in_progress`` tracks
+    the ids of every node whose frame is currently open on the stack; reaching one of those ids
+    again — as opposed to a ``memo`` hit, which only holds *finished* nodes — means the node
+    composes a cycle through itself, refused outright with ``YamlSafetyError`` rather than walked
+    (charging it would need a finished size to charge, which a node that never finishes does not
+    have).
     """
     key = id(node)
     cached = memo.get(key)
     if cached is not None:
-        charged[0] += cached
-        if charged[0] > MAX_YAML_MERGE_EXPANSIONS:
-            raise YamlSafetyError(
-                f"YAML document refused: merge-key/alias expansion exceeds the "
-                f"{MAX_YAML_MERGE_EXPANSIONS}-entry cap"
-            )
+        _add_expansion_charge(cached, charged)
         return cached
-    if isinstance(node, MappingNode):
-        size = 1
-        for key_node, value_node in node.value:
-            size += _charge_expansion(key_node, memo, charged)
-            size += _charge_expansion(value_node, memo, charged)
-    elif isinstance(node, SequenceNode):
-        size = 1 + sum(_charge_expansion(item, memo, charged) for item in node.value)
-    else:
-        size = 1
-    memo[key] = min(size, MAX_YAML_MERGE_EXPANSIONS + 1)
-    return memo[key]
+    if not isinstance(node, (MappingNode, SequenceNode)):
+        memo[key] = 1
+        return 1
+
+    in_progress = {key}
+    # Each frame is [node, its children iterator, accumulated size of children seen so far].
+    stack: list[list[Any]] = [[node, _expansion_children(node), 1]]
+
+    while stack:
+        frame = stack[-1]
+        children = frame[1]
+        pushed_child = False
+        for child in children:
+            child_key = id(child)
+            child_cached = memo.get(child_key)
+            if child_cached is not None:
+                _add_expansion_charge(child_cached, charged)
+                frame[2] += child_cached
+                continue
+            if child_key in in_progress:
+                raise YamlSafetyError(
+                    "YAML document refused: an anchor's value refers back to itself"
+                )
+            if not isinstance(child, (MappingNode, SequenceNode)):
+                memo[child_key] = 1
+                frame[2] += 1
+                continue
+            in_progress.add(child_key)
+            stack.append([child, _expansion_children(child), 1])
+            pushed_child = True
+            break
+        if pushed_child:
+            continue
+        # Every child of this frame is accounted for: finalize its own node and fold its size
+        # into the parent frame (if any) exactly like a returning recursive call would.
+        finished_node, _unused_children, total = stack.pop()
+        in_progress.discard(id(finished_node))
+        size = min(total, MAX_YAML_MERGE_EXPANSIONS + 1)
+        memo[id(finished_node)] = size
+        if stack:
+            stack[-1][2] += size
+        else:
+            return size
+    raise AssertionError("unreachable: the stack always returns from inside the loop above")
 
 
 def _check_expansion_cap(root: Any) -> None:
