@@ -91,12 +91,24 @@ def extract_pr_reference(summary: Optional[str], metadata: Optional[dict]) -> Op
             texts.append(json.dumps(metadata, default=str))
         except (TypeError, ValueError):
             texts.append(str(metadata))
-    found = set()
+    url_found: set = set()
+    prose_found: set = set()
     for text in texts:
         for m in _PR_URL_RE.finditer(text):
-            found.add((m.group(1), int(m.group(2))))
+            url_found.add((m.group(1), int(m.group(2))))
         for m in _PR_PROSE_RE.finditer(text):
-            found.add((m.group(2), int(m.group(1))))
+            prose_found.add((m.group(2), int(m.group(1))))
+    # A github.com PR URL is structurally unambiguous (it can only name a
+    # real owner/repo/pull/number); for any PR number that ALSO has a URL
+    # match, a prose match naming something else for the SAME number is not
+    # a second PR -- it is prose sitting next to the link, often a branch
+    # name in brackets ("PR #48 (feat/buy-steps-next-on-fill)" beside the
+    # real URL for #48) that a bare prose regex cannot tell from a repo
+    # name. Drop it rather than calling the whole hand-off ambiguous
+    # (card t_fd92767d finding 3).
+    url_numbers = {number for _, number in url_found}
+    prose_found = {(repo, number) for repo, number in prose_found if number not in url_numbers}
+    found = url_found | prose_found
     if len(found) == 1:
         return next(iter(found))
     return None
@@ -291,28 +303,48 @@ def _check1(cfg: RepoGateConfig, clone_dir: Path, scratch: Path, python_exe: str
             target = base_wt / relpath
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
-            extracted = cfg.extract_new_test_names(_diff_file_text(clone_dir, merge_base, head_sha, relpath)) \
-                if cfg.extract_new_test_names else None
-            requirements[relpath] = extracted or None  # empty/None -> fall back to "flag every test"
+            if cfg.extract_new_test_names:
+                diff_text = _diff_file_text(clone_dir, merge_base, head_sha, relpath)
+                head_text = content.decode("utf-8", errors="replace")
+                requirements[relpath] = cfg.extract_new_test_names(diff_text, head_text)
+            else:
+                requirements[relpath] = None  # no extractor -- flag every test (conservative)
         ctx = GateRunContext(worktree=base_wt, scratch=scratch, python_exe=python_exe)
         cfg.prepare(ctx)
         offending, ran = [], []
         for relpath in test_files:
             cases = _run_test_file(cfg, ctx, relpath, scratch / "junit-base")
             ran.append(relpath)
+            if not cases:
+                # The runner produced no report at all (crash, or wrote nothing) for a
+                # file the diff names as a test file -- that proves nothing about
+                # whether the new/changed test fails at base, so it is red, never the
+                # vacuous "0 offending" a bare empty loop would give (finding 5).
+                offending.append(f"{relpath} (no test cases were reported at base -- "
+                                  f"treated as red, not a pass)")
+                continue
             reqs = requirements.get(relpath)
+            seen: set = set()
             for tc in cases:
                 if reqs is None:
                     must_fail = True
                 else:
-                    match = next((name for name in reqs if name == tc.name), None)
-                    if match is None:
-                        match = next((name for name in reqs if name in tc.name), None)
+                    # Exact match, with an optional parametrize suffix -- never a bare
+                    # substring, which let a short new name (test_add) also catch an
+                    # unrelated longer untouched one (test_add_basic, finding 4B).
+                    match = next((name for name in reqs
+                                  if name == tc.name or tc.name.startswith(name + "[")), None)
                     if match is None:
                         continue  # not one of the diff's new/changed tests -- not evaluated
+                    seen.add(match)
                     must_fail = reqs[match]
                 if must_fail and tc.status in ("passed", "skipped"):
                     offending.append(f"{relpath}::{tc.id} ({tc.status} at base)")
+            if reqs:
+                missing = sorted(name for name, must_fail in reqs.items()
+                                  if must_fail and name not in seen)
+                offending.extend(f"{relpath}::{name} (never ran at base -- no report for it)"
+                                  for name in missing)
         ok = not offending
         detail = ("every new/changed test (not marked a control) fails at base" if ok else
                    f"{len(offending)} test(s) do not fail at base (prove nothing): " +
@@ -334,14 +366,24 @@ def _check2(cfg: RepoGateConfig, clone_dir: Path, scratch: Path, python_exe: str
         cfg.prepare(ctx)
         tally: Counter = Counter()
         ran = []
+        no_report = []
         for relpath in test_files:
             cases = _run_test_file(cfg, ctx, relpath, scratch / "junit-head")
             ran.append(relpath)
+            if not cases:
+                no_report.append(relpath)
+                continue
             tally.update(tc.status for tc in cases)
         passed, failed = tally["passed"], tally["failed"]
         skipped, errors = tally["skipped"], tally["error"]
-        ok = failed == 0 and errors == 0
+        # A file that reported zero test cases at head (the runner crashed before
+        # writing a report, or wrote an empty one) is red, never the "0 passed, 0
+        # failed" that used to read as a pass (finding 5).
+        ok = failed == 0 and errors == 0 and not no_report
         detail = f"{passed} passed, {failed} failed, {skipped} skipped, {errors} errors"
+        if no_report:
+            detail += (f"; no test cases were reported at head for: {', '.join(no_report)} "
+                       f"-- treated as red, not a pass")
         return Check2Result(ok=ok, passed=passed, failed=failed, skipped=skipped, errors=errors,
                              ran_files=ran, detail=detail)
     finally:
@@ -397,9 +439,35 @@ class GateReport:
         return " ".join(parts)
 
 
+def _canonical_repo_name(repo: str) -> Optional[str]:
+    """GitHub's CURRENT ``owner/name`` for ``repo`` -- follows a rename or an
+    org transfer and folds case -- or ``None`` when it cannot be resolved at
+    all (not a real repo, e.g. a branch name a prose regex mis-matched, or
+    the API is unreachable). One ``gh api`` call; any failure is treated
+    the same as "could not resolve", never an infra error of its own (the
+    caller falls back to the raw name, same as before this existed)."""
+    result = subprocess.run(
+        ["gh", "api", f"repos/{repo}", "--jq", ".full_name"],
+        capture_output=True, text=True, timeout=15, check=False)
+    if result.returncode != 0:
+        return None
+    name = result.stdout.strip()
+    return name or None
+
+
 def run_gate(repo: str, number: int, *, python_exe: Optional[str] = None,
              workdir: Optional[Path] = None) -> GateReport:
     cfg = GATE_REPOS.get(repo)
+    if cfg is None:
+        # The literal name the hand-off named may be stale (a rename/org
+        # transfer -- card t_fd92767d finding 3: 48/54 resume-site hand-offs
+        # named the pre-transfer ETCLCC/resume-site). Resolve once and
+        # retry the lookup before giving up as uncovered.
+        canonical = _canonical_repo_name(repo)
+        if canonical and canonical != repo:
+            alt_cfg = GATE_REPOS.get(canonical)
+            if alt_cfg is not None:
+                cfg, repo = alt_cfg, canonical
     if cfg is None:
         return GateReport(covered=False, ok=True, repo=repo, pr_number=number,
                            skip_reason=f"{repo} is not configured for the hand-off gate yet")
@@ -425,10 +493,23 @@ def run_gate(repo: str, number: int, *, python_exe: Optional[str] = None,
             check1 = Check1Result(mode="no-test-marker", tested_files=[], passed_at_base=[],
                                    ok=True, detail=f"no-test marker accepted: {no_test_reason}")
         else:
-            check1 = Check1Result(
-                mode="no-tests", tested_files=[], passed_at_base=[], ok=False,
-                detail="no test files were added or changed, and the PR body has no "
-                       "`no-test: <reason>` marker")
+            uncovered = sorted({path for status, path in diff
+                                 if status != "D" and cfg.other_test_file(path)})
+            if uncovered:
+                # Finding 6: a PR whose only test changes are in a language/runner
+                # this repo's gate entry does not run yet (kanban-view's vitest
+                # suite, hermes-agent's own *.test.ts(x)) is not "no tests" -- it
+                # just is not covered, same as an unconfigured repo, not refused.
+                check1 = Check1Result(
+                    mode="not-covered", tested_files=[], passed_at_base=[], ok=True,
+                    detail="only test files this repo's gate config does not run yet were "
+                           f"added or changed ({', '.join(uncovered[:5])}); not covered, "
+                           f"not refused")
+            else:
+                check1 = Check1Result(
+                    mode="no-tests", tested_files=[], passed_at_base=[], ok=False,
+                    detail="no test files were added or changed, and the PR body has no "
+                           "`no-test: <reason>` marker")
         check2 = _check2(cfg, clone_dir, scratch, python_exe, pr["headRefOid"], test_files)
         ok = check1.ok and check2.ok
         return GateReport(covered=True, ok=ok, repo=repo, pr_number=number,
