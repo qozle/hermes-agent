@@ -56,6 +56,25 @@ class TestTruncation:
         assert "row 2500" in full  # the omitted-middle row is in the stored file
 
 
+    def test_store_full_text_filename_uses_full_digest_not_truncated(self, tmp_path, monkeypatch):
+        """Regression for F1993's sibling sweep: this is the ONLY record of which URL a stored
+        file belongs to (no sidecar index, unlike web_result_cache's extract cache), and the
+        write overwrites unconditionally. A truncated digest that two DIFFERENT URLs could
+        collide on would let extracting URL B silently replace URL A's previously stored copy —
+        a later read_file on URL A's own footer path would then return URL B's content. The
+        full 64-char hex digest makes that collision practically unreachable."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+        path_a = web_tools_truncate._store_full_text("https://example.com/a", "content A")
+        path_b = web_tools_truncate._store_full_text("https://example.com/b", "content B")
+        assert path_a is not None and path_b is not None
+        assert path_a != path_b
+        digest_a = Path(path_a).stem.rsplit("-", 1)[-1]
+        assert len(digest_a) == 64
+        int(digest_a, 16)  # valid hex
+        assert Path(path_a).read_text(encoding="utf-8") == "content A"
+        assert Path(path_b).read_text(encoding="utf-8") == "content B"
+
+
 class TestCharLimitConfig:
     def test_default_when_unset(self):
         with patch("tools.web_tools._load_web_config", return_value={}):

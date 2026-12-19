@@ -80,12 +80,50 @@ def _truncate_stdout_text(stdout_text: str) -> tuple[str, dict[str, Any]]:
     return text, metadata
 
 
+def _content_digest(stdout_text: str) -> str:
+    """Short digest naming the spill file. Truncated to 48 bits (12 hex) so filenames stay
+    short — a collision is birthday-reachable (~2^24) by a script run through execute_code
+    itself, which is exactly why ``_resolve_spill_path`` never trusts a name match alone and
+    always compares bytes before reusing a path."""
+    import hashlib
+    return hashlib.sha256(stdout_text.encode("utf-8", errors="replace")).hexdigest()[:12]
+
+
+_MAX_SPILL_COLLISION_PROBES = 1000
+
+
+def _resolve_spill_path(cache_dir, digest: str, stdout_text: str):
+    """Pick the on-disk path for this content under its (short, collision-reachable) digest.
+
+    An empty slot, or one already holding these exact bytes, is reused — identical reruns still
+    coalesce to one file. A slot holding DIFFERENT bytes is never the target: the next numbered
+    suffix is tried instead, so a digest match between two different runs writes a distinct path
+    rather than overwriting the earlier run's recorded output. Gives up after a bound number of
+    probes (never reached by a real digest match — it would need that many DISTINCT prior spills
+    sharing this one digest) and falls back to the base path, trading away collision protection
+    for a pathological run rather than hanging.
+    """
+    base = f"stdout-{digest}"
+    for suffix in range(_MAX_SPILL_COLLISION_PROBES):
+        candidate = cache_dir / (f"{base}.txt" if suffix == 0 else f"{base}-{suffix}.txt")
+        try:
+            existing = candidate.read_text(encoding="utf-8-sig", errors="replace")
+        except FileNotFoundError:
+            return candidate
+        except OSError:
+            continue
+        if existing == stdout_text:
+            return candidate
+    return cache_dir / f"{base}.txt"
+
+
 def _spill_full_stdout(stdout_text: str) -> Optional[str]:
     """Write full stdout to cache/exec; return its path (None on failure — best-effort,
-    the truncated inline output is still returned). Keyed by content digest so identical
-    reruns coalesce; the dir rides the cache/web remote bind-mount list (credential_files)."""
+    the truncated inline output is still returned). Named by a short content digest so
+    identical reruns coalesce to one file; ``_resolve_spill_path`` compares bytes before ever
+    reusing a path, so two DIFFERENT runs whose short digest matches never share one file —
+    the dir rides the cache/web remote bind-mount list (credential_files)."""
     try:
-        import hashlib
         from hermes_constants import get_hermes_dir
         from tools.spill_safety import write_text_exclusive
         if len(stdout_text) > MAX_SPILLED_STDOUT_BYTES:
@@ -93,8 +131,8 @@ def _spill_full_stdout(stdout_text: str) -> Optional[str]:
                            + f"\n\n[... spill capped at {MAX_SPILLED_STDOUT_BYTES:,} bytes ...]")
         cache_dir = get_hermes_dir("cache/exec", "exec_spill")
         cache_dir.mkdir(parents=True, exist_ok=True)
-        digest = hashlib.sha256(stdout_text.encode("utf-8", errors="replace")).hexdigest()[:12]
-        path = cache_dir / f"stdout-{digest}.txt"
+        digest = _content_digest(stdout_text)
+        path = _resolve_spill_path(cache_dir, digest, stdout_text)
         write_text_exclusive(path, stdout_text, private=False, overwrite=True)
         return str(path)
     except Exception as exc:
