@@ -250,11 +250,15 @@ def bind_worker_context(frame):
 def _chdir_to_card_workspace(workspace: str) -> None:
     """``os.chdir`` into the card's workspace, except when THIS profile's own
     ``terminal.backend`` is ``ssh``: the workspace then names a path on the remote host
-    (``hermes_cli/kanban_remote_workspace.py``), which this process never has locally. The
-    ssh-aware terminal/file tools already anchor on the session cwd ``session_policy.py`` sets
-    from the same ``policy.cwd`` (``gateway.session_kanban.build_kanban_policy``'s
-    ``cwd = task.workspace_path``), so the local process directory is left alone instead of
-    raising ``FileNotFoundError`` on a path this host does not have.
+    (``hermes_cli/kanban_remote_workspace.py``), which this process never has locally. For an
+    ssh-backed card ``policy.cwd`` is the board's own local workspaces root (shared across every
+    ssh card on this profile, not a per-card path) -- ``build_kanban_policy`` cannot pass the
+    remote path there because ``session_policy.build_policy``'s ``cwd`` must be an existing LOCAL
+    directory. The ssh-aware terminal/file tools (``tools/file_tools_paths.py::_ssh_remote_anchor``)
+    anchor instead on the policy terminal's ``TERMINAL_CWD``, which ``build_kanban_policy`` sets to
+    the real remote workspace, plus the ``TERMINAL_CWD`` env pin ``bind_worker_context`` sets on
+    this worker's own process -- so the local process directory is left alone instead of raising
+    ``FileNotFoundError`` on a path this host does not have.
     """
     import os
     try:

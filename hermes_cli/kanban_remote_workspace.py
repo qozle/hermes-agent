@@ -331,7 +331,7 @@ def is_managed_remote_scratch_path(path: str) -> bool:
     """Lexical containment only: a remote path has no local symlinks to resolve against."""
     norm = posixpath.normpath(path)
     root = posixpath.normpath(REMOTE_SCRATCH_ROOT)
-    return norm != root and (norm == root or norm.startswith(root + "/"))
+    return norm.startswith(root + "/")
 
 
 def cleanup_remote_scratch(config: SshWorkspaceConfig, path: str) -> None:
