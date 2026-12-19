@@ -13,6 +13,7 @@ from hermes_state_runtime import RuntimeStoreError
 
 def build_kanban_policy(connection, params, config):
     from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_remote_workspace as krw
     from hermes_cli.profiles import resolve_profile_env
     from gateway.session_policy import build_policy
     authority, actor = connection.authority, connection.actor
@@ -49,12 +50,34 @@ def build_kanban_policy(connection, params, config):
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise RuntimeStoreError('invalid_kanban_claim') from exc
     cwd = task.workspace_path
-    params_policy = {'source': 'cli', 'cwd': cwd}
+    ssh_config = krw.ssh_backend_config_for_assignee(task.assignee)
+    if ssh_config is not None:
+        # The workspace is a path on the ASSIGNEE's remote host: this (dispatcher) process never
+        # has it locally, and session_policy.build_policy's cwd must be an existing LOCAL
+        # directory (every turn's policy_scope re-checks it via workspace_ready). Anchor the
+        # policy on the board's own local workspaces root instead -- already used for every
+        # local scratch workspace, always on this host -- and carry the real remote path through
+        # TERMINAL_CWD / the ssh file-tool anchor below.
+        policy_cwd_path = kb.workspaces_root(board=board).resolve()
+        policy_cwd_path.mkdir(parents=True, exist_ok=True)
+        policy_cwd = str(policy_cwd_path)
+    else:
+        policy_cwd = cwd
+    params_policy = {'source': 'cli', 'cwd': policy_cwd}
     for name, value in (('model', task.model_override), ('provider', task.provider_override), ('reasoning', task.reasoning_effort)):
         if value:
             params_policy[name] = value
     private = {}
     policy = build_policy(params_policy, config, private_secrets=private)
+    if ssh_config is not None:
+        # build_policy only writes TERMINAL_CWD from `cwd` for a backend that uses the host cwd
+        # (terminal_uses_host_cwd); ssh keeps whatever cwd the ASSIGNEE profile's own terminal
+        # config carries, which has nothing to do with this particular task. Point it at the
+        # task's real remote workspace so the ssh-aware terminal/file tools (_ssh_remote_anchor)
+        # land there instead of the profile's generic default.
+        terminal = json.loads(policy.terminal_json)
+        terminal['TERMINAL_CWD'] = cwd
+        policy = replace(policy, terminal_json=json.dumps(terminal))
     if policy.model is None:
         from gateway.run import _resolve_gateway_model
         policy = replace(policy, model=_resolve_gateway_model(policy.config()))
@@ -164,7 +187,16 @@ def bind_worker_context(frame):
         'HERMES_KANBAN_DB': context['db'], 'HERMES_KANBAN_RUN_ID': str(context['run_id']),
         'HERMES_KANBAN_CLAIM_LOCK': context['claim_lock'], 'HERMES_KANBAN_WORKSPACE': context['workspace'],
         'HERMES_KANBAN_WORKSPACES_ROOT': context['workspaces_root'], 'HERMES_PROFILE': context['profile'],
-        'HERMES_SESSION_SOURCE': 'kanban'}
+        'HERMES_SESSION_SOURCE': 'kanban',
+        # Pin TERMINAL_CWD to the task's workspace so file tools and the context-file loader
+        # anchor there regardless of backend (`_default_spawn` pins the same var on the
+        # receipt-poller subprocess's env for the same reason). For an ssh-backed profile this
+        # is the ONLY anchor: the workspace is a path on the remote host
+        # (`hermes_cli/kanban_remote_workspace.py`), which `_chdir_to_card_workspace` below
+        # deliberately does not `os.chdir` into, and ssh-aware path resolution
+        # (`tools/file_tools_paths.py::_ssh_remote_anchor`) reads TERMINAL_CWD, never the
+        # local process cwd.
+        'TERMINAL_CWD': context['workspace']}
     for key, value in (('HERMES_KANBAN_BRANCH', context['branch']), ('HERMES_TENANT', context['tenant'])):
         if value:
             env[key] = value
@@ -212,7 +244,32 @@ def bind_worker_context(frame):
     os.environ.update(env)
     import tempfile
     tempfile.tempdir = None  # tempfile caches its default: follow the card's own TMPDIR
-    os.chdir(context['workspace'])
+    _chdir_to_card_workspace(context['workspace'])
+
+
+def _chdir_to_card_workspace(workspace: str) -> None:
+    """``os.chdir`` into the card's workspace, except when THIS profile's own
+    ``terminal.backend`` is ``ssh``: the workspace then names a path on the remote host
+    (``hermes_cli/kanban_remote_workspace.py``), which this process never has locally. For an
+    ssh-backed card ``policy.cwd`` is the board's own local workspaces root (shared across every
+    ssh card on this profile, not a per-card path) -- ``build_kanban_policy`` cannot pass the
+    remote path there because ``session_policy.build_policy``'s ``cwd`` must be an existing LOCAL
+    directory. The ssh-aware terminal/file tools (``tools/file_tools_paths.py::_ssh_remote_anchor``)
+    anchor instead on the policy terminal's ``TERMINAL_CWD``, which ``build_kanban_policy`` sets to
+    the real remote workspace, plus the ``TERMINAL_CWD`` env pin ``bind_worker_context`` sets on
+    this worker's own process -- so the local process directory is left alone instead of raising
+    ``FileNotFoundError`` on a path this host does not have.
+    """
+    import os
+    try:
+        from hermes_cli.config import load_config
+        terminal = load_config().get('terminal')
+        backend = str((terminal or {}).get('backend') or 'local').strip().lower()
+    except Exception:
+        backend = 'local'
+    if backend == 'ssh':
+        return
+    os.chdir(workspace)
 
 
 def card_temp_env(task_id) -> dict:
