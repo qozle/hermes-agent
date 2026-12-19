@@ -195,6 +195,43 @@ class TestSafeResultFilename:
         assert "$" not in filename
         assert ";" not in filename
 
+    def test_two_ids_with_the_same_cleaned_stem_get_different_filenames(self):
+        """Regression for F1993's sibling sweep: ``_write_to_spillover`` writes this filename
+        with an unconditional ``path.write_bytes`` (overwrite), so a short digest that two
+        DIFFERENT ids happened to share (after sanitising reduced both to the same cleaned
+        stem) would let the later id's result silently replace the file the earlier id's
+        result pointer still names. The full (64-hex) digest makes that collision practically
+        unreachable."""
+        import hashlib
+        from pathlib import Path
+
+        # Capture the real function BEFORE patching -- ``hashlib`` is one shared module object,
+        # so patching ``tools.tool_result_storage.hashlib.sha256`` replaces it everywhere for the
+        # duration of the ``with`` block, including a late re-import of ``hashlib`` inside the
+        # fake itself.
+        real_sha256 = hashlib.sha256
+
+        # Force a 12-char collision on the digest (as a truncated-digest implementation would
+        # produce for an unlucky pair) while letting the rest of the hash vary with the input,
+        # so a full-digest fix is distinguishable from a still-truncated one.
+        def fake_sha256(data: bytes):
+            class _Fixed:
+                def hexdigest(self_inner):
+                    return "deadbeefcafe" + real_sha256(data).hexdigest()[12:]
+            return _Fixed()
+
+        with patch("tools.tool_result_storage.hashlib.sha256", side_effect=fake_sha256):
+            name_a = _safe_result_filename("weird!id")
+            name_b = _safe_result_filename("weird?id")
+
+        # Both ids sanitize to the same cleaned stem ("!" and "?" both become "_").
+        assert name_a != name_b, "two different ids must never share one filename"
+        digest_a = Path(name_a).stem.rsplit("_", 1)[-1]
+        digest_b = Path(name_b).stem.rsplit("_", 1)[-1]
+        assert len(digest_a) == 64 and len(digest_b) == 64
+        int(digest_a, 16)
+        int(digest_b, 16)
+
 # ── _build_persisted_message ──────────────────────────────────────────
 
 class TestBuildPersistedMessage:

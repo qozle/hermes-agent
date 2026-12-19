@@ -261,13 +261,21 @@ def _resolve_storage_dir(env) -> str:
 
 
 def _safe_result_filename(tool_use_id: str) -> str:
-    """Return a single safe filename for a tool result id."""
+    """Return a single safe filename for a tool result id.
+
+    The digest is the full (64-hex) SHA-256, not a truncated prefix: ``_write_to_spillover``
+    writes this name with an unconditional ``path.write_bytes`` (overwrite), so a short digest
+    that two DIFFERENT ids happened to share — after sanitising reduced both to the same
+    cleaned stem, or both ran long — would let the later id's result silently replace the
+    file the earlier id's result pointer still names. The full digest makes that collision
+    practically unreachable while an unchanged, in-bounds id still passes through untouched.
+    """
     raw_id = str(tool_use_id or "tool_result")
     safe_stem = _UNSAFE_RESULT_FILENAME_CHARS.sub("_", raw_id).strip("._-")
     changed = safe_stem != raw_id
     safe_stem = safe_stem or "tool_result"
     if changed or len(safe_stem) > _MAX_RESULT_FILENAME_STEM:
-        digest = hashlib.sha256(raw_id.encode("utf-8")).hexdigest()[:12]
+        digest = hashlib.sha256(raw_id.encode("utf-8")).hexdigest()
         safe_stem = safe_stem[:_MAX_RESULT_FILENAME_STEM].rstrip("._-") or "tool_result"
         safe_stem = f"{safe_stem}_{digest}"
     return f"{safe_stem}.txt"

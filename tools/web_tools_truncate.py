@@ -66,7 +66,7 @@ def _store_full_text(url: str, content: str) -> Optional[str]:
         from tools.web_result_cache import _host_slug
         cache_dir = get_hermes_dir("cache/web", "web_cache")
         cache_dir.mkdir(parents=True, exist_ok=True)
-        path = cache_dir / f"{_host_slug(url)}-{hashlib.sha256(url.encode('utf-8')).hexdigest()[:10]}.md"
+        path = cache_dir / f"{_host_slug(url)}-{hashlib.sha256(url.encode('utf-8')).hexdigest()}.md"
         if len(content) > MAX_STORED_TEXT_CHARS:
             content = content[:MAX_STORED_TEXT_CHARS] + (
                 f"\n\n[... stored copy truncated at {MAX_STORED_TEXT_CHARS:,} chars "
@@ -75,7 +75,11 @@ def _store_full_text(url: str, content: str) -> Optional[str]:
         from tools.spill_safety import write_text_exclusive
         # Deterministic name in a well-known dir: refuse symlinks (lstat-unlink + exclusive create);
         # same-URL re-extraction legitimately overwrites. Not private: cache/web is bind-mounted
-        # into remote backends' container UID.
+        # into remote backends' container UID. Full digest, not truncated: this name is the ONLY
+        # record of which URL a stored file belongs to (no sidecar index, unlike web_result_cache),
+        # and overwrite=True means a truncated digest colliding between two DIFFERENT URLs would
+        # silently replace one page's stored copy with the other's — a later read_file on the
+        # footer path from the first extraction would then return the second URL's content.
         write_text_exclusive(path, content, private=False, overwrite=True)
         return str(path)
     except Exception as exc:
