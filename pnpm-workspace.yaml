@@ -55,6 +55,23 @@ overrides:
   yaml: 2.9.1
   vitest: 4.1.12
   '@vitest/mocker': 4.1.12
+  # Security fixes (hourly scan), fix versions or later. cross-spawn/react-router/vite/ws
+  # have one resolved line each (safe minor/patch bump). semver is scoped to the ^6 line:
+  # the root's own direct dependency (package.json "semver": "7.7.4") and other 7.x/5.x
+  # consumers are unaffected and must not be forced down to a 6.x resolution. minimatch is
+  # scoped to the ^9/^10 lines: many tools (glob 10.x/13.x, @electron/asar 4.x, eslint,
+  # typescript-eslint, electron-builder, ...) each declare their own direct or nested
+  # dependency on minimatch at those ranges, and all of them resolve a vulnerable version
+  # (GHSA-g3hv-75wg-m249, GHSA-c859-jr93-m5j4: affected >=7.4.0 <11.0.8). minimatch@3.x
+  # (glob@7) and @5.x (filelist) predate 7.4.0 and are not in the affected range, so they
+  # are left on their own resolution rather than forced through an unnecessary major bump.
+  cross-spawn: 7.1.1
+  react-router: 8.5.1
+  semver@^6: 6.3.2
+  vite: 8.3.7
+  ws: 8.23.0
+  minimatch@^9: 11.0.8
+  minimatch@^10: 11.0.8
 
 allowBuilds:
   unicode-animations: false
