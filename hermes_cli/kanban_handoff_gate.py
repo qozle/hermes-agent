@@ -48,12 +48,13 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Optional
@@ -294,9 +295,75 @@ def _tail_of(text: str, limit: int = 500) -> str:
     return flat[-limit:]
 
 
+_ISOLATE_DISPATCH_CODE = """import runpy, sys
+sys.meta_path[:] = [
+    f for f in sys.meta_path
+    if not str(getattr(f, "__module__", "")).startswith("__editable_")
+]
+args = sys.argv[1:]
+if args and args[0] == "-m":
+    sys.argv = args[1:]
+    runpy.run_module(args[1], run_name="__main__", alter_sys=True)
+elif args and args[0] == "-c":
+    sys.argv = ["-c"] + args[2:]
+    exec(args[1], {"__name__": "__main__"})
+elif args:
+    sys.argv = args
+    runpy.run_path(args[0], run_name="__main__")
+"""
+
+_ISOLATE_WRAPPER = """#!/bin/sh
+# Card t_2132b5f5: strip any setuptools PEP-660 editable-install meta-path
+# finder (identified by its defining module's fixed `pip install -e .` name
+# __editable___<pkg>_<version>_finder) before dispatching to whatever the
+# caller actually asked for -- see _isolated_python_exe. Done via a -c
+# prelude (not PYTHONPATH/sitecustomize) so it runs regardless of what
+# site.py already did, survives a hermetic `env -i` re-exec downstream
+# (hermes-agent's own scripts/run_tests.sh), and is transparent to every
+# argv shape a repo's build_cmd uses (-m MODULE, -c CODE, or a plain
+# script path), each forwarded through unchanged.
+exec "{python_exe}" -c '{dispatch_code}' "$@"
+"""
+
+
+def _isolated_python_exe(python_exe: str, scratch: Path) -> str:
+    """Wrap ``python_exe`` so every test-file subprocess run with it imports
+    a covered repo's OWN top-level packages (``hermes_cli``, ``tools``, ...)
+    only from the worktree it is actually running in -- never from wherever
+    ``python_exe``'s own installation has them editable-installed.
+
+    Card t_2132b5f5 round 3 finding 2: the gate's own interpreter (whatever
+    ``run_gate`` is called with, normally the live installation's venv) is
+    itself an editable install of hermes-agent's packages. A test file at
+    BASE that imports a brand-new submodule (one the PR adds) should fail to
+    import there -- but setuptools' PEP 660 editable finder ignores the
+    parent package's real ``__path__`` (the base worktree) on a miss and
+    retries its own fixed install-time mapping, finding the submodule at
+    wherever that install points instead, in production the live
+    installation, which can carry local commits ahead of dev. The import
+    then succeeds and the test runs normally instead of hitting the
+    file-level collection error check1 already treats as proof-of-base-
+    failure -- most such tests exercise stable behaviour of the real module
+    and simply pass, which check1 reads as "passed at base" (offending) on
+    EVERY one of them: a false refusal of an otherwise-good PR, not a false
+    pass. Measured reproduction and fix proof: this card's hand-off.
+    """
+    isolate_dir = scratch / "isolate"
+    isolate_dir.mkdir(parents=True, exist_ok=True)
+    wrapper = isolate_dir / "python_wrapper.sh"
+    wrapper.write_text(_ISOLATE_WRAPPER.format(python_exe=python_exe, dispatch_code=_ISOLATE_DISPATCH_CODE))
+    mode = wrapper.stat().st_mode
+    wrapper.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return str(wrapper)
+
+
 def _run_test_file(cfg: RepoGateConfig, ctx: GateRunContext, relpath: str, junit_dir: Path) -> _FileRun:
     junit_path = junit_dir / (relpath.replace("/", "__") + ".junit.xml")
     junit_path.parent.mkdir(parents=True, exist_ok=True)
+    # Every test-file subprocess goes through this one choke point, whatever
+    # repo config it belongs to and whichever check called it -- wrap once
+    # here rather than in each of check1/check2/the lazy head probe.
+    ctx = replace(ctx, python_exe=_isolated_python_exe(ctx.python_exe, ctx.scratch))
     argv = cfg.build_cmd(ctx, relpath, junit_path)
     cwd = ctx.worktree / cfg.cwd_subdir
     from tools.environments.local import hermes_subprocess_env

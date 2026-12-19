@@ -754,9 +754,18 @@ def _handle_complete(args: dict, **kw) -> str:
     # call outside any held board connection. Finding 3 (card t_207a13df): a
     # split continuation of such a card is itself an ordinary worker-created
     # card, so the check walks its one-parent chain -- see
-    # _completing_task_is_review_loop_work.
+    # _completing_task_is_review_loop_work. Round-3 finding 1 (card
+    # t_2132b5f5): the security reviewer's OWN kanban_complete -- approving
+    # a review card whose only parent is its Round-1 fixes card, so the
+    # walk above reads True -- must still be skipped: that run is claimed
+    # from the review lane (current_run_claimed_from_review), not a
+    # builder's hand-off, and the PR is already merged by the time it
+    # fires, so run_gate's "not open" refusal would wrongly block the
+    # approval from ever completing. Same check _handle_request_review
+    # already uses for the code-review -> security-review hand-off below.
     with _board(args.get("board")) as (kb, conn):
-        gate_applies = _completing_task_is_review_loop_work(kb, conn, tid)
+        gate_applies = (_completing_task_is_review_loop_work(kb, conn, tid)
+                        and not kb.current_run_claimed_from_review(conn, tid))
     if gate_applies:
         metadata = _apply_handoff_gate((summary or result or "").strip(), metadata)
     with _board(args.get("board")) as (kb, conn):

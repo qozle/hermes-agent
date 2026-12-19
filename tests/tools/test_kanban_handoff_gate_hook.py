@@ -324,6 +324,53 @@ def test_complete_skips_the_gate_for_an_ordinary_card_with_an_ordinary_parent(mo
     assert calls == []
 
 
+# ---------------------------------------------------------------------------
+# Round 3 finding 1 (card t_2132b5f5): the security reviewer's OWN
+# kanban_complete (approving a review card whose only parent is its Round-1
+# fixes card) must not run the gate either -- that run is claimed from the
+# review lane, and the PR is already merged by the time it fires, so
+# run_gate would refuse it as "not open" and the approval could never
+# complete.
+
+def test_complete_skips_the_gate_when_claimed_from_the_review_lane(monkeypatch, tmp_path):
+    """The reviewer's approval -- current run claimed from review, on a
+    card whose SOLE parent is its own Round-1 fixes card (so the review-loop
+    walk reads True) -- must still skip the gate: that run did not touch the
+    PR, it is closing it out."""
+    _init_board(tmp_path, monkeypatch, profile="sec-review")
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    monkeypatch.setattr(kb, "_review_fix_cards_config", lambda: (True, 10, "sonnet-x"))
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="builder card", assignee="sonnet-x")
+        c = kb.claim_task(conn, tid)
+        assert kb.request_review(conn, tid, summary="built PR #1", reviewer="opus55-max",
+                                  expected_run_id=c.current_run_id)
+        r = kb.claim_review_task(conn, tid)
+        ok, fix = kb.request_changes(conn, tid, reason="fix x", expected_run_id=r.current_run_id)
+        assert ok, fix
+        assert kb.claim_task(conn, fix) is not None
+        assert kb.complete_task(conn, fix, summary="fixed")
+        kb.recompute_ready(conn)
+        r2 = kb.claim_review_task(conn, tid)
+        assert r2 is not None
+        run_id = r2.current_run_id
+        # The shape this card exists to gate on: tid's sole parent is now
+        # the fix card (created_by="review-loop"), so the chain walk alone
+        # would read True.
+        assert kanban_tools._completing_task_is_review_loop_work(kb, conn, tid) is True
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+
+    from tools.registry import registry
+    calls = _gate_spy(monkeypatch)
+    out = json.loads(registry.dispatch(
+        "kanban_complete", {"summary": "Security review approved; squash-merged PR #1"}))
+    assert "error" not in out, out
+    assert calls == [], "the reviewer's approval ran the builder gate"
+
+
 def test_completing_task_is_review_loop_work_unit(monkeypatch, tmp_path):
     """Direct unit coverage of the walk itself (card t_207a13df finding 3),
     independent of the registry wiring above: the review-loop card itself
@@ -364,3 +411,24 @@ def test_completing_task_is_review_loop_work_unit(monkeypatch, tmp_path):
         forked = kb.create_task(conn, title="forked", assignee="sonnet-x",
                                  parents=[parent_a, parent_b])
         assert kanban_tools._completing_task_is_review_loop_work(kb, conn, forked) is False
+
+        # Round 3 finding 3 (card t_2132b5f5): kb.parent_ids returns parents
+        # ORDER BY parent_id (random hex, not creation order), so which of
+        # parent_a/parent_b comes back first above is luck-of-the-id, not
+        # something this test controls -- a mutant that takes parents[0]
+        # instead of refusing len(parents) != 1 only gets caught when the
+        # review-loop parent happens to sort first, and the real run that
+        # exposed this read the ordinary one first and missed it. Pin BOTH
+        # orders directly so the mutant is caught regardless of id luck.
+        real_parent_ids = kb.parent_ids
+
+        def _fixed_order(order):
+            def _parent_ids(conn, task_id):
+                return order if task_id == forked else real_parent_ids(conn, task_id)
+            return _parent_ids
+
+        monkeypatch.setattr(kb, "parent_ids", _fixed_order([parent_a, parent_b]))
+        assert kanban_tools._completing_task_is_review_loop_work(kb, conn, forked) is False
+        monkeypatch.setattr(kb, "parent_ids", _fixed_order([parent_b, parent_a]))
+        assert kanban_tools._completing_task_is_review_loop_work(kb, conn, forked) is False
+        monkeypatch.setattr(kb, "parent_ids", real_parent_ids)

@@ -747,3 +747,107 @@ def test_check1_and_check2_real_mf_hermes_setup_config_end_to_end(tmp_path, scra
     r2 = gate._check2(cfg, repo, scratch, sys.executable, head, test_files)
     assert r2.ok is True, r2.detail
     assert r2.passed == 2
+
+
+# --------------------------------------------------------------------------
+# Round 3 finding 2 (card t_2132b5f5): check1's base run must not import a
+# covered repo's OWN top-level package from wherever `python_exe`'s
+# installation has it editable-installed -- only from the base worktree.
+
+def _write_leaking_interpreter(tmp_path: Path) -> str:
+    """A ``python_exe`` that, unwrapped, can import ``fakepkg.newmod`` from
+    an ``another_tree`` directory that has NOTHING to do with any worktree
+    this gate ever checks out -- a self-contained stand-in for a real
+    ``pip install -e .`` editable install, built the same shape setuptools
+    actually uses (a meta-path finder class whose OWN defining module is
+    named ``__editable___<pkg>_<version>_finder``, installed via a
+    ``sitecustomize.py`` found through ``PYTHONPATH``) so it exercises the
+    exact signature ``_isolated_python_exe`` strips, not an invented one."""
+    another_tree = tmp_path / "another_tree" / "fakepkg"
+    another_tree.mkdir(parents=True)
+    (another_tree / "__init__.py").write_text("")
+    (another_tree / "newmod.py").write_text("VALUE = 'leaked from another tree'\n")
+
+    fixture_dir = tmp_path / "fixture_site"
+    fixture_dir.mkdir()
+    (fixture_dir / "__editable___fakepkg_0_0_0_finder.py").write_text(
+        "import sys\n"
+        "from importlib.util import spec_from_file_location\n"
+        "from pathlib import Path\n\n"
+        f"MAPPING = {{'fakepkg': {str(another_tree)!r}}}\n\n"
+        "class _FakeEditableFinder:\n"
+        "    @classmethod\n"
+        "    def find_spec(cls, fullname, path=None, target=None):\n"
+        "        parent, _, child = fullname.rpartition('.')\n"
+        "        if fullname in MAPPING:\n"
+        "            return spec_from_file_location(fullname, Path(MAPPING[fullname]) / '__init__.py')\n"
+        "        if parent and parent in MAPPING:\n"
+        "            candidate = Path(MAPPING[parent]) / (child + '.py')\n"
+        "            if candidate.exists():\n"
+        "                return spec_from_file_location(fullname, candidate)\n"
+        "        return None\n\n"
+        "def install():\n"
+        "    if not any(f is _FakeEditableFinder for f in sys.meta_path):\n"
+        "        sys.meta_path.append(_FakeEditableFinder)\n"
+    )
+    (fixture_dir / "sitecustomize.py").write_text(
+        "import __editable___fakepkg_0_0_0_finder\n"
+        "__editable___fakepkg_0_0_0_finder.install()\n"
+    )
+
+    wrapper = tmp_path / "leaking_python.sh"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        f'export PYTHONPATH="{fixture_dir}${{PYTHONPATH:+:$PYTHONPATH}}"\n'
+        f'exec "{sys.executable}" "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    return str(wrapper)
+
+
+def test_leaking_interpreter_fixture_actually_leaks_without_isolation(tmp_path):
+    """Sanity check on the fixture itself: unwrapped, it really does import
+    a module that exists only in ``another_tree`` -- proving the scenario
+    below is real, not vacuous."""
+    leaking = _write_leaking_interpreter(tmp_path)
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    result = subprocess.run(
+        [leaking, "-c", "import fakepkg.newmod as m; print(m.VALUE)"],
+        cwd=worktree, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert "leaked from another tree" in result.stdout
+
+
+def test_check1_base_run_does_not_leak_a_module_from_elsewhere_on_the_interpreter(tmp_path, scratch):
+    """The real bug (card t_2132b5f5 round 3 finding 2): a new test file
+    that imports a module genuinely missing from the BASE worktree must be
+    read as failing at base (ImportError -> file-level collection error,
+    already proof per scenario E) even when `python_exe` happens to have
+    that exact package editable-installed somewhere else entirely. Without
+    the isolation fix this reads ok=False ("passed at base") -- a false
+    refusal of a perfectly good PR, not a false pass."""
+    leaking = _write_leaking_interpreter(tmp_path)
+    cfg = RepoGateConfig(
+        repo="fixture/leak", language="python", is_test_file=_is_py_test,
+        build_cmd=lambda ctx, relpath, junit_path: [
+            ctx.python_exe, "-m", "pytest", "-p", "no:cacheprovider", relpath,
+            f"--junitxml={junit_path}"],
+        extract_new_test_names=_py_new_test_names,
+    )
+    repo = _init_repo(tmp_path)
+    _write(repo, "fakepkg/__init__.py", "")
+    _write(repo, "tests/test_probe.py", "def test_placeholder():\n    assert True\n")
+    base = _commit(repo, "base")  # fakepkg/newmod.py does not exist here
+    _write(repo, "tests/test_probe.py",
+           "from fakepkg.newmod import VALUE\n\n"
+           "def test_placeholder():\n    assert True\n\n"
+           "def test_new_thing():\n    assert VALUE\n")
+    head = _commit(repo, "add a test importing a module new to this PR")
+
+    diff = gate._diff_name_status(repo, base, head)
+    test_files = sorted({p for s, p in diff if s != "D" and cfg.is_test_file(p)})
+    result = gate._check1(cfg, repo, scratch, leaking, base, head, test_files)
+
+    assert result.ok is True, result.detail
+    assert result.mode == "tests"
