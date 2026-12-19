@@ -19,6 +19,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -453,3 +454,44 @@ class TestBoardMetadataMalformed:
         assert meta["slug"] == slug
         assert meta["archived"] is False
         assert "\xff" not in meta["name"]
+
+    def test_deeply_nested_json_returns_synthesized_default_entry(self, fresh_home):
+        """A ``board.json`` nested deep enough blows the interpreter's recursion limit while
+        ``json.loads`` walks it, raising ``RecursionError`` — a ``RuntimeError`` subclass, NOT a
+        ``ValueError`` one, so ``except (OSError, ValueError)`` does not catch it. Pre-fix this
+        escaped ``read_board_metadata`` as a bare traceback instead of yielding the synthesized
+        default entry, breaking every caller the docstring promises a cover for (the board list,
+        the archived check, ``default_workdir``, ...).
+
+        Built with string repetition, never Python-level recursion, so a broken guard fails this
+        test instead of wedging the whole suite.
+
+        The C JSON decoder checks the real C stack, not ``sys.getrecursionlimit()`` — a
+        100,000-deep array parses cleanly on a host with a large/unlimited stack rlimit (e.g.
+        ``ulimit -s unlimited``), which would make this test pass on broken code there. Pin the
+        stack the overflow depends on: run the read in a thread given an explicit 4 MB stack
+        (smaller than any default rlimit), independent of the process's own stack size.
+        """
+        slug = "deepnest"
+        path = kb.board_metadata_path(slug)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("[" * 100_000 + "]" * 100_000, encoding="utf-8")
+
+        result = {}
+
+        def _read():
+            result["meta"] = kb.read_board_metadata(slug)
+
+        old_stack_size = threading.stack_size(4 * 1024 * 1024)
+        try:
+            t = threading.Thread(target=_read)
+            t.start()
+            t.join()
+        finally:
+            threading.stack_size(old_stack_size)
+
+        meta = result["meta"]
+        assert meta["slug"] == slug
+        assert meta["archived"] is False
+        assert meta["db_path"]
+        assert meta["name"]  # the synthesized title-cased slug, not whatever the file held

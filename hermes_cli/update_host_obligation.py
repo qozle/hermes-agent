@@ -85,7 +85,9 @@ def read_host_obligation() -> Optional[dict]:
 def _read_record(path: Path) -> Optional[dict]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeDecodeError, ValueError):
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        # RecursionError (deeply nested JSON) is the same "absent/corrupt" case the
+        # docstring above already promises None for — never raise out of a record read.
         return None
     if not isinstance(payload, dict) or payload.get("version") != _RECORD_VERSION:
         return None

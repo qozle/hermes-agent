@@ -691,7 +691,12 @@ def _refuse_dead_board_resurrection(path: Path, board: Optional[str]) -> None:
             import json
             try:
                 raw = json.loads(tombstone.read_text(encoding="utf-8-sig"))
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):
+                # Same fall-through as kanban_db_boards.read_board_metadata (which this
+                # comment is the thing IT points back at): a malformed or pathologically
+                # deep-nested board.json must not turn "is this board archived" into a
+                # traceback. RecursionError is a RuntimeError subclass, not a ValueError
+                # one, so it needs naming here on its own.
                 return
             if isinstance(raw, dict) and raw.get("archived"):
                 raise ValueError(

@@ -11,6 +11,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -155,6 +156,47 @@ def test_strip_helper_drops_device_code_blocks_and_reports(tmp_path):
     assert "xai-oauth" not in store["credential_pool"]
     assert [e["id"] for e in store["credential_pool"]["anthropic"]] == ["key"]
     assert "openai-codex" not in store["providers"] and "nous" in store["providers"]
+
+
+def test_strip_helper_never_raises_on_malformed_auth_json(tmp_path):
+    """``strip_cloned_single_use_oauth_grants``'s docstring says ``Never raises: a clone must
+    not fail because hygiene could not run``, and its caller (``profile create --clone-all``,
+    ``hermes_cli/profiles.py``) calls it with no guard of its own. Pre-fix the guard was
+    ``except (OSError, json.JSONDecodeError)``, which does not cover invalid-UTF-8 bytes
+    (``UnicodeDecodeError``, raised by ``read_text()`` before ``json.loads()`` ever runs) or a
+    pathologically deep-nested ``auth.json`` (``RecursionError``, a ``RuntimeError`` subclass,
+    not a ``ValueError`` one) — either would raise out of a clone and the docstring's promise.
+    """
+    from hermes_cli.auth import strip_cloned_single_use_oauth_grants
+
+    badutf8 = tmp_path / "badutf8"
+    badutf8.mkdir()
+    (badutf8 / "auth.json").write_bytes(b'{"a": "\xff"}')
+    summary = strip_cloned_single_use_oauth_grants(badutf8)
+    assert summary == {"pool": [], "providers": [], "files": []}
+
+    deepnest = tmp_path / "deepnest"
+    deepnest.mkdir()
+    (deepnest / "auth.json").write_text("[" * 100_000 + "]" * 100_000, encoding="utf-8")
+
+    # The C JSON decoder checks the real C stack, not sys.getrecursionlimit() — a 100,000-deep
+    # array parses cleanly on a host with a large/unlimited stack rlimit, which would make this
+    # test pass on broken code there. Pin the stack the overflow depends on: run the read in a
+    # thread given an explicit 4 MB stack, independent of the process's own stack size.
+    result = {}
+
+    def _strip():
+        result["summary"] = strip_cloned_single_use_oauth_grants(deepnest)
+
+    old_stack_size = threading.stack_size(4 * 1024 * 1024)
+    try:
+        t = threading.Thread(target=_strip)
+        t.start()
+        t.join()
+    finally:
+        threading.stack_size(old_stack_size)
+
+    assert result["summary"] == {"pool": [], "providers": [], "files": []}
 
 
 def test_strip_helper_drops_cloned_nous_refresh_grant(tmp_path, fleet):
