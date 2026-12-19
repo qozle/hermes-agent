@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 import contextlib
 
 from hermes_cli.worktree_ops import release_lsp_clients
+from hermes_cli import kanban_remote_workspace as _krw
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
@@ -50,7 +51,7 @@ _ACTIVE_CHILDREN_SQL = (
     "LIMIT 1"
 )
 
-_WORKSPACE_ROW_SQL = "SELECT workspace_kind, workspace_path, branch_name FROM tasks WHERE id = ?"
+_WORKSPACE_ROW_SQL = "SELECT workspace_kind, workspace_path, branch_name, assignee FROM tasks WHERE id = ?"
 
 
 def _git(repo_root: Path, *args: str, timeout: int) -> subprocess.CompletedProcess:
@@ -421,6 +422,20 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
                 kind, task_id, path,
             )
             return
+        # ssh-backend profiles materialize/cleanup their workspace on the remote host named by
+        # their profile's terminal.ssh_* config (see hermes_cli/kanban_remote_workspace.py);
+        # sharing deferral (_defer_shared_workspace_cleanup) is pure DB + lexical-path logic and
+        # works unchanged for a remote path string.
+        ssh_config = _krw.ssh_backend_config_for_assignee(row["assignee"])
+        if ssh_config is not None:
+            if not _defer_shared_workspace_cleanup(conn, task_id, path):
+                if kind == "worktree":
+                    _krw.cleanup_remote_worktree(ssh_config, task_id, path, row["branch_name"])
+                else:
+                    _krw.cleanup_remote_scratch(ssh_config, path)
+            _cleanup_worker_tmux(conn, task_id)
+            _try_cleanup_parent_workspaces(conn, task_id)
+            return
         # Kill the (dead) tmux worker session BEFORE removing a worktree so a
         # lingering worker never has its cwd deleted from under it.
         if kind == "worktree":
@@ -554,6 +569,15 @@ def _try_cleanup_parent_workspaces(conn: sqlite3.Connection, task_id: str) -> No
             ):
                 continue
             ws_path = row["workspace_path"]
+            ssh_config = _krw.ssh_backend_config_for_assignee(row["assignee"])
+            if ssh_config is not None:
+                if _defer_shared_workspace_cleanup(conn, parent_id, ws_path):
+                    continue
+                if row["workspace_kind"] == "worktree":
+                    _krw.cleanup_remote_worktree(ssh_config, parent_id, ws_path, row["branch_name"])
+                else:
+                    _krw.cleanup_remote_scratch(ssh_config, ws_path)
+                continue
             if row["workspace_kind"] == "worktree":
                 if _defer_shared_worktree_cleanup(conn, parent_id, ws_path):
                     continue
@@ -816,7 +840,19 @@ def _resolve_worktree_workspace(
     ``task.workspace_path`` the anchor is the board's ``default_workdir`` so
     every worktree lands under a board-owned repo (``<repo>/.worktrees/<id>``)
     instead of the dispatcher's incidental CWD (whatever dir the gateway was
-    launched from); with no anchor configured we fail loudly rather than guess."""
+    launched from); with no anchor configured we fail loudly rather than guess.
+
+    When the task's assignee profile is ssh-backed (``terminal.backend: ssh``), the whole
+    resolution runs on that profile's remote host instead (clone-or-fetch at
+    ``kanban_remote_workspace.REMOTE_REPOS_ROOT/<owner>/<name>``, then a remote
+    ``git worktree add``) -- see ``hermes_cli/kanban_remote_workspace.py``.
+    """
+    ssh_config = _krw.ssh_backend_config_for_assignee(task.assignee)
+    if ssh_config is not None:
+        board_slug = board if board else _kb.get_current_board()
+        board_default = (_kb.read_board_metadata(board_slug).get("default_workdir") or "").strip() or None
+        target, branch = _krw.resolve_remote_worktree(ssh_config, task, board_default_workdir=board_default)
+        return Path(target), branch
     branch_name = (task.branch_name or "").strip() or f"wt/{task.id}"
     if not task.workspace_path:
         board_slug = board if board else _kb.get_current_board()
@@ -893,10 +929,22 @@ def resolve_workspace(task: Task, *, board: Optional[str] = None) -> Path:
     worktree; a repo-root ``workspace_path`` anchors ``<repo>/.worktrees/<id>``,
     a concrete path is created/reused, none -> the board's ``default_workdir``
     (raises if unset rather than guessing). Persist via ``set_workspace_path``.
+
+    When the task's assignee profile is ssh-backed (``terminal.backend: ssh``), every kind
+    resolves on that profile's remote host instead of this filesystem -- see
+    ``hermes_cli/kanban_remote_workspace.py``. Profiles without the ssh backend behave exactly
+    as before.
     """
     kind = task.workspace_kind or "scratch"
     if kind == "worktree":
         return _resolve_worktree_workspace(task, board=board)[0]
+    ssh_config = _krw.ssh_backend_config_for_assignee(task.assignee)
+    if ssh_config is not None:
+        if kind == "scratch":
+            return Path(_krw.resolve_remote_scratch(ssh_config, task.id, task.workspace_path))
+        if kind == "dir":
+            return Path(_krw.resolve_remote_dir(ssh_config, task.id, task.workspace_path))
+        raise ValueError(f"unknown workspace_kind: {kind}")
     if kind == "scratch" and not task.workspace_path:
         p = _kb.workspaces_root(board=board) / task.id
     elif kind == "scratch":
