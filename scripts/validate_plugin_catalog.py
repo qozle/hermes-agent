@@ -32,13 +32,19 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 try:
-    from ruamel.yaml import YAML, YAMLError
+    from ruamel.yaml import YAMLError
 except ImportError:  # pragma: no cover - dependency guidance only
     print(
         "ERROR: ruamel.yaml is required (pip install ruamel.yaml==0.18.17)",
         file=sys.stderr,
     )
     sys.exit(2)
+
+# Sibling, not a Hermes import: keeps this script's stdlib + ruamel-only, no-install contract
+# (see catalog_yaml_bounds.py's module docstring for why the byte/expansion caps live here
+# instead of being pulled in from hermes_yaml.py).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from catalog_yaml_bounds import load_bounded_catalog_yaml
 
 # \Z, not $: $ also matches just before a trailing newline, so a block scalar's
 # "abc123\n" would sneak past a $-anchored check while the workflow's fullmatch
@@ -293,10 +299,7 @@ def validate_removed(data: object) -> tuple[list[str], list[str]]:
 def validate_file(path: Path) -> tuple[list[str], list[str]]:
     """Validate one YAML file (dispatching on filename). Returns (errors, warnings)."""
     try:
-        reader = YAML(typ="safe")
-        reader.version = (1, 1)
-        with open(path, encoding="utf-8-sig") as fh:
-            data = reader.load(fh)
+        data = load_bounded_catalog_yaml(path, encoding="utf-8-sig", yaml_version=(1, 1))
     except OSError as exc:
         return [f"cannot read file: {exc}"], []
     except YAMLError as exc:

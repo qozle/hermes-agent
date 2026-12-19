@@ -330,3 +330,66 @@ def test_directory_mode_all_valid_exits_zero(tmp_path):
     )
     result = run_validator(str(tmp_path))
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+# ── F2170: byte cap + merge/alias-expansion cap (no Hermes import) ─────
+#
+# The script parses catalog YAML with raw ``ruamel.yaml.YAML(typ="safe").load`` and
+# deliberately imports no Hermes module, so it never got ``hermes_yaml.safe_load``'s byte cap
+# or merge/alias-expansion cap. These tests pin the fix: both caps live in the sibling
+# ``scripts/catalog_yaml_bounds.py`` (copied from ``hermes_yaml.py``'s
+# ``MAX_YAML_DOCUMENT_BYTES`` / ``MAX_YAML_MERGE_EXPANSIONS``, not imported from it).
+
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+from catalog_yaml_bounds import MAX_CATALOG_YAML_BYTES
+
+
+def run_validator_with_timeout(*args: str, timeout: float = 5.0) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *args],
+            capture_output=True, text=True, check=False, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail(
+            f"did not return within {timeout}s -- a cap appears to be missing (this is the "
+            "mutant-red case: a refusal must be fast, never a hang)"
+        )
+        raise  # pragma: no cover - pytest.fail never returns; unreachable
+
+
+def test_oversized_entry_is_refused_by_name_with_nonzero_exit(tmp_path):
+    """An otherwise-valid entry padded past the byte cap is refused, named, and non-zero --
+    not silently accepted because the rest of the document is well-formed."""
+    entry = {**VALID_ENTRY, "description": "a" * (MAX_CATALOG_YAML_BYTES + 1)}
+    path = write_entry(tmp_path, entry, filename="oversized.yaml")
+    result = run_validator_with_timeout(str(path))
+    combined = result.stdout + result.stderr
+    assert result.returncode == 1, combined
+    assert "oversized.yaml" in combined, combined
+    assert str(MAX_CATALOG_YAML_BYTES) in combined, combined
+
+
+def test_merge_key_bomb_entry_is_refused_not_expanded(tmp_path):
+    """A merge-key document that doubles in materialized size every level is refused with the
+    cap named, in well under a second, regardless of how many levels it declares -- never
+    expanded exponentially. Unbounded, this exact shape hangs well past any CI timeout (proven
+    at the base commit by hand: 15s+ and still running); the hard timeout above turns that hang
+    into a clean failure instead of wedging the test run."""
+    lines = ["base: &a0 {x: 1}"]
+    for i in range(1, 25):
+        lines.append(f"l{i}: &a{i} {{<<: [*a{i - 1}, *a{i - 1}]}}")
+    path = tmp_path / "bomb.yaml"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    result = run_validator_with_timeout(str(path))
+    combined = result.stdout + result.stderr
+    assert result.returncode == 1, combined
+    assert "merge-key" in combined and "20000" in combined, combined
+
+
+def test_real_catalog_entry_still_validates_under_the_new_bounds(tmp_path):
+    """The bounds must not touch what a valid entry must contain: an ordinary entry, well
+    under both caps, still validates exactly as before."""
+    path = write_entry(tmp_path, VALID_ENTRY)
+    result = run_validator_with_timeout(str(path))
+    assert result.returncode == 0, result.stdout + result.stderr
