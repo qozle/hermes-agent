@@ -198,6 +198,58 @@ def test_self_referencing_anchor_never_raises_recursionerror():
             pytest.fail(f"safe_load raised RecursionError (not a YAMLError) on {doc!r}")
 
 
+# --- Security: F2169 — a plain RecursionError escapes safe_load's own error type ----------
+#
+# The byte cap and the merge/alias expansion cap (above) are safe_load's whole defense, but
+# neither one catches ruamel's own parser/constructor raising a bare ``RecursionError`` on deep
+# nesting that has no repeated anchor/alias reference at all — the expansion-cap walk only
+# charges *reuse*, so a document that nests without ever reusing a node costs it nothing, and
+# both shapes below are well inside MAX_YAML_DOCUMENT_BYTES. A ``RecursionError`` is not a
+# ``YAMLError`` and escapes every ``except YAMLError`` call site in the tree, including a
+# downloaded update feed (see tests/hermes_cli/test_plugins_updates_yaml_safety.py).
+
+
+def _deeply_nested_flow_sequence(levels: int) -> str:
+    """``levels`` levels of plain flow-sequence nesting (``[[[...1...]]]``) — no anchors or
+    aliases anywhere, built in the test from a loop, not a fixture file. Ruamel's own composer
+    recurses once per level and blows the interpreter's recursion limit well under this tree's
+    measured threshold (~29,000 levels, ~60 KB) long before the byte cap could refuse it."""
+    return "x: " + "[" * levels + "1" + "]" * levels + "\n"
+
+
+def _deeply_nested_inline_merge_keys(levels: int) -> str:
+    """``levels`` levels of nested inline merge keys (``{<<: {<<: {...}}}``) — each level's
+    merge value is a fresh mapping, never a repeated anchor, so the expansion-cap walk never
+    engages. Ruamel's constructor-side ``flatten_mapping`` recurses once per level while
+    expanding the merge and blows the interpreter's recursion limit at a much shallower depth
+    (~1,000 levels, ~6 KB) than the flow-sequence shape above, independent of it."""
+    doc = "{a: 1}"
+    for _ in range(levels):
+        doc = "{<<: " + doc + "}"
+    return "x: " + doc + "\n"
+
+
+def test_deeply_nested_flow_sequence_is_refused_not_a_bare_recursionerror():
+    """F2169, shape 1: ~29,000 levels of plain nested flow sequences blow the interpreter's
+    recursion limit inside ruamel's composer before either existing cap is reached. Before the
+    fix this raised a bare ``RecursionError`` straight out of ``safe_load``."""
+    doc = _deeply_nested_flow_sequence(levels=29_000)
+    with pytest.raises(yaml.YamlSafetyError) as exc_info:
+        yaml.safe_load(doc, source="/fake/feed.yml")
+    assert "/fake/feed.yml" in str(exc_info.value)
+
+
+def test_deeply_nested_inline_merge_keys_is_refused_not_a_bare_recursionerror():
+    """F2169, shape 2: ~1,000 levels of nested inline merge keys (no repeated anchors, so the
+    merge/alias expansion cap never engages) recurse once per level inside ruamel's
+    ``flatten_mapping`` during construction and blow the interpreter's recursion limit the same
+    way, at a much shallower depth than the flow-sequence shape above."""
+    doc = _deeply_nested_inline_merge_keys(levels=1_000)
+    with pytest.raises(yaml.YamlSafetyError) as exc_info:
+        yaml.safe_load(doc, source="/fake/feed.yml")
+    assert "/fake/feed.yml" in str(exc_info.value)
+
+
 def test_normal_documents_of_realistic_size_still_parse_unchanged():
     """The cap must not refuse what the real system produces: a config.yaml-sized document (the
     largest one measured in this tree, ~27 KB) and ordinary merge-key use both parse exactly as

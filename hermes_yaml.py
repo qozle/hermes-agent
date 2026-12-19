@@ -219,11 +219,28 @@ def _check_expansion_cap(root: Any) -> None:
 def _load(document: str | bytes, *, pure: bool) -> Any:
     yaml = YAML(typ="safe", pure=pure)
     yaml.version = (1, 1)
-    root = yaml.compose(document)
-    _check_expansion_cap(root)
-    if root is None:
-        return None
-    return yaml.constructor.construct_document(root)
+    try:
+        root = yaml.compose(document)
+        _check_expansion_cap(root)
+        if root is None:
+            return None
+        return yaml.constructor.construct_document(root)
+    except RecursionError:
+        # Deep nesting (~29,000 levels of plain flow sequences, ~1,000 levels of nested
+        # inline merge keys) blows the interpreter's recursion limit inside ruamel's own
+        # composer/constructor before either cap above is reached — both numbers are well
+        # inside MAX_YAML_DOCUMENT_BYTES, and neither nests an anchor/alias, so
+        # _check_expansion_cap's walk (which only charges *repeated* references) never
+        # sees them. This runs for both the C and the pure path (``_load`` is called with
+        # each ``pure`` value), so every caller of ``safe_load`` sees this module's own
+        # error type instead of a bare ``RecursionError`` escaping past every
+        # ``except YAMLError`` call site in the tree — including a downloaded update feed
+        # (``hermes_cli.plugins_updates.check_provenanced``), which must return a reason,
+        # never crash the update check.
+        raise YamlSafetyError(
+            "YAML document refused: exceeded the interpreter's recursion limit while "
+            "parsing (excessive nesting)"
+        ) from None
 
 
 def safe_load(stream: str | bytes | IO[str] | IO[bytes], *, source: str | None = None) -> Any:
