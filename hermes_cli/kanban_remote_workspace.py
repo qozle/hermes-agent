@@ -280,12 +280,28 @@ def _ensure_remote_repo(config: SshWorkspaceConfig, owner: str, name: str) -> st
     return repo_root
 
 
+def _remote_default_branch_ref(config: SshWorkspaceConfig, repo_root: str) -> str:
+    """The remote's default branch after the clone/fetch in :func:`_ensure_remote_repo`.
+
+    ``origin/HEAD`` tracks it: a plain ``fetch`` never repoints the symbolic ref itself, but it
+    does move the commit that ref *resolves to*, so it reflects the latest upstream state right
+    after a fetch even on a repo that was cloned long ago. Falls back to local ``HEAD`` exactly
+    as ``hermes_cli/worktree_ops.py``'s own base-ref resolution does when there is nothing to ask
+    (no remote, or ``origin/HEAD`` was never set).
+    """
+    result = _remote_git(config, repo_root, "rev-parse", "--verify", "--quiet", "origin/HEAD")
+    if result.returncode == 0 and (result.stdout or "").strip():
+        return "origin/HEAD"
+    return "HEAD"
+
+
 def _ensure_remote_worktree(config: SshWorkspaceConfig, repo_root: str, target: str, branch: str) -> None:
     exists = _remote_git(config, repo_root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
     if exists.returncode == 0:
         result = _remote_git(config, repo_root, "worktree", "add", target, branch)
     else:
-        result = _remote_git(config, repo_root, "worktree", "add", "-b", branch, target, "HEAD")
+        base_ref = _remote_default_branch_ref(config, repo_root)
+        result = _remote_git(config, repo_root, "worktree", "add", "-b", branch, target, base_ref)
     if result.returncode != 0:
         raise RemoteWorkspaceError(
             f"remote git worktree add failed for {target} on branch {branch} ({config.target}): "
@@ -346,7 +362,7 @@ def _remote_worktree_has_unpushed_commits(config: SshWorkspaceConfig, target: st
         return True
     if not (remotes.stdout or "").strip():
         return True  # never pushed anywhere -- nothing to compare against, preserve
-    unpushed = _remote_git(config, target, "log", "--oneline", "--not", "--remotes")
+    unpushed = _remote_git(config, target, "log", "--oneline", "HEAD", "--not", "--remotes")
     if unpushed.returncode != 0:
         return True
     return bool((unpushed.stdout or "").strip())

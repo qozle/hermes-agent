@@ -13,6 +13,7 @@ from hermes_state_runtime import RuntimeStoreError
 
 def build_kanban_policy(connection, params, config):
     from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_remote_workspace as krw
     from hermes_cli.profiles import resolve_profile_env
     from gateway.session_policy import build_policy
     authority, actor = connection.authority, connection.actor
@@ -49,12 +50,34 @@ def build_kanban_policy(connection, params, config):
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise RuntimeStoreError('invalid_kanban_claim') from exc
     cwd = task.workspace_path
-    params_policy = {'source': 'cli', 'cwd': cwd}
+    ssh_config = krw.ssh_backend_config_for_assignee(task.assignee)
+    if ssh_config is not None:
+        # The workspace is a path on the ASSIGNEE's remote host: this (dispatcher) process never
+        # has it locally, and session_policy.build_policy's cwd must be an existing LOCAL
+        # directory (every turn's policy_scope re-checks it via workspace_ready). Anchor the
+        # policy on the board's own local workspaces root instead -- already used for every
+        # local scratch workspace, always on this host -- and carry the real remote path through
+        # TERMINAL_CWD / the ssh file-tool anchor below.
+        policy_cwd_path = kb.workspaces_root(board=board).resolve()
+        policy_cwd_path.mkdir(parents=True, exist_ok=True)
+        policy_cwd = str(policy_cwd_path)
+    else:
+        policy_cwd = cwd
+    params_policy = {'source': 'cli', 'cwd': policy_cwd}
     for name, value in (('model', task.model_override), ('provider', task.provider_override), ('reasoning', task.reasoning_effort)):
         if value:
             params_policy[name] = value
     private = {}
     policy = build_policy(params_policy, config, private_secrets=private)
+    if ssh_config is not None:
+        # build_policy only writes TERMINAL_CWD from `cwd` for a backend that uses the host cwd
+        # (terminal_uses_host_cwd); ssh keeps whatever cwd the ASSIGNEE profile's own terminal
+        # config carries, which has nothing to do with this particular task. Point it at the
+        # task's real remote workspace so the ssh-aware terminal/file tools (_ssh_remote_anchor)
+        # land there instead of the profile's generic default.
+        terminal = json.loads(policy.terminal_json)
+        terminal['TERMINAL_CWD'] = cwd
+        policy = replace(policy, terminal_json=json.dumps(terminal))
     if policy.model is None:
         from gateway.run import _resolve_gateway_model
         policy = replace(policy, model=_resolve_gateway_model(policy.config()))

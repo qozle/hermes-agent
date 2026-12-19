@@ -54,6 +54,59 @@ def test_claim_freezes_task_policy_and_rejects_forgery(tmp_path, monkeypatch):
         build_policy({'source': 'kanban', 'cwd': str(workspace)}, config)
 
 
+def test_build_kanban_policy_ssh_backend_gets_local_cwd_and_remote_terminal_anchor(tmp_path, monkeypatch):
+    """An ssh-backed assignee's workspace is a path on the REMOTE host. build_kanban_policy must
+    not pass that path as the session's local ``cwd`` (session_policy.build_policy and every
+    turn's policy_scope require an existing LOCAL directory) -- it must instead give the policy
+    a local cwd that exists, while the terminal/file-tool anchor (_ssh_remote_anchor) still
+    resolves to the real remote workspace once the turn actually runs."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
+    from gateway.session_contract import SessionActor
+    from gateway.session_kanban import build_kanban_policy
+    from gateway.session_policy import policy_scope
+    from tools.file_tools_paths import _ssh_remote_anchor
+
+    launch = tmp_path / 'fakehome' / '.hermes'
+    profile_home = launch / 'profiles' / 'sshworker'
+    profile_home.mkdir(parents=True)
+    (profile_home / 'config.yaml').write_text(
+        'terminal:\n  backend: ssh\n  ssh_host: remote-host.example\n  ssh_user: worker\n',
+        encoding='utf-8',
+    )
+    monkeypatch.setenv('HERMES_KANBAN_HOME', str(tmp_path))
+    monkeypatch.setenv('HERMES_HOME', str(profile_home))
+    monkeypatch.setenv('HOME', str(tmp_path / 'fakehome'))
+    monkeypatch.delenv('HERMES_KANBAN_DB', raising=False)
+    monkeypatch.delenv('HERMES_DELEGATED_CHILD', raising=False)
+
+    remote_path = '/data/work/scratch/t_remote_probe'
+    from contextlib import closing
+    kb.create_board('sshboard')  # explicit creation; connect() never creates a board (#43243)
+    with closing(connect(board='sshboard')) as conn:
+        task_id = kb.create_task(conn, title='ssh task', assignee='sshworker',
+            workspace_kind='scratch', workspace_path=remote_path)
+        kb.recompute_ready(conn)
+        task = kb.claim_task(conn, task_id)
+    actor = SessionActor('owner', str(profile_home), frozenset({'session:create'}), 'transport')
+    connection = SimpleNamespace(authority=SimpleNamespace(profile_id=str(profile_home)), actor=actor, native_owner=True)
+    params = dict(board='sshboard', task_id=task.id, run_id=task.current_run_id, claim_lock=task.claim_lock)
+    config = {'model': {'default': 'loop-model'}, 'platform_toolsets': {'cli': ['terminal', 'file']}}
+
+    policy, _secrets = build_kanban_policy(connection, params, config)
+
+    # (1) build_policy's structural cwd check -- an existing LOCAL directory, never the remote path.
+    assert Path(policy.cwd).is_dir()
+    assert policy.cwd != remote_path
+    context = json.loads(policy.kanban_json)
+    assert context['workspace'] == remote_path  # the worker's own env/chdir logic still sees it
+
+    # (2) entering the turn must not refuse on the (local, existing) cwd.
+    with policy_scope(policy):
+        # (3) the ssh-aware file-tool anchor resolves to the REAL remote workspace.
+        assert _ssh_remote_anchor(task.id) == remote_path
+
+
 @pytest.mark.parametrize('mode', ['complete', 'timeout', 'rate_limit', 'billing', 'crash'])
 def test_real_dispatcher_lifecycle(tmp_path, mode):
     import os

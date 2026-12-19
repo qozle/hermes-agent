@@ -65,6 +65,25 @@ def _argv_calls(runner: ScriptedRunner) -> list[tuple[str, ...]]:
     return [tuple(shlex.split(c)) for c in runner.calls]
 
 
+class RealGitRunner:
+    """A :func:`krw.set_ssh_runner` replacement that executes each command through a local
+    ``bash -c`` instead of a scripted fake -- for tests that must exercise git's own real
+    behaviour (no network/ssh involved: every path used in these tests is a local temp dir)."""
+
+    def __call__(self, config: krw.SshWorkspaceConfig, command: str, *, timeout: int):
+        return subprocess.run(
+            ["bash", "-c", command], capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=timeout, check=False,
+        )
+
+
+def _init_repo(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    _git("init", "-q", "-b", "main", cwd=str(path))
+    _git("config", "user.email", "test@example.com", cwd=str(path))
+    _git("config", "user.name", "Test", cwd=str(path))
+
+
 @pytest.fixture(autouse=True)
 def _reset_ssh_runner():
     """``_RUNNER`` is a module global -- never let one test's fake leak into the next."""
@@ -88,6 +107,15 @@ def _git(*args: str, cwd: str) -> None:
         encoding="utf-8", errors="replace", timeout=30, check=False,
     )
     assert result.returncode == 0, f"git {' '.join(args)} failed: {result.stderr}"
+
+
+def _git_out(args: list[str], *, cwd: str) -> str:
+    result = subprocess.run(
+        ["git", *args], cwd=cwd, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=30, check=False,
+    )
+    assert result.returncode == 0, f"git {' '.join(args)} failed: {result.stderr}"
+    return result.stdout.strip()
 
 
 # ---------------------------------------------------------------------------
@@ -347,6 +375,51 @@ def test_resolve_remote_worktree_reuses_existing_target_directory() -> None:
     assert not any("worktree" in c for c in calls)
 
 
+def test_new_worktree_branches_from_the_fetched_remote_not_the_clone_time_head(tmp_path: Path) -> None:
+    """A real repo: upstream moves between the first clone and a later card's worktree add.
+
+    ``_ensure_remote_repo`` always re-``fetch``es an already-cloned repo, but a plain fetch never
+    moves the managed clone's own local branch -- only its remote-tracking refs. A new worktree
+    branched off local ``HEAD`` would therefore start every later card from the commit the repo
+    had at clone time, however old. It must instead start from ``origin/HEAD`` (the remote
+    default branch), which a fetch *does* move.
+    """
+    upstream = tmp_path / "upstream"
+    _init_repo(upstream)
+    (upstream / "f.txt").write_text("one\n")
+    _git("add", ".", cwd=str(upstream))
+    _git("commit", "-q", "-m", "one", cwd=str(upstream))
+    one_sha = _git_out(["rev-parse", "HEAD"], cwd=str(upstream))
+
+    config = krw.SshWorkspaceConfig(host="h", user="u")
+    krw.set_ssh_runner(RealGitRunner())
+    # _ensure_remote_repo always clones from the GitHub URL; redirect it to the local upstream by
+    # cloning by hand first (same on-disk layout _ensure_remote_repo expects) and then relying on
+    # its "already cloned -> fetch" branch for every call after this one.
+    repo_root = tmp_path / "repos" / "acme" / "widgets"
+    repo_root.parent.mkdir(parents=True, exist_ok=True)
+    _git("clone", "-q", str(upstream), str(repo_root), cwd=str(tmp_path))
+    _git("config", "user.email", "test@example.com", cwd=str(repo_root))
+    _git("config", "user.name", "Test", cwd=str(repo_root))
+
+    # Upstream moves AFTER the clone -- exactly the scenario a long-lived managed clone hits on
+    # every card after the first.
+    (upstream / "f.txt").write_text("two\n")
+    _git("add", ".", cwd=str(upstream))
+    _git("commit", "-q", "-m", "two", cwd=str(upstream))
+    two_sha = _git_out(["rev-parse", "HEAD"], cwd=str(upstream))
+    assert one_sha != two_sha
+
+    target = repo_root / ".worktrees" / "t_new"
+    # Exercise exactly what _ensure_remote_repo does for an already-cloned repo (fetch), then the
+    # worktree-add logic under test, without reaching out to GitHub.
+    krw._remote_git(config, str(repo_root), "fetch", "--all", "--prune")
+    krw._ensure_remote_worktree(config, str(repo_root), str(target), "wt/t_new")
+
+    worktree_head = _git_out(["rev-parse", "HEAD"], cwd=str(target))
+    assert worktree_head == two_sha, "new worktree must start from the fetched upstream, not the stale clone-time HEAD"
+
+
 # ---------------------------------------------------------------------------
 # cleanup_remote_scratch
 # ---------------------------------------------------------------------------
@@ -474,11 +547,42 @@ def test_cleanup_remote_worktree_unpushed_commits_preserved() -> None:
         returncode=0, stdout="refs/remotes/origin/main\n",
     )
     runner.set(
-        "git", "-C", target, "log", "--oneline", "--not", "--remotes",
+        "git", "-C", target, "log", "--oneline", "HEAD", "--not", "--remotes",
         returncode=0, stdout="abc1234 local work not yet pushed\n",
     )
     krw.cleanup_remote_worktree(config, "t_x", target, None)
     assert "remove" not in " ".join(runner.calls)
+
+
+def test_remote_worktree_has_unpushed_commits_exercises_real_git(tmp_path: Path) -> None:
+    """Real temp repo, not a scripted fake: proves git's own behaviour for the exact command
+    the guard runs, rather than a fake that happens to agree with whatever argv the code sends.
+
+    ``git log --oneline --not --remotes`` (no positive revision) lists NOTHING, pushed or not --
+    the guard must pass ``HEAD`` explicitly, or an unpushed commit is invisible and gets deleted.
+    """
+    origin = tmp_path / "origin"
+    _init_repo(origin)
+    (origin / "f.txt").write_text("one\n")
+    _git("add", ".", cwd=str(origin))
+    _git("commit", "-q", "-m", "one", cwd=str(origin))
+
+    clone = tmp_path / "clone"
+    _git("clone", "-q", str(origin), str(clone), cwd=str(tmp_path))
+    _git("config", "user.email", "test@example.com", cwd=str(clone))
+    _git("config", "user.name", "Test", cwd=str(clone))
+
+    config = krw.SshWorkspaceConfig(host="h", user="u")
+    krw.set_ssh_runner(RealGitRunner())
+
+    # Clean and fully pushed: nothing unpushed.
+    assert krw._remote_worktree_has_unpushed_commits(config, str(clone)) is False
+
+    # One local commit never pushed anywhere.
+    (clone / "local.txt").write_text("local work\n")
+    _git("add", ".", cwd=str(clone))
+    _git("commit", "-q", "-m", "local unpushed", cwd=str(clone))
+    assert krw._remote_worktree_has_unpushed_commits(config, str(clone)) is True
 
 
 def test_cleanup_remote_worktree_clean_and_pushed_removes_and_deletes_auto_branch() -> None:
@@ -493,7 +597,7 @@ def test_cleanup_remote_worktree_clean_and_pushed_removes_and_deletes_auto_branc
         "git", "-C", target, "for-each-ref", "--format=%(refname)", "refs/remotes",
         returncode=0, stdout="refs/remotes/origin/main\n",
     )
-    runner.set("git", "-C", target, "log", "--oneline", "--not", "--remotes", returncode=0, stdout="")
+    runner.set("git", "-C", target, "log", "--oneline", "HEAD", "--not", "--remotes", returncode=0, stdout="")
     krw.cleanup_remote_worktree(config, "t_x", target, None)
     calls = _argv_calls(runner)
     assert ("git", "-C", repo_root, "worktree", "remove", target) in calls
@@ -512,7 +616,7 @@ def test_cleanup_remote_worktree_custom_branch_survives() -> None:
         "git", "-C", target, "for-each-ref", "--format=%(refname)", "refs/remotes",
         returncode=0, stdout="refs/remotes/origin/main\n",
     )
-    runner.set("git", "-C", target, "log", "--oneline", "--not", "--remotes", returncode=0, stdout="")
+    runner.set("git", "-C", target, "log", "--oneline", "HEAD", "--not", "--remotes", returncode=0, stdout="")
     krw.cleanup_remote_worktree(config, "t_x", target, "feature/custom")
     calls = _argv_calls(runner)
     assert ("git", "-C", repo_root, "worktree", "remove", target) in calls
@@ -621,7 +725,7 @@ def test_cleanup_workspace_ssh_worktree_calls_remote_cleanup_not_local(
         "git", "-C", target, "for-each-ref", "--format=%(refname)", "refs/remotes",
         returncode=0, stdout="refs/remotes/origin/main\n",
     )
-    runner.set("git", "-C", target, "log", "--oneline", "--not", "--remotes", returncode=0, stdout="")
+    runner.set("git", "-C", target, "log", "--oneline", "HEAD", "--not", "--remotes", returncode=0, stdout="")
     krw.set_ssh_runner(runner)
     local_remove_calls: list = []
     monkeypatch.setattr(kbw, "_cleanup_worktree_workspace", lambda *a, **k: local_remove_calls.append((a, k)))
