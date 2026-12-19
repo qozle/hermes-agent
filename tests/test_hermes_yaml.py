@@ -1,13 +1,39 @@
 """Contracts for Hermes' shared YAML reader and writer."""
 
 import io
+import subprocess
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
 import hermes_yaml as yaml
 from utils import fast_safe_load
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _run_isolated(code: str, *, timeout: float = 30.0) -> subprocess.CompletedProcess:
+    """Run *code* in a fresh interpreter (the same executable running this test, cwd at the
+    repo root so ``hermes_yaml``/``hermes_cli`` import normally) instead of in-process — so a
+    parser that still recurses in C, which raises no Python exception at all and kills the
+    process outright (see ``hermes_yaml.MAX_YAML_NESTING_DEPTH``'s comment: measured as SIGSEGV
+    on python 3.11.15 before this module's pre-parse depth cap existed), kills only the child
+    and shows up as an assertable ``returncode`` instead of taking down this whole test file's
+    process. That is the specific failure mode a plain in-process assertion cannot catch: it
+    cannot tell 'the fix refused the document' from 'the interpreter is about to crash mid-test'
+    — only a subprocess boundary can turn the crash itself into a result to assert on.
+    """
+    return subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
 
 
 @pytest.mark.parametrize("load", [yaml.safe_load, fast_safe_load])
@@ -248,6 +274,70 @@ def test_deeply_nested_inline_merge_keys_is_refused_not_a_bare_recursionerror():
     with pytest.raises(yaml.YamlSafetyError) as exc_info:
         yaml.safe_load(doc, source="/fake/feed.yml")
     assert "/fake/feed.yml" in str(exc_info.value)
+
+
+def test_deeply_nested_flow_sequence_cannot_crash_the_interpreter():
+    """F2169 shape 1, run in a subprocess rather than in-process: on python 3.11.15 with
+    ruamel's C composer active, the pre-fix code reached a bare SIGSEGV here (exit -11, no
+    Python exception at all — ``except RecursionError`` was never reached) instead of the
+    ``YamlSafetyError`` the in-process test above now also gets, because ``MAX_YAML_NESTING_DEPTH``
+    refuses the document before it ever reaches ``yaml.compose()``. A subprocess turns a
+    regression here into an assertable, non-fatal returncode instead of a crash that would take
+    down this whole test file's process (and silently skip every test after it)."""
+    code = (
+        "import hermes_yaml as yaml\n"
+        "doc = 'x: ' + '[' * 29_000 + '1' + ']' * 29_000 + chr(10)\n"
+        "try:\n"
+        "    yaml.safe_load(doc, source='/fake/feed.yml')\n"
+        "except yaml.YamlSafetyError as exc:\n"
+        "    assert '/fake/feed.yml' in str(exc)\n"
+        "    print('REFUSED')\n"
+        "else:\n"
+        "    raise SystemExit('safe_load did not refuse the document')\n"
+    )
+    result = _run_isolated(code)
+    assert result.returncode == 0, (
+        f"child exited {result.returncode} (negative means killed by signal "
+        f"{-result.returncode if result.returncode < 0 else 'n/a'}); "
+        f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+    assert "REFUSED" in result.stdout
+
+
+def test_deeply_nested_feed_through_parse_feed_yml_cannot_crash_the_interpreter():
+    """Same shape, through the real caller the fix names: a downloaded update feed
+    (``hermes_cli.plugins_updates.parse_feed_yml``, which wraps ``hermes_yaml.safe_load`` and
+    re-raises any ``YAMLError`` as ``ValueError``) must return a reason, never crash the update
+    check — exercised in a subprocess for the same reason as the test above: on python 3.11.15
+    this exact body exited -11 (SIGSEGV) through this exact caller before the fix."""
+    code = (
+        "from hermes_cli.plugins_updates import parse_feed_yml\n"
+        "doc = 'version: \\'1\\'\\nbomb: ' + '[' * 29_000 + '1' + ']' * 29_000 + chr(10)\n"
+        "try:\n"
+        "    parse_feed_yml(doc, source='https://example.invalid/feed.yml')\n"
+        "except ValueError as exc:\n"
+        "    assert 'invalid feed YAML' in str(exc)\n"
+        "    print('REFUSED')\n"
+        "else:\n"
+        "    raise SystemExit('parse_feed_yml did not refuse the document')\n"
+    )
+    result = _run_isolated(code)
+    assert result.returncode == 0, (
+        f"child exited {result.returncode}; stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+    assert "REFUSED" in result.stdout
+
+
+def test_nesting_depth_cap_boundary_refuses_one_level_past_itself():
+    """Pins ``MAX_YAML_NESTING_DEPTH`` as a behavioural contract, not an arbitrary magic number:
+    a document nested exactly to the cap still parses, and one level past it is refused by name
+    (``nesting depth``), distinguishing this cap's refusal from the byte cap or the expansion
+    cap in the same assertion."""
+    at_cap = _deeply_nested_flow_sequence(levels=yaml.MAX_YAML_NESTING_DEPTH)
+    yaml.safe_load(at_cap)  # must not raise
+    over_cap = _deeply_nested_flow_sequence(levels=yaml.MAX_YAML_NESTING_DEPTH + 1)
+    with pytest.raises(yaml.YamlSafetyError, match=r"nesting depth"):
+        yaml.safe_load(over_cap)
 
 
 def test_normal_documents_of_realistic_size_still_parse_unchanged():
