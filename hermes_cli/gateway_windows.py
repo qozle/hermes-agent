@@ -1186,7 +1186,11 @@ def _read_start_attestation(home: Path | None = None) -> object | None:
     """Parsed attestation payload (any JSON type), or ``None`` when absent/unreadable. Never raises."""
     try:
         return json.loads(_start_attestation_path(home).read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
+        # RecursionError (a RuntimeError subclass, not a ValueError one) is the same
+        # "unreadable" case as malformed JSON or invalid UTF-8: a pathologically
+        # deep-nested attestation file must not raise out of a function documented
+        # never to.
         return None
 
 

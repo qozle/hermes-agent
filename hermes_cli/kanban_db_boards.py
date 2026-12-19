@@ -60,12 +60,14 @@ def read_board_metadata(board: Optional[str] = None) -> dict:
                 # its directory — trust the filesystem.
                 raw["slug"] = slug
                 meta.update(raw)
-    except (OSError, ValueError):
-        # Permissions, I/O, malformed JSON (json.JSONDecodeError, a ValueError subclass), or
+    except (OSError, ValueError, RecursionError):
+        # Permissions, I/O, malformed JSON (json.JSONDecodeError, a ValueError subclass),
         # invalid-UTF-8 content (UnicodeDecodeError, also a ValueError subclass, raised by
-        # read_text() before json.loads() ever runs) are all the same case as a missing file:
-        # fall through to the synthesized default entry, matching the tombstone read in
-        # kanban_db_connect.py.
+        # read_text() before json.loads() ever runs), or a board.json nested deep enough to
+        # blow the interpreter's recursion limit while json.loads() walks it (RecursionError —
+        # a RuntimeError subclass, NOT a ValueError one, so it needs naming here on its own)
+        # are all the same case as a missing file: fall through to the synthesized default
+        # entry, matching the tombstone read in kanban_db_connect.py.
         pass
     meta["db_path"] = str(_kb.kanban_db_path(slug))
     return meta

@@ -938,7 +938,9 @@ def read_valid_backend_lock(lock_path: Path) -> dict | None:
         if len(data) > 65536:
             return None
         parsed = json.loads(data)
-    except (OSError, UnicodeDecodeError, ValueError):
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        # RecursionError: deeply nested JSON within the 65536-byte bound can still blow
+        # the interpreter's recursion limit — same "not a valid lock" case as the others.
         return None
     return parsed if _valid_lockfile_payload(parsed, ownership_id) else None
 

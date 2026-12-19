@@ -246,7 +246,13 @@ def strip_cloned_single_use_oauth_grants(profile_dir: Path) -> dict[str, Any]:
         return stripped
     try:
         store = json.loads(auth_path.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
+        # ValueError covers json.JSONDecodeError (malformed JSON) and UnicodeDecodeError
+        # (invalid UTF-8, raised by read_text() before json.loads() ever runs). RecursionError
+        # (a RuntimeError subclass, not a ValueError one) is a board.json/auth.json nested deep
+        # enough to blow the interpreter's recursion limit while json.loads() walks it — the
+        # same "never raises" promise this function makes, and its caller (profile create
+        # --clone-all) has no guard of its own.
         store = None
     if not isinstance(store, dict):
         return stripped
