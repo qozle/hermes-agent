@@ -250,6 +250,48 @@ async def test_legacy_row_assignee_with_newline_and_bidi_renders_one_line_head(t
         f"the assignee's embedded newline let 'second line' render as its own line: {lines}")
 
 
+HOSTILE_TASK_ID = f"t_hostile{RLO}evil\nsecond line"
+
+
+# --- Test new-7 (#F2186): a legacy/hand-edited row whose task_id carries a newline + bidi -----
+
+
+@pytest.mark.asyncio
+async def test_legacy_row_task_id_with_newline_and_bidi_renders_one_line_head(tmp_path, monkeypatch):
+    """``task_id`` rides the ping head raw, on the very line where ``title``/``assignee`` are
+    already scrubbed. Only a process already writing the board DB directly (never
+    ``create_task``, which always generates a plain hex id) can produce one, but it is the one
+    uneven field left on that line. Built directly on the row via a raw ``UPDATE``, the same way
+    test 4 builds a hostile assignee."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "board.db"))
+    runner, adapter, _source, key = setup_route()
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="plain title", assignee="worker", session_id=key)
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET id = ? WHERE id = ?", (HOSTILE_TASK_ID, tid))
+        kbn.add_notify_sub(conn, task_id=HOSTILE_TASK_ID, platform="telegram", chat_id="42")
+        kb.complete_task(conn, HOSTILE_TASK_ID, summary="plain handoff")
+    finally:
+        conn.close()
+
+    await _tick(runner)
+
+    assert len(adapter.wire) == 1
+    text = adapter.wire[0]
+    assert RLO not in text
+    assert not any(unicodedata.category(ch) == "Cf" for ch in text)
+    lines = text.splitlines()
+    head_lines = [ln for ln in lines if "Kanban" in ln]
+    assert len(head_lines) == 1, (
+        f"the task_id's embedded newline let the head split onto two lines: {lines}")
+    assert "evil" in head_lines[0]
+    # Same mutant trap as test 4: assert the exact property the scrub promises, not just the
+    # absence of the Cf character.
+    assert not any(ln.startswith("second line") for ln in lines), (
+        f"the task_id's embedded newline let 'second line' render as its own line: {lines}")
+
+
 # --- Test 5: the wake copy of 1-3 is unchanged (still fenced, still verbatim) ------------------
 
 

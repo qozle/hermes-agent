@@ -672,7 +672,11 @@ class _KanbanNotification:
         # written before that fix landed can still carry one, and this rides the PASSIVE ping
         # unfenced -- scrub it the same way ``self.title`` two lines up already is (#F1967).
         tag = t("gateway.kanban.ping.assignee_tag", assignee=neutralize_inline(task.assignee, 64)) if task and task.assignee else ""
-        self.head = t("gateway.kanban.ping.head", board_tag=self.board_tag, assignee_tag=tag, task_id=self.task_id)
+        # ``task_id`` rides this same line unfenced next to ``title``/``assignee`` above, both
+        # already scrubbed -- a legacy/hand-edited subscription row can carry one with an
+        # embedded newline/format character too (#F2186).
+        self.head = t("gateway.kanban.ping.head", board_tag=self.board_tag, assignee_tag=tag,
+                      task_id=neutralize_inline(self.task_id, 64))
         # The wake self-post path needs the key even when every event was skipped.
         self.sub_key = (sub["task_id"], sub["platform"], sub["chat_id"], sub.get("thread_id") or "")
         mode = sub.get("delivery_mode") or "notify"
@@ -753,10 +757,11 @@ class _KanbanNotification:
         # value at every write path), but a row written before that fix landed can still carry
         # one, and this value rides a LIVE agent turn — flatten it the same way ``self.title``
         # already is (#F1779), so an embedded newline can never add a line here that reads as
-        # more of this automated message.
+        # more of this automated message. ``task_id`` (the subscription row's own key) rides
+        # the same heading unfenced and gets the same treatment (#F2186).
         synth = t(
             "gateway.kanban.wake.message",
-            task_id=sub["task_id"], status=_status, title=self.title,
+            task_id=neutralize_inline(sub["task_id"], 64), status=_status, title=self.title,
             assignee=neutralize_inline(task.assignee if task else None, 64), board=self.board_slug,
         )
         # Label as an automatic notification and carry the handoff so the
