@@ -13,6 +13,8 @@ import os
 import unittest
 from unittest.mock import patch
 
+import pytest
+
 os.environ["TERMINAL_ENV"] = "local"
 
 from tools.code_execution_tool import (
@@ -171,6 +173,31 @@ class TestSpillCollisionSafety(unittest.TestCase):
         self.assertNotEqual(q0, q1, "different byte content must not share one path")
         with open(q0, encoding="utf-8") as f:
             self.assertEqual(f.read(), "\ufeffpayload\n", "q0's path must still read back its own bytes")
+
+    @pytest.mark.platforms("windows")
+    def test_identical_payloads_still_coalesce_to_one_file_on_windows(self):
+        """Windows-only copy of ``test_identical_payloads_still_coalesce_to_one_file``: on a
+        real Windows host, ``write_text_exclusive``'s text-mode open translates every "\\n" the
+        write puts on disk to "\\r\\n" (``os.linesep``). ``_resolve_spill_path`` must still
+        compare equal on an identical rerun — i.e. it must pass ``newline=""`` through so the
+        bytes it writes are exactly ``stdout_text.encode()``, the same bytes it compares against
+        on the next call — or every rerun bumps to a new numbered file and, once
+        ``_MAX_SPILL_COLLISION_PROBES`` is exhausted, the spill starts returning ``None``.
+        Skipped on every non-Windows CI lane and locally; see
+        ``windows_newline_spill_probe.py`` (not committed — a one-off diagnostic pasted into
+        the PR body) for simulated red/green evidence gathered on a non-Windows host."""
+        text = "identical rerun output on windows\n" * 200
+
+        path_a = _spill_full_stdout(text)
+        path_b = _spill_full_stdout(text)
+
+        self.assertIsNotNone(path_a)
+        self.assertEqual(path_a, path_b)
+        # Read as bytes: on Windows this also proves the stored bytes are exactly what the
+        # compare in _resolve_spill_path uses (stdout_text.encode()), not CRLF-translated.
+        from pathlib import Path
+
+        self.assertEqual(Path(path_a).read_bytes(), text.encode("utf-8"))
 
 
 class TestSpillMetadataRoundTrip(unittest.TestCase):

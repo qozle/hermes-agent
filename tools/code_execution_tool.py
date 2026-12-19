@@ -108,6 +108,11 @@ def _resolve_spill_path(cache_dir, digest: str, stdout_text: str):
     instead. Gives up after a bound number of probes (never reached by a real digest match — it
     would need that many DISTINCT prior spills sharing this one digest) and returns ``None``:
     the write fails rather than ever falling back to overwriting an arbitrary earlier path.
+
+    The write passes ``newline=""`` so the bytes landing on disk are exactly ``data``: in text
+    mode (the default ``newline=None``) a written ``"\\n"`` is translated to the platform line
+    separator, which is ``"\\r\\n"`` on Windows, so without this the stored bytes would never
+    equal ``data`` (still ``"\\n"``-only) and identical reruns would never coalesce there.
     """
     from tools.spill_safety import write_text_exclusive
     data = stdout_text.encode("utf-8", errors="replace")
@@ -118,8 +123,14 @@ def _resolve_spill_path(cache_dir, digest: str, stdout_text: str):
             existing = candidate.read_bytes()
         except FileNotFoundError:
             try:
+                # newline="": write_text_exclusive's default text-mode open translates "\n" to
+                # the platform line separator (os.linesep), which is "\r\n" on Windows — so the
+                # bytes landing on disk would never equal `data` (still "\n") once compared back
+                # on a later call, and an identical rerun would never coalesce there (it would
+                # instead exhaust every probe and return None). Passing newline="" disables that
+                # translation, so the bytes this call writes are exactly `data`.
                 write_text_exclusive(candidate, stdout_text, private=False, overwrite=False,
-                                      errors="replace")
+                                      errors="replace", newline="")
             except FileExistsError:
                 # Another spill claimed this exact slot between our check and our own create —
                 # the OS decided the race, not us. Re-probe instead of ever overwriting it.
