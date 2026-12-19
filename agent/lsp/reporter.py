@@ -7,6 +7,7 @@ introduced by the latest edit.
 from __future__ import annotations
 
 import html
+import unicodedata
 from typing import Any, Dict, List
 
 from agent.compression_marker import elide
@@ -36,7 +37,15 @@ def _sanitize_field(value: Any, *, limit: int) -> str:
     if value is None:
         return ""
     raw = str(value).replace("\r", " ").replace("\n", " ")
-    raw = "".join(ch for ch in raw if ch == " " or ch.isprintable())
+    # Drop every control/format code point str.isprintable() rejects, EXCEPT turn a category-Zs
+    # separator other than the ASCII space (NBSP, the CJK ideographic space, ...) into a plain
+    # space instead of deleting it outright — the bare isprintable() filter this replaced ran the
+    # words either side together (same fix already in agent/sentinel_io.py::normalize_reason_text).
+    raw = "".join(
+        " " if unicodedata.category(ch) == "Zs" else ch
+        for ch in raw
+        if unicodedata.category(ch) == "Zs" or ch.isprintable()
+    )
     return html.escape(raw.strip()[:limit], quote=False)
 
 

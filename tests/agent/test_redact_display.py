@@ -24,3 +24,12 @@ def test_isolates_dropped():
 
 def test_line_and_paragraph_separators_dropped():
     assert strip_display_unsafe("ab\u2028cd\u2029ef") == "abcdef"
+
+
+def test_other_space_separators_become_a_plain_space():
+    """Unlike the old bare ``isprintable()`` filter (dropped these outright, which could glue a
+    masked secret's preserved head directly onto its preserved tail with nothing between them),
+    this converges with agent/sentinel_io.py::normalize_reason_text and
+    agent/lsp/reporter.py::_sanitize_field: a category-Zs separator other than the ASCII space
+    becomes a plain space instead of vanishing. Red on dev 36362867."""
+    assert strip_display_unsafe("ab\u00a0cd\u3000ef") == "ab cd ef"
