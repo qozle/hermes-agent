@@ -18,14 +18,20 @@ import argparse
 import json
 import re
 import sys
+from pathlib import Path
 
-from ruamel.yaml import YAML
+# Sibling, not a Hermes import: keeps this script's stdlib + ruamel-only, no-install contract.
+# Explicit (not relying on sys.path[0]) because this script runs under `python3 -I`, which
+# drops the script's own directory from sys.path along with the cwd -- see the module
+# docstring above and catalog_yaml_bounds.py's own docstring for why the byte/expansion caps
+# live here instead of being pulled in from hermes_yaml.py.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from catalog_yaml_bounds import load_bounded_catalog_yaml
 
 
 def _load(path: str) -> object:
     try:
-        with open(path, encoding="utf-8") as fh:  # windows-footgun: ok — Linux CI, same codec as the structural validator
-            return YAML(typ="safe").load(fh)
+        return load_bounded_catalog_yaml(path)
     except Exception:  # health: allow BLE001 -- every read or parse failure is the "unparseable" verdict
         return None
 
