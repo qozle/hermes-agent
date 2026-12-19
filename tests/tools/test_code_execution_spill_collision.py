@@ -90,6 +90,88 @@ class TestSpillCollisionSafety(unittest.TestCase):
             resolved = _resolve_spill_path(cache_dir, "feedface0000", "same bytes")
             self.assertEqual(resolved, base)
 
+    def test_matching_bytes_are_reused_without_a_write_touching_the_file(self):
+        """'Never write over an existing file: same bytes means reuse without writing' — a
+        rerun whose bytes already match the stored file must not even open it for write."""
+        with patch("tools.code_execution_tool._content_digest", return_value="feedface0001"):
+            first = _spill_full_stdout("rerun payload\n")
+            mtime_before = os.stat(first).st_mtime_ns
+            ino_before = os.stat(first).st_ino
+            with patch("tools.spill_safety.write_text_exclusive") as mock_write:
+                second = _spill_full_stdout("rerun payload\n")
+            mock_write.assert_not_called()
+
+        self.assertEqual(first, second)
+        self.assertEqual(os.stat(second).st_ino, ino_before)
+        self.assertEqual(os.stat(second).st_mtime_ns, mtime_before)
+
+    def test_check_then_write_race_does_not_clobber_the_winner(self):
+        """Another spill can create the chosen empty slot between the existence check and the
+        write: the write must be an exclusive create (never ``overwrite=True``) so the OS
+        decides the race, and the loser must re-probe instead of ever unlinking what the
+        winner already wrote. Red at 7468c85aa1 on the second assertion (the base always
+        passes ``overwrite=True``, so it unlinks and overwrites whatever just won the race);
+        green at head, where the exclusive create raises ``FileExistsError`` and the loser
+        moves to the next numbered suffix."""
+        from pathlib import Path
+        from tools.spill_safety import write_text_exclusive as real_write_text_exclusive
+
+        calls = {"n": 0}
+
+        def racing_write(path, text, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                # Simulate a concurrent spill winning the race for this exact slot: it creates
+                # the file between our FileNotFoundError check and our own write attempt.
+                Path(path).write_text("OTHER RUN'S OUTPUT", encoding="utf-8")
+            return real_write_text_exclusive(path, text, **kwargs)
+
+        with patch("tools.code_execution_tool._content_digest", return_value="deadbeefcafe"), \
+             patch("tools.spill_safety.write_text_exclusive", side_effect=racing_write):
+            path = _spill_full_stdout("MY RUN\n")
+
+        self.assertIsNotNone(path)
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "MY RUN\n", "this run's own path must read back its own bytes")
+
+        base_path = Path(path).parent / "stdout-deadbeefcafe.txt"
+        with open(base_path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "OTHER RUN'S OUTPUT",
+                              "the run that actually won the race must keep its recorded bytes")
+
+    def test_probe_exhaustion_returns_none_instead_of_overwriting_the_base_path(self):
+        """When every probed slot already holds different content, the write must fail (None)
+        rather than ever falling back to overwriting the first run's path. Red at 7468c85aa1
+        on the ``assertIsNone`` (the base falls back to the base path and overwrites it)."""
+        with patch("tools.code_execution_tool._content_digest", return_value="deadbeefcaff"), \
+             patch("tools.code_execution_tool._MAX_SPILL_COLLISION_PROBES", 2):
+            p0 = _spill_full_stdout("first\n")
+            p1 = _spill_full_stdout("second\n")
+            p2 = _spill_full_stdout("third\n")
+
+        self.assertIsNotNone(p0)
+        self.assertIsNotNone(p1)
+        self.assertIsNone(p2, "exhausting every probe slot must fail the write, never reuse p0")
+        with open(p0, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "first\n", "p0's recorded bytes must survive a failed third spill")
+
+    def test_bom_normalised_compare_no_longer_treats_two_different_byte_strings_as_equal(self):
+        """A stored '\\ufeffX' and a new 'X' encode to different bytes; the compare must read
+        raw bytes (never decode with utf-8-sig, which strips a leading BOM and would make them
+        read as equal). Red at 7468c85aa1 on the ``assertNotEqual`` (the base's text compare
+        equates them and reuses — then unconditionally overwrites — the first run's path)."""
+        from pathlib import Path
+
+        with patch("tools.code_execution_tool._content_digest", return_value="deadbeefcafd"):
+            q0 = _spill_full_stdout("\ufeffpayload\n")
+            q1 = _spill_full_stdout("payload\n")
+
+        self.assertIsNotNone(q0)
+        self.assertIsNotNone(q1)
+        self.assertNotEqual(q0, q1, "different byte content must not share one path")
+        with open(q0, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "\ufeffpayload\n", "q0's path must still read back its own bytes")
+
 
 class TestSpillMetadataRoundTrip(unittest.TestCase):
     """``_truncate_stdout_text``'s ``metadata["stdout_spill_path"]`` under a forced collision —

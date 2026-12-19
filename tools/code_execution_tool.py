@@ -93,39 +93,54 @@ _MAX_SPILL_COLLISION_PROBES = 1000
 
 
 def _resolve_spill_path(cache_dir, digest: str, stdout_text: str):
-    """Pick the on-disk path for this content under its (short, collision-reachable) digest.
+    """Pick the on-disk path for this content under its (short, collision-reachable) digest,
+    writing it there as it probes. Returns the path, or ``None`` if no slot was available.
 
-    An empty slot, or one already holding these exact bytes, is reused — identical reruns still
-    coalesce to one file. A slot holding DIFFERENT bytes is never the target: the next numbered
-    suffix is tried instead, so a digest match between two different runs writes a distinct path
-    rather than overwriting the earlier run's recorded output. Gives up after a bound number of
-    probes (never reached by a real digest match — it would need that many DISTINCT prior spills
-    sharing this one digest) and falls back to the base path, trading away collision protection
-    for a pathological run rather than hanging.
+    An empty slot is claimed by an exclusive (``overwrite=False``) create, never by a
+    check-then-write: another spill can create that same slot between our existence check and
+    our own write (two runs probing the same digest concurrently), and an exclusive create lets
+    the OS decide that race — whichever run gets there first keeps its bytes; the loser catches
+    ``FileExistsError`` and re-probes rather than ever unlinking what the winner just wrote. A
+    slot already holding these EXACT bytes — compared as raw bytes read from disk, never
+    decoded text (a decode that strips a byte-order mark would equate two different byte
+    strings) — is reused as-is with no write at all: identical reruns still coalesce to one
+    file. A slot holding different bytes is never the target: the next numbered suffix is tried
+    instead. Gives up after a bound number of probes (never reached by a real digest match — it
+    would need that many DISTINCT prior spills sharing this one digest) and returns ``None``:
+    the write fails rather than ever falling back to overwriting an arbitrary earlier path.
     """
+    from tools.spill_safety import write_text_exclusive
+    data = stdout_text.encode("utf-8", errors="replace")
     base = f"stdout-{digest}"
     for suffix in range(_MAX_SPILL_COLLISION_PROBES):
         candidate = cache_dir / (f"{base}.txt" if suffix == 0 else f"{base}-{suffix}.txt")
         try:
-            existing = candidate.read_text(encoding="utf-8-sig", errors="replace")
+            existing = candidate.read_bytes()
         except FileNotFoundError:
+            try:
+                write_text_exclusive(candidate, stdout_text, private=False, overwrite=False,
+                                      errors="replace")
+            except FileExistsError:
+                # Another spill claimed this exact slot between our check and our own create —
+                # the OS decided the race, not us. Re-probe instead of ever overwriting it.
+                continue
             return candidate
         except OSError:
             continue
-        if existing == stdout_text:
+        if existing == data:
             return candidate
-    return cache_dir / f"{base}.txt"
+    return None
 
 
 def _spill_full_stdout(stdout_text: str) -> Optional[str]:
     """Write full stdout to cache/exec; return its path (None on failure — best-effort,
     the truncated inline output is still returned). Named by a short content digest so
-    identical reruns coalesce to one file; ``_resolve_spill_path`` compares bytes before ever
-    reusing a path, so two DIFFERENT runs whose short digest matches never share one file —
-    the dir rides the cache/web remote bind-mount list (credential_files)."""
+    identical reruns coalesce to one file; ``_resolve_spill_path`` compares raw bytes and
+    performs the write itself before ever reusing a path, so two DIFFERENT runs whose short
+    digest matches never share one file — the dir rides the cache/web remote bind-mount list
+    (credential_files)."""
     try:
         from hermes_constants import get_hermes_dir
-        from tools.spill_safety import write_text_exclusive
         if len(stdout_text) > MAX_SPILLED_STDOUT_BYTES:
             stdout_text = (stdout_text[:MAX_SPILLED_STDOUT_BYTES]
                            + f"\n\n[... spill capped at {MAX_SPILLED_STDOUT_BYTES:,} bytes ...]")
@@ -133,7 +148,8 @@ def _spill_full_stdout(stdout_text: str) -> Optional[str]:
         cache_dir.mkdir(parents=True, exist_ok=True)
         digest = _content_digest(stdout_text)
         path = _resolve_spill_path(cache_dir, digest, stdout_text)
-        write_text_exclusive(path, stdout_text, private=False, overwrite=True)
+        if path is None:
+            return None
         return str(path)
     except Exception as exc:
         logger.debug("Failed to spill execute_code stdout: %s", exc)
