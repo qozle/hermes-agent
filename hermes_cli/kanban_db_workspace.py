@@ -421,6 +421,10 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
                 "active children still need workspace at %s",
                 kind, task_id, path,
             )
+            # This task's own dir must wait, but completing it may still free a
+            # parent whose cleanup was deferred for it (chain A -> B -> C: B
+            # completes with C open; A must not leak forever).
+            _try_cleanup_parent_workspaces(conn, task_id)
             return
         # ssh-backend profiles materialize/cleanup their workspace on the remote host named by
         # their profile's terminal.ssh_* config (see hermes_cli/kanban_remote_workspace.py);
@@ -470,7 +474,8 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
         # their deferred cleanup can proceed (#33774).
         _try_cleanup_parent_workspaces(conn, task_id)
     except Exception:
-        pass  # best-effort — never block completion
+        # best-effort — never block completion, but leave a trace
+        _kb._log.warning("Workspace cleanup failed for task %s", task_id, exc_info=True)
 
 
 def _cleanup_worktree_workspace(
@@ -593,7 +598,9 @@ def _try_cleanup_parent_workspaces(conn: sqlite3.Connection, task_id: str) -> No
                 shutil.rmtree(wp, ignore_errors=True)
                 _kb._log.debug("Deferred cleanup: removed parent %s scratch workspace: %s", parent_id, wp)
     except Exception:
-        pass  # best-effort
+        _kb._log.warning(
+            "Deferred parent workspace cleanup failed after task %s", task_id, exc_info=True
+        )
 
 
 def _cleanup_worker_tmux(conn: sqlite3.Connection, task_id: str) -> None:
