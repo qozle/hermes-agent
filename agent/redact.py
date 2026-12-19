@@ -13,7 +13,7 @@ import threading
 import unicodedata
 from urllib.parse import unquote_plus
 
-from agent.control_chars import CONTROL_FORMAT_CHARS_RE
+from agent.control_chars import CONTROL_FORMAT_CHAR_CLASS
 # Shared with agent/file_safety's read-block list so the two defenses can't
 # drift: a blocked file_tools read that falls back to ``cat`` is still caught.
 from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES as _ENV_FILE_BASENAMES
@@ -821,8 +821,12 @@ def _is_basic_pair_password(password: str) -> bool:
 _FORM_BODY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*=[^&\s]*(?:&[A-Za-z_][A-Za-z0-9_.-]*=[^&\s]*)+$")
 
 # Control/format chars that can split a token body (``sk-abc\x1bdef``) and escape the contiguous
-# prefix regexes. Same class as path_security.py's ``_UNSAFE_PATH_CHARS`` (agent.control_chars).
-_CONTROL_CHARS_RE = CONTROL_FORMAT_CHARS_RE
+# prefix regexes, PLUS U+202F (narrow no-break space, category Zs — outside the shared Cc/Cf/Zl/Zp
+# class in agent.control_chars): a credential split by U+202F must still be masked here even
+# though tools/path_security.py's ``_UNSAFE_PATH_CHARS`` (the same shared class, unextended) must
+# NOT refuse it, because U+202F appears in legitimate macOS screenshot filenames. See
+# agent/control_chars.py's docstring for the full rationale.
+_CONTROL_CHARS_RE = re.compile(f"[{CONTROL_FORMAT_CHAR_CLASS}\u202f]")
 
 # Union of every _PREFIX_PATTERNS body class: a control-stripped match may only
 # span token-body or control chars. ``=`` is excluded so a KEY=value separator
