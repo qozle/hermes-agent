@@ -877,6 +877,47 @@ def _handle_schedule(args: dict, **kw) -> str:
         return _ok_landed(kb, conn, tid, "scheduled", reason=reason)
 
 
+def _apply_handoff_gate(summary: str, metadata: Optional[dict]) -> Optional[dict]:
+    """Hand-off gate (card t_31caf1fc, Max 2026-12-19): run the two checks on
+    the card's PR before letting ``kanban_request_review`` through. A hand-off
+    whose summary/metadata names no PR the gate recognises (an un-configured
+    repo, or no ``PR #N (owner/repo)``/github.com PR URL at all) is not
+    enforced and returns ``metadata`` unchanged — see
+    ``hermes_cli.kanban_handoff_gate``'s module docstring for exactly which
+    repos are covered and why the rest are not yet. On a covered, red PR this
+    raises ``_Reject`` so the builder fixes it in the SAME session instead of
+    a Round-N fixes card; on green it publishes the real counts into the
+    PR's ``<!-- gate-results -->`` block and folds a compact summary into the
+    task's own metadata for the reviewer.
+    """
+    try:
+        from hermes_cli import kanban_handoff_gate as gate
+    except ImportError:  # pragma: no cover - module always ships with this tool
+        return metadata
+    ref = gate.extract_pr_reference(summary, metadata)
+    if ref is None:
+        return metadata
+    repo, number = ref
+    report = gate.run_gate(repo, number)
+    if not report.covered:
+        return metadata
+    if not report.ok:
+        raise _Reject(report.render_failure())
+    try:
+        gate.publish_results(repo, number, report)
+    except gate.GateInfraError as exc:
+        raise _Reject(f"hand-off gate passed both checks for {repo}#{number} but could not "
+                       f"write the results block to the PR body: {exc}. Retry "
+                       f"kanban_request_review once the PR is reachable again.") from exc
+    return _merge_metadata_dict(metadata, {"gate_results": report.to_metadata()})
+
+
+def _merge_metadata_dict(metadata: Optional[dict], extra: dict) -> dict:
+    merged = dict(metadata) if isinstance(metadata, dict) else {}
+    merged.update(extra)
+    return merged
+
+
 @_kanban_handler("kanban_request_review")
 def _handle_request_review(args: dict, **kw) -> str:
     """Move implementation into the first-class review phase."""
@@ -903,6 +944,7 @@ def _handle_request_review(args: dict, **kw) -> str:
         _check(profile_exists(reviewer),
                f"reviewer profile {reviewer!r} is not installed. "
                f"Installed profiles: {', '.join(list_profile_names())}")
+    metadata = _apply_handoff_gate(summary, metadata)
     with _board(args.get("board")) as (kb, conn):
         _goal_gate("kanban_request_review", kb.get_task(conn, tid), tid, summary)
         try:

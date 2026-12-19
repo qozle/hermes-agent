@@ -1,0 +1,361 @@
+"""Hand-off gate (hermes_cli/kanban_handoff_gate.py, kanban_request_review hook).
+
+Card t_31caf1fc: no real GitHub PR is ever touched here -- ``_check1``/``_check2``
+run against a throwaway LOCAL git repo built by each test (pure git, no network,
+no ``gh``); ``run_gate`` end to end and ``publish_results`` monkeypatch the
+``gh``-calling seams (``fetch_pr_info``, ``_clone``, ``_fetch_pr_refs``,
+``_gh_json``, ``_run``) so the whole flow is exercised with zero network I/O.
+"""
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from hermes_cli import kanban_handoff_gate as gate
+from hermes_cli.kanban_handoff_gate_repos import RepoGateConfig, _is_py_test, _py_new_test_names
+
+pytestmark = pytest.mark.platforms("linux", "macos")
+
+
+# --------------------------------------------------------------------------
+# A tiny local repo: a "base" commit (a bug) and a "head" commit (the fix +
+# whatever test content ``head_test`` supplies). Every commit uses a fixed
+# identity so the suite needs no git config lookup.
+
+def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)
+
+
+def _init_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "fixture-repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "test")
+    return repo
+
+
+def _write(repo: Path, relpath: str, content: str) -> None:
+    path = repo / relpath
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+
+
+def _commit(repo: Path, message: str) -> str:
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", message)
+    return _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+
+PY_CFG = RepoGateConfig(
+    repo="fixture/py", language="python", is_test_file=_is_py_test,
+    build_cmd=lambda ctx, relpath, junit_path: [
+        sys.executable, "-m", "pytest", "-p", "no:cacheprovider", relpath,
+        f"--junitxml={junit_path}"],
+    extract_new_test_names=_py_new_test_names,
+)
+
+
+@pytest.fixture
+def scratch(tmp_path):
+    out = tmp_path / "scratch"
+    out.mkdir()
+    return out
+
+
+# --------------------------------------------------------------------------
+# Check 1: a new test must fail without the change
+
+def test_check1_refuses_a_new_test_that_passes_at_base(tmp_path, scratch):
+    repo = _init_repo(tmp_path)
+    _write(repo, "calc.py", "def mul(a, b):\n    return a * b\n")
+    _write(repo, "tests/test_calc.py", "def test_placeholder():\n    assert True\n")
+    base = _commit(repo, "base")
+    _write(repo, "tests/test_calc.py",
+           "from calc import mul\n\n"
+           "def test_placeholder():\n    assert True\n\n"
+           "def test_mul_vacuous():\n    assert True\n")  # does not call mul(), proves nothing
+    head = _commit(repo, "add vacuous test")
+
+    diff = gate._diff_name_status(repo, base, head)
+    test_files = sorted({p for s, p in diff if s != "D" and PY_CFG.is_test_file(p)})
+    result = gate._check1(PY_CFG, repo, scratch, sys.executable, base, head, test_files)
+
+    assert result.ok is False
+    assert "test_mul_vacuous" in result.detail
+    assert "test_placeholder" not in result.detail, "an untouched pre-existing test must not be named"
+
+
+def test_check1_passes_once_the_same_test_is_made_to_fail_at_base(tmp_path, scratch):
+    """The same new test, this time actually calling the fixed code: it must
+    fail at base (the bug is present there) and the gate goes green."""
+    repo = _init_repo(tmp_path)
+    _write(repo, "calc.py", "def add(a, b):\n    return a + b - 1\n")  # off-by-one bug
+    _write(repo, "tests/test_calc.py", "def test_placeholder():\n    assert True\n")
+    base = _commit(repo, "base")
+    _write(repo, "calc.py", "def add(a, b):\n    return a + b\n")  # fixed
+    _write(repo, "tests/test_calc.py",
+           "from calc import add\n\n"
+           "def test_placeholder():\n    assert True\n\n"
+           "def test_add_is_exact():\n    assert add(2, 2) == 4\n")
+    head = _commit(repo, "fix add() and prove it")
+
+    diff = gate._diff_name_status(repo, base, head)
+    test_files = sorted({p for s, p in diff if s != "D" and PY_CFG.is_test_file(p)})
+    result = gate._check1(PY_CFG, repo, scratch, sys.executable, base, head, test_files)
+
+    assert result.ok is True, result.detail
+    assert result.passed_at_base == []
+
+
+def test_check1_exempts_a_test_marked_control(tmp_path, scratch):
+    """Found against a real open PR during this card's build
+    (qozle/kanban-view #90): a new CONTROL test proving the fix costs
+    nothing on the ordinary path legitimately passes at base too. The
+    ``GATE: no-fail-at-base`` marker exempts it; the regression test beside
+    it is still required to fail at base."""
+    repo = _init_repo(tmp_path)
+    _write(repo, "calc.py", "def safe_div(a, b):\n    return a / b\n")  # no zero guard
+    _write(repo, "tests/test_calc.py", "def test_placeholder():\n    assert True\n")
+    base = _commit(repo, "base")
+    _write(repo, "calc.py",
+           "def safe_div(a, b):\n    if b == 0:\n        return None\n    return a / b\n")
+    _write(repo, "tests/test_calc.py",
+           "from calc import safe_div\n\n"
+           "def test_placeholder():\n    assert True\n\n"
+           "def test_safe_div_guards_zero():\n    assert safe_div(4, 0) is None\n\n"
+           "def test_safe_div_ordinary_path_still_works():\n"
+           "    \"\"\"GATE: no-fail-at-base -- control: the guard must cost nothing\n"
+           "    on the ordinary division path.\"\"\"\n"
+           "    assert safe_div(10, 2) == 5\n")
+    head = _commit(repo, "add zero guard")
+
+    diff = gate._diff_name_status(repo, base, head)
+    test_files = sorted({p for s, p in diff if s != "D" and PY_CFG.is_test_file(p)})
+    result = gate._check1(PY_CFG, repo, scratch, sys.executable, base, head, test_files)
+
+    assert result.ok is True, result.detail
+
+
+def test_check1_without_the_marker_the_same_control_would_be_flagged(tmp_path, scratch):
+    """Mutation of the test above: remove the marker and the SAME control
+    test is rightly flagged -- proving the marker, not the test's content,
+    is what exempted it."""
+    repo = _init_repo(tmp_path)
+    _write(repo, "calc.py", "def safe_div(a, b):\n    return a / b\n")
+    _write(repo, "tests/test_calc.py", "def test_placeholder():\n    assert True\n")
+    base = _commit(repo, "base")
+    _write(repo, "calc.py",
+           "def safe_div(a, b):\n    if b == 0:\n        return None\n    return a / b\n")
+    _write(repo, "tests/test_calc.py",
+           "from calc import safe_div\n\n"
+           "def test_placeholder():\n    assert True\n\n"
+           "def test_safe_div_guards_zero():\n    assert safe_div(4, 0) is None\n\n"
+           "def test_safe_div_ordinary_path_still_works():\n"
+           "    assert safe_div(10, 2) == 5\n")  # no marker this time
+    head = _commit(repo, "add zero guard, no marker")
+
+    diff = gate._diff_name_status(repo, base, head)
+    test_files = sorted({p for s, p in diff if s != "D" and PY_CFG.is_test_file(p)})
+    result = gate._check1(PY_CFG, repo, scratch, sys.executable, base, head, test_files)
+
+    assert result.ok is False
+    assert "test_safe_div_ordinary_path_still_works" in result.detail
+
+
+# --------------------------------------------------------------------------
+# Check 2: real counts at head
+
+def test_check2_counts_real_passes_and_failures_at_head(tmp_path, scratch):
+    repo = _init_repo(tmp_path)
+    _write(repo, "calc.py", "def add(a, b):\n    return a + b - 1\n")
+    _write(repo, "tests/test_calc.py", "def test_placeholder():\n    assert True\n")
+    base = _commit(repo, "base")
+    _write(repo, "calc.py", "def add(a, b):\n    return a + b\n")
+    _write(repo, "tests/test_calc.py",
+           "from calc import add\n\n"
+           "def test_placeholder():\n    assert True\n\n"
+           "def test_add_is_exact():\n    assert add(2, 2) == 4\n")
+    head = _commit(repo, "fix")
+
+    diff = gate._diff_name_status(repo, base, head)
+    test_files = sorted({p for s, p in diff if s != "D" and PY_CFG.is_test_file(p)})
+    result = gate._check2(PY_CFG, repo, scratch, sys.executable, head, test_files)
+
+    assert result.ok is True
+    assert (result.passed, result.failed, result.skipped, result.errors) == (2, 0, 0, 0)
+
+
+def test_check2_is_red_when_the_named_tests_fail_at_head(tmp_path, scratch):
+    repo = _init_repo(tmp_path)
+    _write(repo, "calc.py", "def add(a, b):\n    return a + b\n")
+    _write(repo, "tests/test_calc.py", "def test_placeholder():\n    assert True\n")
+    base = _commit(repo, "base")
+    _write(repo, "tests/test_calc.py",
+           "from calc import add\n\n"
+           "def test_placeholder():\n    assert True\n\n"
+           "def test_add_is_still_broken():\n    assert add(2, 2) == 5\n")  # wrong on purpose
+    head = _commit(repo, "a test that is simply wrong")
+
+    diff = gate._diff_name_status(repo, base, head)
+    test_files = sorted({p for s, p in diff if s != "D" and PY_CFG.is_test_file(p)})
+    result = gate._check2(PY_CFG, repo, scratch, sys.executable, head, test_files)
+
+    assert result.ok is False
+    assert result.failed == 1
+
+
+def test_check2_with_no_test_files_in_scope_records_nothing_run(tmp_path, scratch):
+    result = gate._check2(PY_CFG, Path("/nonexistent"), scratch, sys.executable, "deadbeef", [])
+    assert result.ok is True
+    assert (result.passed, result.failed, result.ran_files) == (0, 0, [])
+
+
+# --------------------------------------------------------------------------
+# no-test: marker
+
+def test_find_no_test_marker():
+    assert gate.find_no_test_marker("body\nno-test: wording only change\nmore") == "wording only change"
+    assert gate.find_no_test_marker("NO-TEST: caps variant too") == "caps variant too"
+    assert gate.find_no_test_marker("nothing here") is None
+    assert gate.find_no_test_marker("") is None
+
+
+# --------------------------------------------------------------------------
+# PR reference extraction (no network, pure text)
+
+def test_extract_pr_reference_prose_and_url_forms():
+    assert gate.extract_pr_reference("PR #45 (qozle/hermes-agent) landed", None) == ("qozle/hermes-agent", 45)
+    assert gate.extract_pr_reference(
+        "see https://github.com/qozle/resume-site/pull/108", None) == ("qozle/resume-site", 108)
+    assert gate.extract_pr_reference(
+        "x", {"pr_url": "https://github.com/qozle/kanban-view/pull/90"}) == ("qozle/kanban-view", 90)
+
+
+def test_extract_pr_reference_none_when_absent_or_ambiguous():
+    assert gate.extract_pr_reference("no pr named here", None) is None
+    assert gate.extract_pr_reference("PR #1 (a/b) and also PR #2 (c/d)", None) is None
+
+
+# --------------------------------------------------------------------------
+# JUnit parsing (shared by every language)
+
+def test_parse_junit_reads_pass_fail_skip_error(tmp_path):
+    xml = tmp_path / "r.xml"
+    xml.write_text(
+        '<?xml version="1.0"?><testsuites><testsuite>'
+        '<testcase classname="t" name="a"/>'
+        '<testcase classname="t" name="b"><failure message="boom"/></testcase>'
+        '<testcase classname="t" name="c"><skipped/></testcase>'
+        '<testcase classname="t" name="d"><error message="oops"/></testcase>'
+        '</testsuite></testsuites>')
+    cases = {c.name: c.status for c in gate.parse_junit(xml)}
+    assert cases == {"a": "passed", "b": "failed", "c": "skipped", "d": "error"}
+
+
+def test_parse_junit_missing_file_is_empty_not_an_error(tmp_path):
+    assert gate.parse_junit(tmp_path / "missing.xml") == []
+
+
+# --------------------------------------------------------------------------
+# PR body: the results block is written by the gate, rewritten on every run
+
+def _report(ok=True, head_sha="abc123"):
+    failed = 0 if ok else 1
+    c1 = gate.Check1Result(mode="tests", tested_files=["tests/test_x.py"], passed_at_base=[],
+                            ok=ok, detail="every new/changed test (not marked a control) fails at base")
+    c2 = gate.Check2Result(ok=ok, passed=3, failed=failed, skipped=0, errors=0,
+                            ran_files=["tests/test_x.py"],
+                            detail=f"3 passed, {failed} failed, 0 skipped, 0 errors")
+    return gate.GateReport(covered=True, ok=ok, repo="qozle/hermes-agent", pr_number=1,
+                            head_sha=head_sha, pr_url="https://github.com/qozle/hermes-agent/pull/1",
+                            check1=c1, check2=c2)
+
+
+def test_rewrite_body_appends_when_no_block_present():
+    body = "What changed and why.\n"
+    out = gate._rewrite_body(body, gate.render_results_block(_report()))
+    assert out.count(gate._BLOCK_START) == 1
+    assert "What changed and why." in out
+
+
+def test_rewrite_body_replaces_a_stale_block_rewritten_after_a_new_push():
+    old_block = gate.render_results_block(_report(head_sha="oldsha"))
+    body = f"Desc.\n\n{old_block}\n\nmore text after"
+    new_block = gate.render_results_block(_report(head_sha="newsha"))
+    out = gate._rewrite_body(body, new_block)
+    assert out.count(gate._BLOCK_START) == 1
+    assert "oldsha" not in out
+    assert "newsha" in out
+    assert "more text after" in out  # text outside the block survives
+
+
+def test_rewrite_body_replaces_a_hand_edited_block():
+    body = "Desc.\n\n<!-- gate-results -->\nsomeone typed fake PASS numbers here\n<!-- /gate-results -->\n"
+    new_block = gate.render_results_block(_report())
+    out = gate._rewrite_body(body, new_block)
+    assert out.count(gate._BLOCK_START) == 1
+    assert "fake PASS numbers" not in out
+
+
+def test_render_results_block_shows_fail_for_a_red_report():
+    text = gate.render_results_block(_report(ok=False))
+    assert "FAIL" in text
+    assert "1 failed" in text  # the failed report carries failed=1
+
+
+# --------------------------------------------------------------------------
+# run_gate end to end, gh-calling seams monkeypatched to a local fixture
+
+def _pr_info(base_branch: str, head_sha: str, body: str = ""):
+    return {"baseRefName": base_branch, "headRefOid": head_sha, "body": body,
+            "url": "https://github.com/fixture/py/pull/1", "state": "OPEN", "title": "t"}
+
+
+def test_run_gate_end_to_end_red_then_green(tmp_path, monkeypatch):
+    repo = _init_repo(tmp_path)
+    _write(repo, "calc.py", "def mul(a, b):\n    return a * b\n")
+    _write(repo, "tests/test_calc.py", "def test_placeholder():\n    assert True\n")
+    _commit(repo, "base")
+    _git(repo, "branch", "-m", "dev")  # name the base branch so baseRefName resolves
+    _git(repo, "checkout", "-q", "-b", "pr-branch")  # the PR's own branch, forked from dev at base
+    _write(repo, "tests/test_calc.py",
+           "from calc import mul\n\ndef test_placeholder():\n    assert True\n\n"
+           "def test_mul_vacuous():\n    assert True\n")
+    head = _commit(repo, "vacuous test")
+
+    monkeypatch.setitem(gate.GATE_REPOS, "fixture/py", PY_CFG)
+    monkeypatch.setattr(gate, "fetch_pr_info", lambda repo_name, number: _pr_info("dev", head))
+    monkeypatch.setattr(gate, "_clone", lambda repo_name, dest, timeout=170: gate._run(
+        ["git", "clone", "-q", str(repo), str(dest)], timeout=timeout))
+    monkeypatch.setattr(gate, "_fetch_pr_refs", lambda *a, **k: None)
+
+    report = gate.run_gate("fixture/py", 1)
+    assert report.covered is True
+    assert report.ok is False
+    assert report.check1 is not None
+    assert "test_mul_vacuous" in report.check1.detail
+
+    # A SEPARATE PR branch off the same base: docs only, no test files
+    # touched at all, with a no-test marker in the body.
+    _git(repo, "checkout", "-q", "dev")
+    _git(repo, "checkout", "-q", "-b", "pr-branch-2")
+    _write(repo, "README.md", "wording only\n")
+    head2 = _commit(repo, "docs only")
+    monkeypatch.setattr(gate, "fetch_pr_info",
+                         lambda repo_name, number: _pr_info("dev", head2, body="no-test: docs only change"))
+    report2 = gate.run_gate("fixture/py", 1)
+    assert report2.ok is True
+    assert report2.check1 is not None
+    assert report2.check1.mode == "no-test-marker"
+    assert "docs only change" in report2.check1.detail
+
+
+def test_run_gate_skips_an_unconfigured_repo():
+    report = gate.run_gate("some-owner/not-configured", 7)
+    assert report.covered is False
+    assert report.ok is True
+    assert "not configured" in report.skip_reason

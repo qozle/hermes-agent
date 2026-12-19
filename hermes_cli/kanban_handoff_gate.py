@@ -1,0 +1,490 @@
+"""Hand-off gate: runs at ``kanban_request_review`` time, on the card's PR.
+
+Max, 2026-12-19 (via the coordinator, after the two most common review
+findings): "a mini self-review before the main check ... then we don't need
+to open up another card and session just to do a fix for something we can
+catch in like the first session." Two checks, both run here, no model calls:
+
+1. **A new test must fail without the change.** Every test file the PR adds
+   or changes is run, with its PR-head content, against the PR's BASE commit
+   (the rest of the tree unchanged). Any such test that does not fail there
+   proves nothing about the fix -- see ``_check1``. A test that is
+   DELIBERATELY meant to stay green at both base and head -- a control
+   proving the fix costs nothing on the ordinary path, the normal TDD pair
+   to a red-at-base regression test -- is exempt when its own docstring or
+   a comment inside its body contains the literal ``GATE: no-fail-at-base``
+   (case-insensitive). This was found necessary against a REAL open PR
+   during this card's build (qozle/kanban-view #90), which paired exactly
+   such a control test next to its regression test; see the hand-off for
+   that run's output.
+2. **The PR's results section is written by the gate, not the builder.** The
+   named test files are run again at the PR's head and the real counts are
+   written into a ``<!-- gate-results -->`` block in the PR body -- see
+   ``publish_results``. A head that moved, or a block a human edited by hand,
+   is simply overwritten the next time the gate runs (every hand-off re-runs
+   it from scratch; nothing here reads the previous block).
+
+Repo coverage: only the repos listed in
+``hermes_cli.kanban_handoff_gate_repos.GATE_REPOS`` are enforced
+(``qozle/hermes-agent``, ``qozle/kanban-view`` backend, ``qozle/resume-site``).
+Every other repo's hand-offs pass through unenforced (``GateReport.covered
+is False``) -- add a ``RepoGateConfig`` entry to bring one under the gate;
+no code change is needed in this module. Likewise, a hand-off whose summary
+and metadata name no PR (a review-only card, a non-code card) is not gated
+at all: see ``extract_pr_reference``.
+
+The gate also only fires when the hand-off names the PR the way every
+observed builder summary already does ("PR #45 (qozle/hermes-agent)" or a
+full ``https://github.com/<repo>/pull/<n>`` URL) -- a builder that omits
+either form from its summary and metadata slips through ungated. Hardening
+that (a required structured ``metadata.pr_url``) is a follow-up, noted in
+this card's hand-off, not built here -- it would need a schema change to
+``kanban_request_review`` itself, which every in-flight worker session's
+prompt already describes without it.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Optional
+
+from hermes_cli.kanban_handoff_gate_repos import GATE_REPOS, GateRunContext, RepoGateConfig
+
+_PR_URL_RE = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)")
+_PR_PROSE_RE = re.compile(r"PR\s*#(\d+)\s*\(\s*([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)")
+_NO_TEST_RE = re.compile(r"(?mi)^\s*no-test:\s*(.+?)\s*$")
+
+_BLOCK_START = "<!-- gate-results -->"
+_BLOCK_END = "<!-- /gate-results -->"
+_BLOCK_RE = re.compile(re.escape(_BLOCK_START) + r".*?" + re.escape(_BLOCK_END), re.DOTALL)
+
+
+class GateInfraError(RuntimeError):
+    """The gate itself could not finish (clone/fetch/gh/test-runner failure).
+
+    Treated as red, same as a found defect: the point of the gate is that its
+    own output is what the hand-off relies on, so an inability to produce
+    that output is not a pass.
+    """
+
+
+# --------------------------------------------------------------------------
+# PR reference / marker extraction (plain text, no model calls)
+
+def extract_pr_reference(summary: Optional[str], metadata: Optional[dict]) -> Optional[tuple]:
+    """``(owner/repo, number)`` found in ``summary`` or ``metadata``, or
+    ``None`` when zero or more-than-one distinct PR is named (ambiguous is
+    treated the same as absent: the gate does not guess)."""
+    texts = [summary or ""]
+    if metadata:
+        try:
+            texts.append(json.dumps(metadata, default=str))
+        except (TypeError, ValueError):
+            texts.append(str(metadata))
+    found = set()
+    for text in texts:
+        for m in _PR_URL_RE.finditer(text):
+            found.add((m.group(1), int(m.group(2))))
+        for m in _PR_PROSE_RE.finditer(text):
+            found.add((m.group(2), int(m.group(1))))
+    if len(found) == 1:
+        return next(iter(found))
+    return None
+
+
+def find_no_test_marker(body: str) -> Optional[str]:
+    m = _NO_TEST_RE.search(body or "")
+    return m.group(1).strip() if m else None
+
+
+# --------------------------------------------------------------------------
+# JUnit XML (shared by every repo config, whatever runner produced it)
+
+@dataclass
+class TestCase:
+    classname: str
+    name: str
+    status: str  # passed | failed | error | skipped
+    message: str = ""
+
+    @property
+    def id(self) -> str:
+        return f"{self.classname}::{self.name}" if self.classname else self.name
+
+
+def parse_junit(path: Path) -> list:
+    if not path.exists():
+        return []
+    try:
+        root = ET.parse(path).getroot()
+    except ET.ParseError:
+        return []
+    suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+    cases = []
+    for suite in suites:
+        for tc in suite.findall("testcase"):
+            status, msg = "passed", ""
+            for child_tag, st in (("failure", "failed"), ("error", "error"), ("skipped", "skipped")):
+                child = tc.find(child_tag)
+                if child is not None:
+                    status = st
+                    msg = child.get("message", "") or (child.text or "")
+                    break
+            cases.append(TestCase(classname=tc.get("classname", ""), name=tc.get("name", ""),
+                                   status=status, message=msg))
+    return cases
+
+
+# --------------------------------------------------------------------------
+# Git / gh plumbing
+
+def _run(argv: list, *, cwd=None, env=None, timeout=170, check=True) -> subprocess.CompletedProcess:
+    try:
+        result = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True,
+                                 timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise GateInfraError(f"`{' '.join(str(a) for a in argv[:4])} ...` timed out after "
+                              f"{timeout}s") from exc
+    except OSError as exc:
+        raise GateInfraError(f"`{' '.join(str(a) for a in argv[:4])} ...` could not start: {exc}") from exc
+    if check and result.returncode != 0:
+        tail = (result.stderr or result.stdout or "")[-2000:]
+        raise GateInfraError(f"`{' '.join(str(a) for a in argv[:4])} ...` failed "
+                              f"(exit {result.returncode}): {tail}")
+    return result
+
+
+def _gh_json(args: list, timeout=30):
+    result = _run(["gh", *args], timeout=timeout)
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise GateInfraError(f"gh returned unparseable JSON for {args}: {exc}") from exc
+
+
+def fetch_pr_info(repo: str, number: int) -> dict:
+    data = _gh_json(["pr", "view", str(number), "-R", repo,
+                      "--json", "baseRefName,headRefOid,body,url,state,title"])
+    if data.get("state") != "OPEN":
+        raise GateInfraError(f"PR #{number} on {repo} is not open (state={data.get('state')})")
+    return data
+
+
+def _clone(repo: str, dest: Path, timeout=170) -> None:
+    _run(["git", "clone", "-q", "--filter=blob:none", "--no-tags",
+          f"https://github.com/{repo}.git", str(dest)], timeout=timeout)
+
+
+def _fetch_pr_refs(dest: Path, base_branch: str, head_sha: str, number: int, timeout=120) -> None:
+    _run(["git", "fetch", "-q", "origin", base_branch,
+          f"pull/{number}/head:refs/gate/pr-{number}"], cwd=dest, timeout=timeout)
+    # The PR ref above already carries head_sha in the usual case; this is a
+    # fallback for a head that moved between fetching the PR's metadata and
+    # fetching its ref (a push landing mid-gate-run), so merge-base/diff
+    # below always have the exact commit gh just reported.
+    _run(["git", "fetch", "-q", "origin", head_sha], cwd=dest, timeout=timeout, check=False)
+
+
+def _merge_base(dest: Path, base_branch: str, head_sha: str) -> str:
+    result = _run(["git", "merge-base", f"origin/{base_branch}", head_sha], cwd=dest, timeout=30)
+    return result.stdout.strip()
+
+
+def _diff_name_status(dest: Path, base: str, head: str) -> list:
+    result = _run(["git", "diff", "--name-status", "--no-renames", f"{base}...{head}"],
+                   cwd=dest, timeout=60)
+    out = []
+    for line in result.stdout.splitlines():
+        if not line.strip():
+            continue
+        status, _, path = line.partition("\t")
+        out.append((status[0], path))
+    return out
+
+
+def _diff_file_text(dest: Path, base: str, head: str, path: str) -> str:
+    result = _run(["git", "diff", "-U0", "--no-renames", f"{base}...{head}", "--", path],
+                   cwd=dest, timeout=30)
+    return result.stdout
+
+
+def _show_file(dest: Path, ref: str, path: str) -> bytes:
+    result = subprocess.run(["git", "show", f"{ref}:{path}"], cwd=dest, capture_output=True,
+                             timeout=30, check=False)
+    if result.returncode != 0:
+        raise GateInfraError(f"git show {ref}:{path} failed: "
+                              f"{result.stderr.decode(errors='replace')[:500]}")
+    return result.stdout
+
+
+def _worktree_add(dest: Path, path: Path, commit: str, timeout=60) -> None:
+    _run(["git", "worktree", "add", "--detach", "-q", str(path), commit], cwd=dest, timeout=timeout)
+
+
+def _worktree_remove(dest: Path, path: Path) -> None:
+    subprocess.run(["git", "worktree", "remove", "--force", str(path)], cwd=dest,
+                    capture_output=True, timeout=60, check=False)
+
+
+# --------------------------------------------------------------------------
+# The two checks
+
+@dataclass
+class Check1Result:
+    mode: str  # tests | no-test-marker | no-tests
+    tested_files: list
+    passed_at_base: list  # offending testcase ids that did not fail at base
+    ok: bool
+    detail: str
+
+
+@dataclass
+class Check2Result:
+    ok: bool
+    passed: int
+    failed: int
+    skipped: int
+    errors: int
+    ran_files: list
+    detail: str
+
+
+def _run_test_file(cfg: RepoGateConfig, ctx: GateRunContext, relpath: str, junit_dir: Path) -> list:
+    junit_path = junit_dir / (relpath.replace("/", "__") + ".junit.xml")
+    junit_path.parent.mkdir(parents=True, exist_ok=True)
+    argv = cfg.build_cmd(ctx, relpath, junit_path)
+    cwd = ctx.worktree / cfg.cwd_subdir
+    from tools.environments.local import hermes_subprocess_env
+
+    env = hermes_subprocess_env(inherit_credentials=True)
+    env.update(cfg.env_overrides(ctx))
+    _run(argv, cwd=cwd, env=env, timeout=cfg.max_seconds_per_file, check=False)
+    return parse_junit(junit_path)
+
+
+def _check1(cfg: RepoGateConfig, clone_dir: Path, scratch: Path, python_exe: str,
+            merge_base: str, head_sha: str, test_files: list) -> Check1Result:
+    """For each new/changed test file, overlay its HEAD content onto a BASE
+    worktree and run it there. A test the diff shows as new/changed must
+    fail (the default): finding it PASSED or SKIPPED at base proves the test
+    guards nothing. A test explicitly marked a control (``GATE:
+    no-fail-at-base`` in its own docstring/comment -- see this module's
+    docstring) is exempt from that requirement; a test the diff did not
+    touch at all (a pre-existing test living in a file the PR also changed)
+    is not evaluated here either way."""
+    base_wt = clone_dir.parent / "base-wt"
+    _worktree_add(clone_dir, base_wt, merge_base)
+    try:
+        requirements: dict = {}  # relpath -> {name: must_fail_at_base} | None (= flag every test, default True)
+        for relpath in test_files:
+            content = _show_file(clone_dir, head_sha, relpath)
+            target = base_wt / relpath
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+            extracted = cfg.extract_new_test_names(_diff_file_text(clone_dir, merge_base, head_sha, relpath)) \
+                if cfg.extract_new_test_names else None
+            requirements[relpath] = extracted or None  # empty/None -> fall back to "flag every test"
+        ctx = GateRunContext(worktree=base_wt, scratch=scratch, python_exe=python_exe)
+        cfg.prepare(ctx)
+        offending, ran = [], []
+        for relpath in test_files:
+            cases = _run_test_file(cfg, ctx, relpath, scratch / "junit-base")
+            ran.append(relpath)
+            reqs = requirements.get(relpath)
+            for tc in cases:
+                if reqs is None:
+                    must_fail = True
+                else:
+                    match = next((name for name in reqs if name == tc.name), None)
+                    if match is None:
+                        match = next((name for name in reqs if name in tc.name), None)
+                    if match is None:
+                        continue  # not one of the diff's new/changed tests -- not evaluated
+                    must_fail = reqs[match]
+                if must_fail and tc.status in ("passed", "skipped"):
+                    offending.append(f"{relpath}::{tc.id} ({tc.status} at base)")
+        ok = not offending
+        detail = ("every new/changed test (not marked a control) fails at base" if ok else
+                   f"{len(offending)} test(s) do not fail at base (prove nothing): " +
+                   "; ".join(offending[:20]))
+        return Check1Result(mode="tests", tested_files=ran, passed_at_base=offending, ok=ok, detail=detail)
+    finally:
+        _worktree_remove(clone_dir, base_wt)
+
+
+def _check2(cfg: RepoGateConfig, clone_dir: Path, scratch: Path, python_exe: str,
+            head_sha: str, test_files: list) -> Check2Result:
+    if not test_files:
+        return Check2Result(ok=True, passed=0, failed=0, skipped=0, errors=0, ran_files=[],
+                             detail="no test files in this PR's diff; nothing run for check 2")
+    head_wt = clone_dir.parent / "head-wt"
+    _worktree_add(clone_dir, head_wt, head_sha)
+    try:
+        ctx = GateRunContext(worktree=head_wt, scratch=scratch, python_exe=python_exe)
+        cfg.prepare(ctx)
+        tally: Counter = Counter()
+        ran = []
+        for relpath in test_files:
+            cases = _run_test_file(cfg, ctx, relpath, scratch / "junit-head")
+            ran.append(relpath)
+            tally.update(tc.status for tc in cases)
+        passed, failed = tally["passed"], tally["failed"]
+        skipped, errors = tally["skipped"], tally["error"]
+        ok = failed == 0 and errors == 0
+        detail = f"{passed} passed, {failed} failed, {skipped} skipped, {errors} errors"
+        return Check2Result(ok=ok, passed=passed, failed=failed, skipped=skipped, errors=errors,
+                             ran_files=ran, detail=detail)
+    finally:
+        _worktree_remove(clone_dir, head_wt)
+
+
+# --------------------------------------------------------------------------
+# Top-level report + entry point
+
+@dataclass
+class GateReport:
+    covered: bool
+    ok: bool
+    repo: str = ""
+    pr_number: int = 0
+    head_sha: str = ""
+    pr_url: str = ""
+    check1: Optional[Check1Result] = None
+    check2: Optional[Check2Result] = None
+    skip_reason: str = ""
+    infra_error: str = ""
+
+    def to_metadata(self) -> dict:
+        out = {"covered": self.covered, "ok": self.ok, "repo": self.repo,
+               "pr_number": self.pr_number}
+        if self.head_sha:
+            out["head_sha"] = self.head_sha
+        if self.skip_reason:
+            out["skip_reason"] = self.skip_reason
+        if self.infra_error:
+            out["infra_error"] = self.infra_error
+        if self.check1:
+            out["check1"] = {"mode": self.check1.mode, "ok": self.check1.ok,
+                              "detail": self.check1.detail, "tested_files": self.check1.tested_files}
+        if self.check2:
+            out["check2"] = {"ok": self.check2.ok, "passed": self.check2.passed,
+                              "failed": self.check2.failed, "skipped": self.check2.skipped,
+                              "errors": self.check2.errors, "ran_files": self.check2.ran_files}
+        return out
+
+    def render_failure(self) -> str:
+        """Human-readable refusal text for the tool_error the builder sees."""
+        if self.infra_error:
+            return (f"hand-off gate could not finish on {self.repo}#{self.pr_number}: "
+                    f"{self.infra_error}")
+        parts = [f"hand-off gate refused the request_review for {self.repo}#{self.pr_number}:"]
+        if self.check1 and not self.check1.ok:
+            parts.append(f"check 1 (new test must fail without the change) FAILED -- {self.check1.detail}")
+        if self.check2 and not self.check2.ok:
+            parts.append(f"check 2 (results at head) FAILED -- {self.check2.detail}")
+        parts.append("fix this in the same session and call kanban_request_review again; "
+                      "no new card is needed for this.")
+        return " ".join(parts)
+
+
+def run_gate(repo: str, number: int, *, python_exe: Optional[str] = None,
+             workdir: Optional[Path] = None) -> GateReport:
+    cfg = GATE_REPOS.get(repo)
+    if cfg is None:
+        return GateReport(covered=False, ok=True, repo=repo, pr_number=number,
+                           skip_reason=f"{repo} is not configured for the hand-off gate yet")
+    python_exe = python_exe or sys.executable
+    own_tmp = workdir is None
+    workdir = workdir or Path(tempfile.mkdtemp(prefix="hermes-handoff-gate-"))
+    try:
+        pr = fetch_pr_info(repo, number)
+        clone_dir = workdir / "clone"
+        _clone(repo, clone_dir)
+        _fetch_pr_refs(clone_dir, pr["baseRefName"], pr["headRefOid"], number)
+        merge_base = _merge_base(clone_dir, pr["baseRefName"], pr["headRefOid"])
+        diff = _diff_name_status(clone_dir, merge_base, pr["headRefOid"])
+        test_files = sorted({path for status, path in diff
+                              if status != "D" and cfg.is_test_file(path)})
+        no_test_reason = find_no_test_marker(pr.get("body") or "")
+        scratch = workdir / "scratch"
+        scratch.mkdir(parents=True, exist_ok=True)
+        if test_files:
+            check1 = _check1(cfg, clone_dir, scratch, python_exe, merge_base,
+                              pr["headRefOid"], test_files)
+        elif no_test_reason:
+            check1 = Check1Result(mode="no-test-marker", tested_files=[], passed_at_base=[],
+                                   ok=True, detail=f"no-test marker accepted: {no_test_reason}")
+        else:
+            check1 = Check1Result(
+                mode="no-tests", tested_files=[], passed_at_base=[], ok=False,
+                detail="no test files were added or changed, and the PR body has no "
+                       "`no-test: <reason>` marker")
+        check2 = _check2(cfg, clone_dir, scratch, python_exe, pr["headRefOid"], test_files)
+        ok = check1.ok and check2.ok
+        return GateReport(covered=True, ok=ok, repo=repo, pr_number=number,
+                           head_sha=pr["headRefOid"], pr_url=pr["url"], check1=check1, check2=check2)
+    except GateInfraError as exc:
+        return GateReport(covered=True, ok=False, repo=repo, pr_number=number, infra_error=str(exc))
+    finally:
+        if own_tmp:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------
+# PR body results block
+
+def render_results_block(report: GateReport) -> str:
+    now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    lines = [_BLOCK_START,
+             "**Gate results** (written by the hand-off gate, not the builder -- rewritten on "
+             "every hand-off; a hand edit here does not survive the next one)",
+             f"- Head: `{report.head_sha}` at {now}"]
+    c1 = report.check1
+    if c1 is not None:
+        status = "PASS" if c1.ok else "FAIL"
+        lines.append(f"- Check 1 (new/changed test must fail without the change): {status} -- {c1.detail}")
+    c2 = report.check2
+    if c2 is not None:
+        status = "PASS" if c2.ok else "FAIL"
+        files = f" (files: {', '.join(c2.ran_files)})" if c2.ran_files else ""
+        lines.append(f"- Check 2 (results at head): {status} -- {c2.detail}{files}")
+    lines.append(_BLOCK_END)
+    return "\n".join(lines)
+
+
+def _rewrite_body(body: str, block: str) -> str:
+    """Replace an existing ``<!-- gate-results -->`` block in place, or append
+    one. ``block`` is substituted via a callable replacement so stray ``\\``
+    or ``\\g<...>`` sequences inside test output/details are never read as
+    backreferences by ``re.sub``."""
+    if _BLOCK_RE.search(body or ""):
+        return _BLOCK_RE.sub(lambda _m: block, body)
+    if not body:
+        return block + "\n"
+    sep = "\n" if body.endswith("\n\n") else ("\n\n" if not body.endswith("\n") else "\n")
+    return body + sep + block + "\n"
+
+
+def publish_results(repo: str, number: int, report: GateReport) -> None:
+    """Overwrite the PR body's gate-results block with ``report`` -- always,
+    whatever was there before (a stale head, or a block a human hand-edited)."""
+    pr = _gh_json(["pr", "view", str(number), "-R", repo, "--json", "body"])
+    new_body = _rewrite_body(pr.get("body") or "", render_results_block(report))
+    fd, body_path = tempfile.mkstemp(suffix=".md", text=True)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(new_body)
+        _run(["gh", "api", "-X", "PATCH", f"repos/{repo}/pulls/{number}",
+              "-F", f"body=@{body_path}"], timeout=30)
+    finally:
+        os.unlink(body_path)
