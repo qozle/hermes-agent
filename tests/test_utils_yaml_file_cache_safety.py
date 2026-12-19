@@ -96,14 +96,25 @@ def _nested_list_depth(value) -> int:
     return depth
 
 
-@pytest.mark.parametrize("depth", [600, 3000])
-def test_config_read_parses_deeply_nested_documents_like_dev(tmp_path, depth):
+@pytest.mark.parametrize("depth,refused", [(150, False), (3000, True)])
+def test_config_read_parses_deeply_nested_documents_like_dev(tmp_path, depth, refused):
     """The expansion-cap walk used to recurse once per nesting level with no cap of its own, so
     a document this deep raised ``RecursionError`` (not a ``YAMLError``) straight out of
-    ``load_yaml_file_readonly`` — a document dev parses without complaint, since only
-    ``MAX_YAML_DOCUMENT_BYTES`` and ``MAX_YAML_MERGE_EXPANSIONS`` are meant to refuse anything,
-    and this shape (no repeated references anywhere) trips neither."""
+    ``load_yaml_file_readonly``. #42's ``MAX_YAML_NESTING_DEPTH`` narrows the contract #35 set
+    here: a document below the cap still parses like dev without complaint (this shape has no
+    repeated references anywhere, so neither ``MAX_YAML_DOCUMENT_BYTES`` nor
+    ``MAX_YAML_MERGE_EXPANSIONS`` trips either) — but one that nests past the cap is now refused
+    by name (``YamlSafetyError``, naming "nesting depth") instead of parsed. That is not a
+    regression: measured with the cap stubbed out, in fresh subprocesses, a document this deep
+    stops surviving this tree's own recursive consumers long before it reaches depths like 3000 —
+    ``hermes_yaml.safe_dump`` first raises ``RecursionError`` at depth 331, ``copy.deepcopy`` at
+    500 — so refusing at parse time is strictly better than handing a caller an object that
+    breaks on first use downstream."""
     path = tmp_path / "config.yaml"
     path.write_text("a: " + "[" * depth + "]" * depth + "\n", encoding="utf-8")
+    if refused:
+        with pytest.raises(hermes_yaml.YamlSafetyError, match="nesting depth"):
+            utils.load_yaml_file_readonly(path)
+        return
     data = utils.load_yaml_file_readonly(path)
     assert _nested_list_depth(data["a"]) == depth

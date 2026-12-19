@@ -93,6 +93,16 @@ MAX_YAML_MERGE_EXPANSIONS = 20_000
 # composer would recurse one frame into right after it — both are reading the identical token
 # stream. Measured: the deepest of 1,667 YAML documents in this tree is 23 levels (largest real
 # config ~27 KB at 12); 200 leaves roughly an order of magnitude of headroom over that.
+#
+# The cap is bounded above, not just below, by this tree's own recursive consumers of a parsed
+# document: with this check stubbed out, in fresh subprocesses, a document that loads fine stops
+# surviving those consumers within a few hundred levels — measured (bisected) on python 3.14.9,
+# ``hermes_yaml.safe_dump`` first raises ``RecursionError`` at depth 331 and ``copy.deepcopy`` at
+# depth 500; on python 3.11.15 the same bisection lands within one level (331 / 499) — both
+# python versions fail well under a few thousand. Raising this cap enough to keep a
+# several-thousand-level document parsing would just hand callers an object that breaks the
+# first time anything walks or dumps it, so 200 is chosen to sit under both of those failure
+# points with headroom, not only under the deepest real document on disk.
 MAX_YAML_NESTING_DEPTH = 200
 
 
