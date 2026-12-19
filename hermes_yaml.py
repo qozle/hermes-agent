@@ -8,8 +8,8 @@ from io import StringIO
 from typing import Any, IO, overload
 
 from ruamel.yaml import YAML
-from ruamel.yaml.constructor import SafeConstructor
 from ruamel.yaml.error import YAMLError
+from ruamel.yaml.nodes import MappingNode, SequenceNode
 from ruamel.yaml.resolver import VersionedResolver
 
 
@@ -20,13 +20,30 @@ class _Yaml11Resolver(VersionedResolver):
         return (1, 1)
 
 
-# safe_load had no byte cap and no bound on merge-key/alias expansion: ruamel's safe constructor
-# re-flattens a merge key's (``<<``) referenced mapping at every place it is referenced, so N
-# nested levels of ``<<: [*prev, *prev]`` cost roughly O(2**N) construction time — measured on
-# this tree: a ~270-byte nested-merge document took over 25s, doubling roughly every 2 levels,
-# with no cap stopping it. These two numbers are the whole defense for every caller of
+# safe_load had no byte cap and no bound on merge-key/alias expansion: ruamel shares one Node
+# object between every place an anchor is referenced (compose-time identity), which keeps a
+# *parse* cheap, but a merge key physically copies the referenced mapping's entries at every
+# place it is merged in (``flatten_mapping``), and any plain non-sharing walk of the parsed
+# result (``hermes_cli.config._expand_env_vars`` rebuilds every list/dict it visits) re-expands
+# a shared alias at every reference instead of once — so N nested levels of ``<<: [*prev,
+# *prev]`` *or* of plain ``[*prev, *prev, ...]`` aliasing cost roughly O(k**N) one way or the
+# other, with no cap stopping it. These two numbers are the whole defense for every caller of
 # ``safe_load`` (config, plugin manifests, skill frontmatter, downloaded feeds/packs) and are
 # named together here deliberately, so a change to one is reviewed against the other.
+#
+# Merge-key curve (``<<: [*prev, *prev]`` nested N levels, direct ``hermes_yaml.safe_load`` call,
+# dev 36362867, python3 3.14.9, ruamel 0.18.16 — this growth is in ruamel's own construction, so
+# it is unchanged by this module; only the cap below stops it):
+#   215 bytes ->  0.004s   305 bytes ->  0.109s   395 bytes ->  4.121s
+#   260 bytes ->  0.018s   350 bytes ->  0.712s   440 bytes -> 25.234s
+#
+# Alias-only curve (no ``<<`` at all — a list of 10 references to the previous level's list,
+# nested N levels, measured through the real ``hermes_cli.config.load_config()`` with a temp
+# HERMES_HOME, this tree, same interpreter/library versions): 322 bytes 1.4s, 374 bytes 11.2s,
+# 426 bytes killed at a 6 GB memory cap, 478 bytes still running at 60s. ``safe_load`` itself
+# stays fast on this shape (sharing keeps the *parse* cheap, per above) — the cost appears one
+# layer up, in a caller that does not preserve that sharing, which is why the bound has to live
+# here rather than in each such caller.
 #
 # MAX_YAML_DOCUMENT_BYTES: the largest legitimate document this tree produces is a fully
 # populated config.yaml with every commented example section (~27 KB, measured by calling
@@ -36,13 +53,14 @@ class _Yaml11Resolver(VersionedResolver):
 # locales) while still refusing anything resembling a multi-megabyte feed or a dumped database.
 MAX_YAML_DOCUMENT_BYTES = 2 * 1024 * 1024
 
-# MAX_YAML_MERGE_EXPANSIONS: cumulative count of mapping entries ever produced by merge-key
-# (``<<``) flattening in one parse (see ``_BoundedSafeConstructor`` below). Legitimate merge-key
-# use (a handful of "defaults" blocks referenced by a few profiles) produces a few dozen entries
-# at most; 20,000 is far beyond that while aborting a doubling-per-level merge bomb in well under
-# a tenth of a second regardless of how many levels the document declares — measured: a
-# 30-level bomb (astronomically expensive to fully materialize) is refused in ~0.03s at this cap,
-# vs. 25s+ unbounded at far fewer levels.
+# MAX_YAML_MERGE_EXPANSIONS: the cap used by ``_check_expansion_cap`` below — one number for
+# both merge keys (``<<``) and plain aliases, counted on the *composed* node graph before any
+# construction happens (see that function's docstring for how the count is built). Legitimate
+# reuse (a handful of "defaults" blocks referenced by a few profiles, an ordinary anchor used a
+# few dozen times) stays far under this; 20,000 aborts a doubling-per-level bomb of either shape
+# in well under a tenth of a second regardless of how many levels the document declares —
+# measured: both curves above are refused in well under 0.1s at this cap, at a level far short
+# of where either one becomes expensive unbounded.
 MAX_YAML_MERGE_EXPANSIONS = 20_000
 
 
@@ -56,71 +74,112 @@ class YamlSafetyError(YAMLError):
     """
 
 
-class _BoundedSafeConstructor(SafeConstructor):
-    """``SafeConstructor`` with a running cap on merge-key (``<<``) expansion.
-
-    ``flatten_mapping`` is the single place ruamel copies a merge source's entries into the
-    mapping being built, so wrapping it (rather than reimplementing its mapping/sequence
-    branches) charges every recursive call the same way, however it is reached. The charge is
-    the *actual growth* in ``node.value`` for this node: a node reached a second time through
-    another alias (anchor reuse — legitimate and common) costs nothing extra, because its merge
-    key was already consumed on the first visit and there is nothing left to flatten; what gets
-    charged is real materialized growth, which is exactly what a merge bomb's doubling produces.
-    The charge is a per-instance counter (never a module global), so concurrent safe_load calls on
-    different threads never share state.
-    """
-
-    def flatten_mapping(self, node: Any) -> Any:
-        before = len(node.value)
-        result = super().flatten_mapping(node)
-        added = len(node.value) - before
-        if added > 0:
-            charged = getattr(self, "_yaml_merge_charged", 0) + added
-            self._yaml_merge_charged = charged
-            if charged > MAX_YAML_MERGE_EXPANSIONS:
-                raise YamlSafetyError(
-                    f"YAML document refused: merge-key (\"<<\") expansion exceeds the "
-                    f"{MAX_YAML_MERGE_EXPANSIONS}-entry cap"
-                )
-        return result
+def _measured_bytes(document: str | bytes) -> int:
+    """Bytes *document* represents — encode ``str`` to UTF-8 so the count matches
+    ``MAX_YAML_DOCUMENT_BYTES``'s own unit. ``len()`` of a ``str`` counts code points, which
+    undercounts multi-byte UTF-8 content against a cap named in bytes."""
+    return len(document) if isinstance(document, bytes) else len(document.encode("utf-8"))
 
 
 def _check_byte_cap(document: str | bytes) -> None:
-    size = len(document)
+    size = _measured_bytes(document)
     if size > MAX_YAML_DOCUMENT_BYTES:
         raise YamlSafetyError(
             f"YAML document refused: {size} bytes exceeds the {MAX_YAML_DOCUMENT_BYTES}-byte cap"
         )
 
 
+def _read_bounded(stream: IO[str] | IO[bytes]) -> str | bytes:
+    """Read at most ``MAX_YAML_DOCUMENT_BYTES + 1`` units (bytes or characters, matching the
+    stream's own mode) instead of a bare ``stream.read()``, which pulls a file of any size into
+    memory before the byte cap is ever checked. A stream shorter than the cap is read in full,
+    same as before; one that reaches the cap stops there and is refused by ``_check_byte_cap``
+    without ever reading further."""
+    return stream.read(MAX_YAML_DOCUMENT_BYTES + 1)
+
+
 def _named(exc: YamlSafetyError, source: str | None) -> YamlSafetyError:
     return YamlSafetyError(f"{exc} (source: {source})") if source else exc
+
+
+def _charge_expansion(node: Any, memo: dict[int, int], charged: list[int]) -> int:
+    """Depth-first size of a composed (pre-construction) YAML node, memoized by node identity,
+    charging ``charged[0]`` for every *repeat* reference to an already-visited node — a second
+    alias to the same anchor, a merge key (``<<``) pulling the same anchor back in — and raising
+    once that running total exceeds ``MAX_YAML_MERGE_EXPANSIONS``.
+
+    A node's "size" is 1 for a scalar, or 1 plus its children's sizes for a mapping/sequence —
+    the size a *non-sharing* walk (``_expand_env_vars``, or ruamel's own merge-key flattening)
+    would pay to rebuild it. The first time a node is reached, that cost is free (it is ordinary
+    document size, charged nowhere) and its size is cached. Every later reference to the exact
+    same node re-adds the cached size to ``charged`` instead of recursing again — recursing again
+    would make *this check itself* exponential, and skipping the charge entirely would let a
+    merge/alias bomb through, since its only "crime" is being referenced many times. A document
+    with no repeated references anywhere — however large — therefore costs nothing here beyond
+    its own node count (already bounded separately by ``MAX_YAML_DOCUMENT_BYTES``); only reuse
+    is charged, which is exactly what makes ``<<: [*prev, *prev]`` and plain ``[*prev, *prev,
+    ...]`` aliasing double the charge every level.
+
+    Each node's own cached size is clamped to ``MAX_YAML_MERGE_EXPANSIONS + 1`` so a charge that
+    is already astronomically large (true for a document many levels past the cap) never forces
+    the running sums into slow arbitrary-precision arithmetic.
+    """
+    key = id(node)
+    cached = memo.get(key)
+    if cached is not None:
+        charged[0] += cached
+        if charged[0] > MAX_YAML_MERGE_EXPANSIONS:
+            raise YamlSafetyError(
+                f"YAML document refused: merge-key/alias expansion exceeds the "
+                f"{MAX_YAML_MERGE_EXPANSIONS}-entry cap"
+            )
+        return cached
+    if isinstance(node, MappingNode):
+        size = 1
+        for key_node, value_node in node.value:
+            size += _charge_expansion(key_node, memo, charged)
+            size += _charge_expansion(value_node, memo, charged)
+    elif isinstance(node, SequenceNode):
+        size = 1 + sum(_charge_expansion(item, memo, charged) for item in node.value)
+    else:
+        size = 1
+    memo[key] = min(size, MAX_YAML_MERGE_EXPANSIONS + 1)
+    return memo[key]
+
+
+def _check_expansion_cap(root: Any) -> None:
+    if root is not None:
+        _charge_expansion(root, {}, [0])
 
 
 def _load(document: str | bytes, *, pure: bool) -> Any:
     yaml = YAML(typ="safe", pure=pure)
     yaml.version = (1, 1)
-    yaml.Constructor = _BoundedSafeConstructor
-    return yaml.load(document)
+    root = yaml.compose(document)
+    _check_expansion_cap(root)
+    if root is None:
+        return None
+    return yaml.constructor.construct_document(root)
 
 
 def safe_load(stream: str | bytes | IO[str] | IO[bytes], *, source: str | None = None) -> Any:
     """Read standard YAML data; existing configs use YAML 1.1 booleans.
 
     Bounded on two axes before anything is materialized into Python objects:
-    ``MAX_YAML_DOCUMENT_BYTES`` refuses an oversized document outright, and
-    ``MAX_YAML_MERGE_EXPANSIONS`` aborts a merge-key/alias bomb partway through construction
-    instead of letting it grow exponentially (see the constants above for the measurements both
-    numbers came from). *source* names the path or URL the document came from, for the refusal
-    message only — pass it when the caller has one.
+    ``MAX_YAML_DOCUMENT_BYTES`` refuses an oversized document outright — read at most that many
+    bytes from the stream, never the whole thing — and ``MAX_YAML_MERGE_EXPANSIONS`` refuses a
+    merge-key/alias bomb on the composed node graph before construction even starts, instead of
+    letting it grow exponentially (see the constants above for the measurements both numbers
+    came from). *source* names the path or URL the document came from, for the refusal message
+    only — pass it when the caller has one.
 
     The pure parser defines what parses: Windows ARM64 has no C extension, and libyaml rejects
     documents the pure parser accepts (``[{url: http://h}]``), so a C rejection is re-read pure.
     A refusal from either bound above is never retried under the other parser: both run the
-    identical bounded constructor, so a retry would only re-spend the same bounded cost for the
-    same refusal.
+    identical bounded compose-then-construct path, so a retry would only re-spend the same
+    bounded cost for the same refusal.
     """
-    document = stream if isinstance(stream, (str, bytes)) else stream.read()
+    document = stream if isinstance(stream, (str, bytes)) else _read_bounded(stream)
     try:
         _check_byte_cap(document)
         return _load(document, pure=False)
