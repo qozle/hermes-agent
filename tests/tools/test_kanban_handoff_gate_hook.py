@@ -215,3 +215,152 @@ def test_complete_skips_the_gate_for_an_ordinary_card(monkeypatch, tmp_path):
     out = json.loads(registry.dispatch("kanban_complete", {"summary": "done, PR #1"}))
     assert "error" not in out, out
     assert calls == []
+
+
+# ---------------------------------------------------------------------------
+# Finding 3 (card t_207a13df): a split continuation of a review-loop fix card
+# is an ordinary worker-created card whose sole parent is the review-loop
+# card -- kanban_tools._completing_task_is_review_loop_work walks that chain.
+
+def test_complete_runs_the_gate_for_a_continuation_of_a_review_loop_card(monkeypatch, tmp_path):
+    """A continuation card (created_by != "review-loop") whose SOLE parent IS
+    a review-loop card must still be gated on kanban_complete -- the exact
+    shape observed on card t_39fdbc2d (parent t_fd92767d), which was NOT
+    gated before this fix."""
+    _init_board(tmp_path, monkeypatch)
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    with kbc.connect() as conn:
+        fix_card = kb.create_task(
+            conn, title="Round 1 fixes: x", assignee="sonnet-x", created_by="review-loop")
+        # The real sequence: the fix card itself completes (handing its own
+        # run off) before the continuation it spawned is ever claimed for a
+        # NEW run -- kanban_complete refuses a child whose parent is not yet
+        # done/archived (unsatisfied_parents), so the fix card must be done
+        # here too, not just linked.
+        assert kb.complete_task(conn, fix_card, summary="done, see continuation") is True
+        continuation = kb.create_task(
+            conn, title="Round 1 fixes continuation: x", assignee="sonnet-x")
+        claimed = kb.claim_task(conn, continuation)
+        assert claimed is not None
+        run_id = claimed.current_run_id
+        # Attached AFTER the child is already claimed/running, same as a real
+        # split hand-off -- link_tasks refuses a running child unless the
+        # caller supplies its own current run id.
+        kb.link_tasks(conn, parent_id=fix_card, child_id=continuation,
+                       expected_child_run_id=run_id)
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", continuation)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+
+    from tools.registry import registry
+    calls = _gate_spy(monkeypatch)
+    out = json.loads(registry.dispatch("kanban_complete", {"summary": "pushed, PR #1"}))
+    assert "error" not in out, out
+    assert len(calls) == 1
+
+
+def test_complete_runs_the_gate_two_levels_up_the_continuation_chain(monkeypatch, tmp_path):
+    """A continuation of a continuation still finds the review-loop ancestor
+    at depth 2."""
+    _init_board(tmp_path, monkeypatch)
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    with kbc.connect() as conn:
+        fix_card = kb.create_task(
+            conn, title="Round 1 fixes: x", assignee="sonnet-x", created_by="review-loop")
+        assert kb.complete_task(conn, fix_card, summary="done, see continuation") is True
+        continuation_1 = kb.create_task(
+            conn, title="Round 1 fixes continuation (part 2/3): x", assignee="sonnet-x")
+        claimed_1 = kb.claim_task(conn, continuation_1)
+        assert claimed_1 is not None
+        kb.link_tasks(conn, parent_id=fix_card, child_id=continuation_1,
+                       expected_child_run_id=claimed_1.current_run_id)
+        # continuation_1 itself splits again: it must finish (its own parent,
+        # fix_card, is already done) before continuation_2 can be completed.
+        assert kb.complete_task(conn, continuation_1, summary="split again, see continuation",
+                                 expected_run_id=claimed_1.current_run_id) is True
+        continuation_2 = kb.create_task(
+            conn, title="Round 1 fixes continuation (part 3/3): x", assignee="sonnet-x")
+        claimed_2 = kb.claim_task(conn, continuation_2)
+        assert claimed_2 is not None
+        run_id = claimed_2.current_run_id
+        kb.link_tasks(conn, parent_id=continuation_1, child_id=continuation_2,
+                       expected_child_run_id=run_id)
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", continuation_2)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+
+    from tools.registry import registry
+    calls = _gate_spy(monkeypatch)
+    out = json.loads(registry.dispatch("kanban_complete", {"summary": "pushed, PR #1"}))
+    assert "error" not in out, out
+    assert len(calls) == 1
+
+
+def test_complete_skips_the_gate_for_an_ordinary_card_with_an_ordinary_parent(monkeypatch, tmp_path):
+    """The walk does not just gate \"has any parent\": an ordinary card
+    (created_by != "review-loop") whose sole parent is ALSO an ordinary card
+    must not be gated."""
+    _init_board(tmp_path, monkeypatch)
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    with kbc.connect() as conn:
+        ordinary_parent = kb.create_task(conn, title="an earlier ordinary card", assignee="sonnet-x")
+        kb.complete_task(conn, ordinary_parent, summary="done")
+        child = kb.create_task(conn, title="ordinary continuation-shaped card",
+                                assignee="sonnet-x", parents=[ordinary_parent])
+        claimed = kb.claim_task(conn, child)
+        assert claimed is not None
+        run_id = claimed.current_run_id
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", child)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+
+    from tools.registry import registry
+    calls = _gate_spy(monkeypatch)
+    out = json.loads(registry.dispatch("kanban_complete", {"summary": "done, PR #1"}))
+    assert "error" not in out, out
+    assert calls == []
+
+
+def test_completing_task_is_review_loop_work_unit(monkeypatch, tmp_path):
+    """Direct unit coverage of the walk itself (card t_207a13df finding 3),
+    independent of the registry wiring above: the review-loop card itself
+    (depth 0), a continuation (depth 1), a continuation of a continuation
+    (depth 2), an unrelated card with no parent, and a fork to two parents
+    (not this shape -- stops rather than guessing)."""
+    _init_board(tmp_path, monkeypatch)
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    with kbc.connect() as conn:
+        fix_card = kb.create_task(
+            conn, title="Round 1 fixes: x", assignee="sonnet-x", created_by="review-loop")
+        assert kanban_tools._completing_task_is_review_loop_work(kb, conn, fix_card) is True
+
+        continuation_1 = kb.create_task(conn, title="cont 1", assignee="sonnet-x")
+        c1_claimed = kb.claim_task(conn, continuation_1)
+        kb.link_tasks(conn, parent_id=fix_card, child_id=continuation_1,
+                       expected_child_run_id=c1_claimed.current_run_id)
+        assert kanban_tools._completing_task_is_review_loop_work(kb, conn, continuation_1) is True
+
+        assert kb.complete_task(conn, fix_card, summary="done") is True
+        assert kb.complete_task(conn, continuation_1, summary="split",
+                                 expected_run_id=c1_claimed.current_run_id) is True
+        continuation_2 = kb.create_task(conn, title="cont 2", assignee="sonnet-x")
+        c2_claimed = kb.claim_task(conn, continuation_2)
+        kb.link_tasks(conn, parent_id=continuation_1, child_id=continuation_2,
+                       expected_child_run_id=c2_claimed.current_run_id)
+        assert kanban_tools._completing_task_is_review_loop_work(kb, conn, continuation_2) is True
+
+        no_parent = kb.create_task(conn, title="unrelated", assignee="sonnet-x")
+        assert kanban_tools._completing_task_is_review_loop_work(kb, conn, no_parent) is False
+
+        parent_a = kb.create_task(conn, title="parent a", assignee="sonnet-x")
+        kb.complete_task(conn, parent_a, summary="done")
+        parent_b = kb.create_task(
+            conn, title="parent b", assignee="sonnet-x", created_by="review-loop")
+        kb.complete_task(conn, parent_b, summary="done")
+        forked = kb.create_task(conn, title="forked", assignee="sonnet-x",
+                                 parents=[parent_a, parent_b])
+        assert kanban_tools._completing_task_is_review_loop_work(kb, conn, forked) is False

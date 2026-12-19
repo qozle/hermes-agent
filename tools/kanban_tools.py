@@ -751,10 +751,13 @@ def _handle_complete(args: dict, **kw) -> str:
     # "review-loop"`, see `_open_review_fix_card`) ends with kanban_complete,
     # never kanban_request_review, so the hand-off gate must also run there --
     # same ordering as _handle_request_review, a quick read then the slow gate
-    # call outside any held board connection.
+    # call outside any held board connection. Finding 3 (card t_207a13df): a
+    # split continuation of such a card is itself an ordinary worker-created
+    # card, so the check walks its one-parent chain -- see
+    # _completing_task_is_review_loop_work.
     with _board(args.get("board")) as (kb, conn):
-        precheck_task = kb.get_task(conn, tid)
-    if precheck_task is not None and precheck_task.created_by == "review-loop":
+        gate_applies = _completing_task_is_review_loop_work(kb, conn, tid)
+    if gate_applies:
         metadata = _apply_handoff_gate((summary or result or "").strip(), metadata)
     with _board(args.get("board")) as (kb, conn):
         # Goal-mode pre-completion judge gate (Issue #38367). Prevent workers from bypassing the auxiliary
@@ -884,6 +887,41 @@ def _handle_schedule(args: dict, **kw) -> str:
             conn, tid, reason=reason, expected_run_id=_worker_run_id(tid))
         _check(ok, f"could not schedule {tid} (unknown id or not in todo/ready/running/blocked)")
         return _ok_landed(kb, conn, tid, "scheduled", reason=reason)
+
+
+def _completing_task_is_review_loop_work(kb, conn, task_id: str, max_hops: int = 10) -> bool:
+    """Whether ``task_id`` is a Round-N fixes card (``created_by ==
+    "review-loop"``, see ``_open_review_fix_card``) or a continuation of one.
+
+    Card t_207a13df finding 3: when such a card splits on context budget, the
+    continuation card it opens via ``kanban_create`` is an ordinary
+    worker-created card (``created_by`` = the splitting session's own
+    identity, e.g. ``"sonnet-x"``) whose SOLE ``parents`` entry is the
+    review-loop card it continues -- this exact shape was observed on card
+    t_39fdbc2d (parent t_fd92767d, created_by "sonnet-x", NOT gated when it
+    completed, before this fix). Walk that one-parent chain upward: an
+    ancestor whose own ``created_by == "review-loop"`` means ``task_id`` IS
+    this shape (gate it); running out of parents, or a fork to more than one
+    parent, means it is not (not gated via this path -- an ordinary card with
+    an ordinary parent must not be gated just because it HAS a parent).
+    Bounded at ``max_hops`` against a pathological cycle.
+    """
+    seen: set = set()
+    current = task_id
+    for _ in range(max_hops):
+        if current in seen:
+            return False
+        seen.add(current)
+        task = kb.get_task(conn, current)
+        if task is None:
+            return False
+        if task.created_by == "review-loop":
+            return True
+        parents = kb.parent_ids(conn, current)
+        if len(parents) != 1:
+            return False
+        current = parents[0]
+    return False
 
 
 def _apply_handoff_gate(summary: str, metadata: Optional[dict]) -> Optional[dict]:

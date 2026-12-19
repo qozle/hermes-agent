@@ -15,7 +15,8 @@ from pathlib import Path
 import pytest
 
 from hermes_cli import kanban_handoff_gate as gate
-from hermes_cli.kanban_handoff_gate_repos import RepoGateConfig, _is_py_test, _py_new_test_names
+from hermes_cli.kanban_handoff_gate_repos import (
+    RepoGateConfig, _bun_test_file, _is_py_test, _py_new_test_names, _ts_new_test_names)
 
 pytestmark = pytest.mark.platforms("linux", "macos")
 
@@ -555,3 +556,194 @@ def test_run_gate_reads_not_covered_when_only_other_test_files_changed(monkeypat
     assert report.ok is True
     assert report.check1 is not None
     assert report.check1.mode == "not-covered"
+
+
+# --------------------------------------------------------------------------
+# Card t_207a13df (round 2, findings 1/2/4): the commonest builder PR shape
+# is a brand-new module plus a brand-new test file importing it (or an
+# existing test file gaining an import of a brand-new name). At base the
+# whole file fails to even load -- two runner shapes must both read green.
+
+def test_check1_scenario_e_equivalent_new_module_plus_new_test_reads_green(tmp_path, scratch):
+    """pytest's shape: a collection/import error is ONE aggregate case
+    matching none of the diff's test names -- that alone is proof every
+    named test in the file fails at base, not "never ran at base -- no
+    report for it"."""
+    repo = _init_repo(tmp_path)
+    _write(repo, "tests/test_placeholder.py", "def test_placeholder():\n    assert True\n")
+    base = _commit(repo, "base")
+    _write(repo, "calc.py", "def mul(a, b):\n    return a * b\n")
+    _write(repo, "tests/test_calc.py",
+           "from calc import mul\n\n"
+           "def test_mul():\n    assert mul(2, 3) == 6\n")
+    head = _commit(repo, "add calc.py and a new test file importing it")
+
+    diff = gate._diff_name_status(repo, base, head)
+    test_files = sorted({p for s, p in diff if s != "D" and PY_CFG.is_test_file(p)})
+    result = gate._check1(PY_CFG, repo, scratch, sys.executable, base, head, test_files)
+
+    assert result.ok is True, result.detail
+
+
+def test_check1_scenario_h_equivalent_existing_file_gains_import_of_new_function(tmp_path, scratch):
+    """An EXISTING test file gains an import of a brand-new name: the import
+    line itself does not touch test_placeholder's own AST span, so only the
+    new test_mul counts as "changed" -- and the SAME collection-error shape
+    (calc.py does not exist at base) still reads green."""
+    repo = _init_repo(tmp_path)
+    _write(repo, "tests/test_calc.py", "def test_placeholder():\n    assert True\n")
+    base = _commit(repo, "base")
+    _write(repo, "calc.py", "def mul(a, b):\n    return a * b\n")
+    _write(repo, "tests/test_calc.py",
+           "from calc import mul\n\n"
+           "def test_placeholder():\n    assert True\n\n"
+           "def test_mul():\n    assert mul(2, 3) == 6\n")
+    head = _commit(repo, "existing test file gains an import of a brand-new function")
+
+    diff = gate._diff_name_status(repo, base, head)
+    test_files = sorted({p for s, p in diff if s != "D" and PY_CFG.is_test_file(p)})
+    result = gate._check1(PY_CFG, repo, scratch, sys.executable, base, head, test_files)
+
+    assert result.ok is True, result.detail
+
+
+BUN_CFG = RepoGateConfig(
+    repo="fixture/bun", language="bun/typescript", is_test_file=_bun_test_file,
+    build_cmd=lambda ctx, relpath, junit_path: [
+        "bun", "test", relpath, "--reporter=junit", f"--reporter-outfile={junit_path}"],
+    extract_new_test_names=_ts_new_test_names,
+)
+
+
+def test_check1_bun_shaped_new_module_plus_new_test_reads_green_via_lazy_head_check(tmp_path, scratch):
+    """bun's shape: an import failure writes NO report at all (unlike
+    pytest's one aggregate case) -- indistinguishable, on its own, from a
+    runner broken at both ends. This exercises the lazy head-worktree check
+    (``_file_has_report_at_head``): the SAME file DOES report real cases once
+    it is runnable at head, which is what proves "no report at base" is a
+    genuine load failure here, not a broken runner."""
+    repo = _init_repo(tmp_path)
+    _write(repo, "placeholder.test.ts",
+           "import { test, expect } from \"bun:test\";\n\n"
+           "test(\"placeholder\", () => {\n  expect(true).toBe(true);\n});\n")
+    base = _commit(repo, "base")
+    _write(repo, "calc.ts",
+           "export function mul(a: number, b: number): number {\n  return a * b;\n}\n")
+    _write(repo, "calc.test.ts",
+           "import { test, expect } from \"bun:test\";\n"
+           "import { mul } from \"./calc\";\n\n"
+           "test(\"mul works\", () => {\n  expect(mul(2, 3)).toBe(6);\n});\n")
+    head = _commit(repo, "add calc.ts and a new test file importing it")
+
+    diff = gate._diff_name_status(repo, base, head)
+    test_files = sorted({p for s, p in diff if s != "D" and BUN_CFG.is_test_file(p)})
+    result = gate._check1(BUN_CFG, repo, scratch, sys.executable, base, head, test_files)
+
+    assert result.ok is True, result.detail
+
+
+def test_check2_standard_test_files_runs_the_real_whole_suite(tmp_path, scratch):
+    """Round 2 finding 2, proven against the REAL
+    GATE_REPOS["qozle/new-wall-of-cats"] config (not a fixture copy): a PR
+    touching NO test file at all still gets real coverage from the repo's
+    own standard_test_files -- the standard command runs and reports real
+    passed/failed counts for a file the PR's own diff never named."""
+    cfg = gate.GATE_REPOS["qozle/new-wall-of-cats"]
+    repo = _init_repo(tmp_path)
+    _write(repo, "test/sample.test.ts",
+           "import { test, expect } from \"bun:test\";\n\n"
+           "test(\"sample passes\", () => {\n  expect(1 + 1).toBe(2);\n});\n")
+    head = _commit(repo, "add a standalone test, no external imports, no node_modules needed")
+
+    result = gate._check2(cfg, repo, scratch, sys.executable, head, [])
+
+    assert result.ok is True, result.detail
+    assert result.passed == 1
+    assert result.ran_files == ["test/sample.test.ts"]
+
+
+def test_ts_new_test_names_detects_body_only_edit_sibling_never_flagged(tmp_path):
+    """TS-side equivalent of the Python AST scenario A test (card t_fd92767d
+    finding 4, finding 5's explicit ask for one TS-span body-only-edit
+    test): a body-only edit to an EXISTING ``test(...)`` call -- its own
+    ``test(`` line itself untouched -- is still read as "changed" via the TS
+    span overlapping the diff's added lines; an untouched sibling test in
+    the same file is never flagged. Pure function, no bun needed."""
+    base_content = (
+        "import { test, expect } from \"bun:test\";\n\n"
+        "test(\"sibling untouched\", () => {\n  expect(true).toBe(true);\n});\n\n"
+        "test(\"body edited\", () => {\n  expect(true).toBe(true);\n});\n"
+    )
+    head_content = (
+        "import { test, expect } from \"bun:test\";\n\n"
+        "test(\"sibling untouched\", () => {\n  expect(true).toBe(true);\n});\n\n"
+        "test(\"body edited\", () => {\n  expect(true).toBe(true); // edited, def line untouched\n"
+        "});\n"
+    )
+
+    repo = _init_repo(tmp_path)
+    _write(repo, "calc.test.ts", base_content)
+    base = _commit(repo, "base")
+    _write(repo, "calc.test.ts", head_content)
+    head = _commit(repo, "body-only edit to 'body edited', its test( line untouched")
+    diff_text = gate._diff_file_text(repo, base, head, "calc.test.ts")
+
+    result = _ts_new_test_names(diff_text, head_content)
+
+    assert result == {"body edited": True}
+    assert "sibling untouched" not in result
+
+
+def test_check1_and_check2_real_security_feed_config_end_to_end(tmp_path, scratch):
+    """Round 2 finding 4 coverage: GATE_REPOS["qozle/security-feed"]'s real
+    RepoGateConfig (``uv run --no-project --with pytest``), invoked end to
+    end against a local git fixture -- not mocked -- for a genuine fix+test
+    pair."""
+    cfg = gate.GATE_REPOS["qozle/security-feed"]
+    repo = _init_repo(tmp_path)
+    _write(repo, "calc.py", "def add(a, b):\n    return a + b - 1\n")  # off-by-one bug
+    _write(repo, "tests/test_calc.py", "def test_placeholder():\n    assert True\n")
+    base = _commit(repo, "base")
+    _write(repo, "calc.py", "def add(a, b):\n    return a + b\n")  # fixed
+    _write(repo, "tests/test_calc.py",
+           "from calc import add\n\n"
+           "def test_placeholder():\n    assert True\n\n"
+           "def test_add_is_exact():\n    assert add(2, 2) == 4\n")
+    head = _commit(repo, "fix add() and prove it")
+
+    diff = gate._diff_name_status(repo, base, head)
+    test_files = sorted({p for s, p in diff if s != "D" and cfg.is_test_file(p)})
+
+    r1 = gate._check1(cfg, repo, scratch, sys.executable, base, head, test_files)
+    assert r1.ok is True, r1.detail
+
+    r2 = gate._check2(cfg, repo, scratch, sys.executable, head, test_files)
+    assert r2.ok is True, r2.detail
+    assert r2.passed == 2
+
+
+def test_check1_and_check2_real_mf_hermes_setup_config_end_to_end(tmp_path, scratch):
+    """Same as above, GATE_REPOS["qozle/mf-hermes-setup"]'s real
+    RepoGateConfig -- the same ``uv run --no-project --with pytest`` command
+    as security-feed."""
+    cfg = gate.GATE_REPOS["qozle/mf-hermes-setup"]
+    repo = _init_repo(tmp_path)
+    _write(repo, "calc.py", "def add(a, b):\n    return a + b - 1\n")  # off-by-one bug
+    _write(repo, "tests/test_calc.py", "def test_placeholder():\n    assert True\n")
+    base = _commit(repo, "base")
+    _write(repo, "calc.py", "def add(a, b):\n    return a + b\n")  # fixed
+    _write(repo, "tests/test_calc.py",
+           "from calc import add\n\n"
+           "def test_placeholder():\n    assert True\n\n"
+           "def test_add_is_exact():\n    assert add(2, 2) == 4\n")
+    head = _commit(repo, "fix add() and prove it")
+
+    diff = gate._diff_name_status(repo, base, head)
+    test_files = sorted({p for s, p in diff if s != "D" and cfg.is_test_file(p)})
+
+    r1 = gate._check1(cfg, repo, scratch, sys.executable, base, head, test_files)
+    assert r1.ok is True, r1.detail
+
+    r2 = gate._check2(cfg, repo, scratch, sys.executable, head, test_files)
+    assert r2.ok is True, r2.detail
+    assert r2.passed == 2
