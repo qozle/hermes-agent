@@ -453,3 +453,25 @@ class TestBoardMetadataMalformed:
         assert meta["slug"] == slug
         assert meta["archived"] is False
         assert "\xff" not in meta["name"]
+
+    def test_deeply_nested_json_returns_synthesized_default_entry(self, fresh_home):
+        """A ``board.json`` nested deep enough blows the interpreter's recursion limit while
+        ``json.loads`` walks it, raising ``RecursionError`` — a ``RuntimeError`` subclass, NOT a
+        ``ValueError`` one, so ``except (OSError, ValueError)`` does not catch it. Pre-fix this
+        escaped ``read_board_metadata`` as a bare traceback instead of yielding the synthesized
+        default entry, breaking every caller the docstring promises a cover for (the board list,
+        the archived check, ``default_workdir``, ...).
+
+        Built with string repetition, never Python-level recursion, so a broken guard fails this
+        test instead of wedging the whole suite.
+        """
+        slug = "deepnest"
+        path = kb.board_metadata_path(slug)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("[" * 100_000 + "]" * 100_000, encoding="utf-8")
+
+        meta = kb.read_board_metadata(slug)
+        assert meta["slug"] == slug
+        assert meta["archived"] is False
+        assert meta["db_path"]
+        assert meta["name"]  # the synthesized title-cased slug, not whatever the file held

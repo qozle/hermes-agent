@@ -28,7 +28,9 @@ def _load_cron_jobs_doc(path: Path) -> Optional[Any]:
     try:
         with open(path, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError, RecursionError):
+        # RecursionError (deeply nested JSON blowing the interpreter's recursion limit) is
+        # the same "cannot parse" case as a JSONDecodeError: never raise out of a doc load.
         return None
     if isinstance(data, dict):
         jobs = data.get("jobs", [])

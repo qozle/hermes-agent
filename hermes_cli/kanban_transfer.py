@@ -222,7 +222,9 @@ def _read_board_metadata(path: Path) -> dict[str, Any]:
     """Read an archive's ``board.json``, tolerating a missing/broken file."""
     try:
         raw = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError, RecursionError):
+        # RecursionError (deeply nested JSON) is the same "broken file" case as a
+        # JSONDecodeError — a hostile or corrupt import archive must not crash the importer.
         return {}
     return raw if isinstance(raw, dict) else {}
 

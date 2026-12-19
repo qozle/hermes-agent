@@ -245,7 +245,9 @@ def _read_desired_state(profile_dir: Path) -> str | None:
         return None
     try:
         data = json.loads(state_file.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError, RecursionError):
+        # RecursionError: a pathologically deep-nested file is "unparseable" too — the
+        # docstring's "a corrupt file can't bork boot" promise must cover it as well.
         log.warning("could not read %s; treating as no prior state", state_file)
         return None
     desired_state = data.get("desired_state")
