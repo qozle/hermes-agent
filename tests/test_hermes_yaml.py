@@ -328,14 +328,136 @@ def test_deeply_nested_feed_through_parse_feed_yml_cannot_crash_the_interpreter(
     assert "REFUSED" in result.stdout
 
 
+# --- Round 2: F2169 bracket-free bypasses -- the depth *scan* undercounted to 0 on any shape
+# that never uses a literal '[' or '{', letting the same SIGSEGV through on three more document
+# shapes the regression tests above never exercised. Fixed by measuring depth on the real
+# parser's own event stream (see ``hermes_yaml._scan_nesting_depth``) instead of a text scan, so
+# there is no longer a separate "what the scan sees" to fool -- every shape below is refused for
+# the same reason the flow-sequence shape above already was.
+
+
+def test_compact_block_sequence_bypass_cannot_crash_the_interpreter():
+    """F2169 round 2, shape (a): a compact block sequence (``"- " * N``) nests with no bracket
+    at all, at the same 2-bytes-per-level cost as a flow sequence. The pre-round-2 text scan
+    counted only ``[``/``{`` and measured this shape as depth 0 -- never refusing it -- so it
+    reached ruamel's composer and crashed with a bare SIGSEGV (exit -11, no Python exception) on
+    python 3.11.15, measured through this exact caller before the fix."""
+    code = (
+        "import hermes_yaml as yaml\n"
+        "doc = '- ' * 29_000 + 'x' + chr(10)\n"
+        "try:\n"
+        "    yaml.safe_load(doc, source='/fake/feed.yml')\n"
+        "except yaml.YamlSafetyError as exc:\n"
+        "    assert '/fake/feed.yml' in str(exc)\n"
+        "    assert 'nesting depth' in str(exc)\n"
+        "    print('REFUSED')\n"
+        "else:\n"
+        "    raise SystemExit('safe_load did not refuse the document')\n"
+    )
+    result = _run_isolated(code)
+    assert result.returncode == 0, (
+        f"child exited {result.returncode} (negative means killed by signal "
+        f"{-result.returncode if result.returncode < 0 else 'n/a'}); "
+        f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+    assert "REFUSED" in result.stdout
+
+
+def test_apostrophe_in_plain_scalar_bypass_cannot_crash_the_interpreter():
+    """F2169 round 2, shape (b): an apostrophe inside an ordinary plain scalar (``don't``) is
+    legal YAML -- a quote only delimits a scalar at its *start* -- but the pre-round-2 text scan
+    entered quoted-scalar state on ANY quote character anywhere, so every following bracket was
+    skipped as if it were inside a string, undercounting this unbalanced 29,012-byte document to
+    depth 0 and letting it reach the composer, which crashed with a bare SIGSEGV on python
+    3.11.15 through this exact caller before the fix."""
+    code = (
+        "import hermes_yaml as yaml\n"
+        "doc = \"a: don't\\nb: \" + '[' * 29_000\n"
+        "try:\n"
+        "    yaml.safe_load(doc, source='/fake/feed.yml')\n"
+        "except yaml.YamlSafetyError as exc:\n"
+        "    assert '/fake/feed.yml' in str(exc)\n"
+        "    assert 'nesting depth' in str(exc)\n"
+        "    print('REFUSED')\n"
+        "else:\n"
+        "    raise SystemExit('safe_load did not refuse the document')\n"
+    )
+    result = _run_isolated(code)
+    assert result.returncode == 0, (
+        f"child exited {result.returncode} (negative means killed by signal "
+        f"{-result.returncode if result.returncode < 0 else 'n/a'}); "
+        f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+    assert "REFUSED" in result.stdout
+
+
+def test_block_scalar_quote_bypass_cannot_crash_the_interpreter():
+    """F2169 round 2, shape (b continued): a lone apostrophe inside a literal block scalar's
+    content (``a: |\\n  '``) is plain text, not a delimiter, but the pre-round-2 scan could not
+    tell block-scalar content from a quoted-scalar start either, so it opened the same never-
+    closed quote state and skipped every bracket after it the same way -- another unbalanced
+    29,012-byte document the old scan measured as depth 0, crashing the composer with SIGSEGV on
+    python 3.11.15 through this exact caller before the fix."""
+    code = (
+        "import hermes_yaml as yaml\n"
+        "doc = \"a: |\\n  '\\nb: \" + '[' * 29_000\n"
+        "try:\n"
+        "    yaml.safe_load(doc, source='/fake/feed.yml')\n"
+        "except yaml.YamlSafetyError as exc:\n"
+        "    assert '/fake/feed.yml' in str(exc)\n"
+        "    assert 'nesting depth' in str(exc)\n"
+        "    print('REFUSED')\n"
+        "else:\n"
+        "    raise SystemExit('safe_load did not refuse the document')\n"
+    )
+    result = _run_isolated(code)
+    assert result.returncode == 0, (
+        f"child exited {result.returncode} (negative means killed by signal "
+        f"{-result.returncode if result.returncode < 0 else 'n/a'}); "
+        f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+    assert "REFUSED" in result.stdout
+
+
+def test_compact_block_sequence_bypass_through_parse_feed_yml_cannot_crash_the_interpreter():
+    """F2169 round 2, shape (a) through the real caller the card names: a downloaded update
+    feed built entirely from compact block sequences (no bracket at all) must return a reason,
+    never crash the update check -- this exact body exited -11 (SIGSEGV) through
+    ``parse_feed_yml`` on python 3.11.15 before the fix."""
+    code = (
+        "from hermes_cli.plugins_updates import parse_feed_yml\n"
+        "doc = 'version: 1.0\\nz:\\n' + '- ' * 29_000 + 'x' + chr(10)\n"
+        "try:\n"
+        "    parse_feed_yml(doc, source='https://example.invalid/feed.yml')\n"
+        "except ValueError as exc:\n"
+        "    assert 'invalid feed YAML' in str(exc)\n"
+        "    print('REFUSED')\n"
+        "else:\n"
+        "    raise SystemExit('parse_feed_yml did not refuse the document')\n"
+    )
+    result = _run_isolated(code)
+    assert result.returncode == 0, (
+        f"child exited {result.returncode}; stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+    assert "REFUSED" in result.stdout
+
+
 def test_nesting_depth_cap_boundary_refuses_one_level_past_itself():
     """Pins ``MAX_YAML_NESTING_DEPTH`` as a behavioural contract, not an arbitrary magic number:
     a document nested exactly to the cap still parses, and one level past it is refused by name
     (``nesting depth``), distinguishing this cap's refusal from the byte cap or the expansion
-    cap in the same assertion."""
-    at_cap = _deeply_nested_flow_sequence(levels=yaml.MAX_YAML_NESTING_DEPTH)
+    cap in the same assertion. The cap is measured on the real parser's event stream, which
+    counts every collection it would recurse into -- including an implicit top-level block
+    mapping -- so the fixture here is a bare flow sequence with no wrapping key, keeping its
+    true depth exactly equal to ``levels`` (``_deeply_nested_flow_sequence``'s ``"x: "`` prefix
+    would itself add one level, used deliberately by the other tests below instead, where only
+    'refused' vs. 'not refused' matters, not the exact count)."""
+    def _bare_flow_sequence(levels: int) -> str:
+        return "[" * levels + "1" + "]" * levels + "\n"
+
+    at_cap = _bare_flow_sequence(levels=yaml.MAX_YAML_NESTING_DEPTH)
     yaml.safe_load(at_cap)  # must not raise
-    over_cap = _deeply_nested_flow_sequence(levels=yaml.MAX_YAML_NESTING_DEPTH + 1)
+    over_cap = _bare_flow_sequence(levels=yaml.MAX_YAML_NESTING_DEPTH + 1)
     with pytest.raises(yaml.YamlSafetyError, match=r"nesting depth"):
         yaml.safe_load(over_cap)
 
@@ -364,4 +486,3 @@ def test_safe_load_source_kwarg_accepts_file_and_bytes_streams():
     assert yaml.safe_load(io.StringIO("a: 1"), source="s") == {"a": 1}
     assert yaml.safe_load(b"a: 1", source="b") == {"a": 1}
     assert fast_safe_load("a: 1", source="fast") == {"a": 1}
-
