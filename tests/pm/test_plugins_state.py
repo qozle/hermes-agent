@@ -206,9 +206,9 @@ def test_read_parses_config_once_per_home(homes, monkeypatch):
     calls: list = []
     real = utils.fast_safe_load
 
-    def counting(stream):
+    def counting(stream, source=None):
         calls.append(stream)
-        return real(stream)
+        return real(stream, source=source)
 
     monkeypatch.setattr(utils, "fast_safe_load", counting)
     pstate.enabled_plugins_ordered()

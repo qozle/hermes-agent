@@ -76,7 +76,7 @@ def _read_manifest_field(plugin_dir: Path, key: str) -> Optional[str]:
         return None
     try:
         with manifest.open(encoding="utf-8-sig") as f:
-            data = yaml.safe_load(f) or {}
+            data = yaml.safe_load(f, source=str(manifest)) or {}
     except Exception:
         return None
     if not isinstance(data, dict):
@@ -186,7 +186,7 @@ def check_provenanced(
             result.reason = f"feed fetch failed: {exc}"
             return result
         try:
-            feed = parse_feed_yml(feed_text)
+            feed = parse_feed_yml(feed_text, source=saved)
         except ValueError as exc:
             result.reason = f"feed unparseable: {exc}"
             return result
@@ -247,13 +247,13 @@ def check_provenanced(
     return result
 
 
-def parse_feed_yml(text: str) -> dict:
+def parse_feed_yml(text: str, *, source: str | None = None) -> dict:
     """The electron-updater-derived feed shape: version, released,
     min_hermes, artifacts{git,bundle,bundle_sha256}, notes_url."""
     import hermes_yaml as yaml
 
     try:
-        data = yaml.safe_load(text)
+        data = yaml.safe_load(text, source=source)
     except yaml.YAMLError as exc:
         raise ValueError(f"invalid feed YAML: {exc}") from exc
     if not isinstance(data, dict):
