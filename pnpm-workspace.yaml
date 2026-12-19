@@ -62,7 +62,7 @@ overrides:
   # scoped to the ^9/^10 lines: many tools (glob 10.x/13.x, @electron/asar 4.x, eslint,
   # typescript-eslint, electron-builder, ...) each declare their own direct or nested
   # dependency on minimatch at those ranges, and all of them resolve a vulnerable version
-  # (GHSA-hqmv-qgp3-jx75, GHSA-c859-jr93-m5j4: affected >=7.4.0 <11.0.8). minimatch@3.x
+  # (GHSA-g3hv-75wg-m249, GHSA-c859-jr93-m5j4: affected >=7.4.0 <11.0.8). minimatch@3.x
   # (glob@7) and @5.x (filelist) predate 7.4.0 and are not in the affected range, so they
   # are left on their own resolution rather than forced through an unnecessary major bump.
   cross-spawn: 7.1.1
