@@ -2521,18 +2521,16 @@ def reassign_task(
     conn: sqlite3.Connection, task_id: str, profile: Optional[str], *, reclaim_first: bool = False,
     reason: Optional[str] = None,
 ) -> bool:
-    """Reassign (None unassigns); a running task is refused unless
-    ``reclaim_first`` releases its claim — the "this profile's model is broken" path."""
+    """Reassign (None unassigns); a running task is refused unless ``reclaim_first``
+    releases its claim. Validates first (#F2197): a refused name must never reach
+    reclaim_task, which signals the worker and commits the claim release."""
+    profile = _canonical_assignee(profile)
     if reclaim_first:
-        # Safe to call even if nothing to reclaim.
-        reclaim_task(conn, task_id, reason=reason or "reassign")
-    # assign_task handles its own txn + the still-running guard.
+        reclaim_task(conn, task_id, reason=reason or "reassign")  # profile already valid
     try:
         return assign_task(conn, task_id, profile)
     except RuntimeError:
-        # Task is still running and reclaim_first was False; caller
-        # needs to decide whether to retry with reclaim.
-        return False
+        return False  # still running, reclaim_first False; caller may retry w/ reclaim
 
 
 def _verify_created_cards(
