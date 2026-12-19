@@ -13,6 +13,7 @@ import threading
 import unicodedata
 from urllib.parse import unquote_plus
 
+from agent.control_chars import CONTROL_FORMAT_CHAR_CLASS
 # Shared with agent/file_safety's read-block list so the two defenses can't
 # drift: a blocked file_tools read that falls back to ``cat`` is still caught.
 from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES as _ENV_FILE_BASENAMES
@@ -819,9 +820,9 @@ def _is_basic_pair_password(password: str) -> bool:
 # Form-urlencoded body: only when the ENTIRE text is a k=v&k=v string.
 _FORM_BODY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*=[^&\s]*(?:&[A-Za-z_][A-Za-z0-9_.-]*=[^&\s]*)+$")
 
-# Control / zero-width characters that can split a token body (``sk-abc\x1bdef``,
-# ``ghp_abc\n123``) and escape the contiguous prefix regexes.
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\u200b-\u200f\u2028-\u202f\u2060\ufeff]")
+# Control/format chars that can split a token body, plus U+202F (narrow no-break space) —
+# see agent/control_chars.py's docstring for the full rationale.
+_CONTROL_CHARS_RE = re.compile(f"[{CONTROL_FORMAT_CHAR_CLASS}\u202f]")
 
 # Union of every _PREFIX_PATTERNS body class: a control-stripped match may only
 # span token-body or control chars. ``=`` is excluded so a KEY=value separator
@@ -915,8 +916,7 @@ def _mask_control_split_tokens(text: str, mask_fn) -> str:
     return "".join(out)
 
 
-# mask_secret drops every non-printable code point before masking (agent/redact_display.py::
-# strip_display_unsafe) so a masked secret never emits multiline, invisible or reordering bytes.
+# mask_secret runs strip_display_unsafe over the value first (agent/redact_display.py).
 
 
 def mask_secret(value: str, *, head: int = 4, tail: int = 4, floor: int = 12,

@@ -1,8 +1,9 @@
 """Shared path validation helpers for tool implementations (skills, cron, credential files)."""
 
-import re
 from pathlib import Path
 from typing import Optional
+
+from agent.control_chars import CONTROL_FORMAT_CHARS_RE
 
 
 def validate_within_dir(path: Path, root: Path) -> Optional[str]:
@@ -19,10 +20,12 @@ def has_traversal_component(path_str: str) -> bool:
     return ".." in Path(path_str).parts
 
 
-# Control chars + Unicode line separators (NEL, LS, PS): newline-bearing paths are legal POSIX
-# names, but they corrupt line-delimited protocols (MEDIA: tags) and forge log lines. Same
-# class as _LOG_UNSAFE_CHARS in gateway.platforms.base.
-_UNSAFE_PATH_CHARS = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
+# Control / format chars + Unicode line separators: newline-bearing paths are legal POSIX names,
+# but they corrupt line-delimited protocols (MEDIA: tags), forge log lines, and a bidi override or
+# isolate can make a path read differently than the bytes a human approved. Same class as
+# agent/redact.py's ``_CONTROL_CHARS_RE`` (agent.control_chars docstring) so the two refusal/
+# detection checks cannot drift apart again.
+_UNSAFE_PATH_CHARS = CONTROL_FORMAT_CHARS_RE
 
 
 def has_unsafe_path_chars(path_str: str) -> bool:
