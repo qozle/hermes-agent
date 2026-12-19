@@ -271,7 +271,30 @@ class Check2Result:
     detail: str
 
 
-def _run_test_file(cfg: RepoGateConfig, ctx: GateRunContext, relpath: str, junit_dir: Path) -> list:
+@dataclass
+class _FileRun:
+    """One test file's subprocess result: the parsed cases (possibly empty),
+    plus the runner's own exit code and output tail -- carried so a "no
+    report" line can say WHY, not just that it happened (card t_31caf1fc
+    round 2 finding 1: a bare "no report" line gave a builder nothing to
+    act on when the real cause was a refused pytest.ini)."""
+
+    cases: list
+    returncode: int
+    tail: str
+
+
+def _tail_of(text: str, limit: int = 500) -> str:
+    """The last `limit` characters of `text`, collapsed to one line (a PR
+    body / tool_error string is not a terminal, so a multi-line traceback
+    reads better folded than wrapped)."""
+    if not text:
+        return "(no output)"
+    flat = " ".join(text.strip().split())
+    return flat[-limit:]
+
+
+def _run_test_file(cfg: RepoGateConfig, ctx: GateRunContext, relpath: str, junit_dir: Path) -> _FileRun:
     junit_path = junit_dir / (relpath.replace("/", "__") + ".junit.xml")
     junit_path.parent.mkdir(parents=True, exist_ok=True)
     argv = cfg.build_cmd(ctx, relpath, junit_path)
@@ -279,9 +302,17 @@ def _run_test_file(cfg: RepoGateConfig, ctx: GateRunContext, relpath: str, junit
     from tools.environments.local import hermes_subprocess_env
 
     env = hermes_subprocess_env(inherit_credentials=True)
-    env.update(cfg.env_overrides(ctx))
-    _run(argv, cwd=cwd, env=env, timeout=cfg.max_seconds_per_file, check=False)
-    return parse_junit(junit_path)
+    # A value of None means "unset this key" (e.g. a repo whose own test
+    # command must run with no inherited PYTHONPATH) -- env.update() cannot
+    # express a deletion, so each override is applied individually.
+    for key, value in cfg.env_overrides(ctx).items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = value
+    result = _run(argv, cwd=cwd, env=env, timeout=cfg.max_seconds_per_file, check=False)
+    tail = _tail_of((result.stderr or "") + (("\n" + result.stdout) if result.stdout else ""))
+    return _FileRun(cases=parse_junit(junit_path), returncode=result.returncode, tail=tail)
 
 
 def _check1(cfg: RepoGateConfig, clone_dir: Path, scratch: Path, python_exe: str,
@@ -293,9 +324,46 @@ def _check1(cfg: RepoGateConfig, clone_dir: Path, scratch: Path, python_exe: str
     no-fail-at-base`` in its own docstring/comment -- see this module's
     docstring) is exempt from that requirement; a test the diff did not
     touch at all (a pre-existing test living in a file the PR also changed)
-    is not evaluated here either way."""
+    is not evaluated here either way.
+
+    Round 2 (card t_31caf1fc, finding 1): the commonest builder PR shape is
+    a brand-new module plus a brand-new test file importing it (or an
+    existing test file gaining an import of a brand-new name) -- at BASE
+    the module/name does not exist at all, so the whole file fails to even
+    load there. Two runner shapes both prove the same thing and must both
+    read green, never "never ran at base -- no report for it":
+
+    - pytest writes ONE aggregate error/failure case for a collection
+      failure, whose own name/classname matches none of the diff's test
+      names (``_file_level_error`` below) -- that IS proof every named
+      test in the file fails at base, with nothing further to check.
+    - bun (and some misconfigured pytest.ini setups) write NO report at
+      all on an import failure. That is indistinguishable, on its own,
+      from a runner that is simply broken at both ends (card t_fd92767d
+      finding 5's probe C) -- so it is only accepted as proof once the
+      SAME file is confirmed to report real cases at the real HEAD
+      checkout (``_file_has_report_at_head``, built lazily and only when
+      a file actually needs it). A file with no report at base AND none
+      at head stays red, same as before.
+    """
     base_wt = clone_dir.parent / "base-wt"
     _worktree_add(clone_dir, base_wt, merge_base)
+    head_wt_holder: dict = {}
+    head_report_cache: dict = {}
+
+    def _file_has_report_at_head(relpath: str) -> bool:
+        if relpath in head_report_cache:
+            return head_report_cache[relpath]
+        if "wt" not in head_wt_holder:
+            head_wt = clone_dir.parent / "check1-head-probe-wt"
+            _worktree_add(clone_dir, head_wt, head_sha)
+            head_wt_holder["wt"] = head_wt
+        head_ctx = GateRunContext(worktree=head_wt_holder["wt"], scratch=scratch, python_exe=python_exe)
+        cfg.prepare(head_ctx)
+        run = _run_test_file(cfg, head_ctx, relpath, scratch / "junit-check1-head-probe")
+        head_report_cache[relpath] = bool(run.cases)
+        return head_report_cache[relpath]
+
     try:
         requirements: dict = {}  # relpath -> {name: must_fail_at_base} | None (= flag every test, default True)
         for relpath in test_files:
@@ -313,17 +381,32 @@ def _check1(cfg: RepoGateConfig, clone_dir: Path, scratch: Path, python_exe: str
         cfg.prepare(ctx)
         offending, ran = [], []
         for relpath in test_files:
-            cases = _run_test_file(cfg, ctx, relpath, scratch / "junit-base")
+            run = _run_test_file(cfg, ctx, relpath, scratch / "junit-base")
+            cases = run.cases
             ran.append(relpath)
-            if not cases:
-                # The runner produced no report at all (crash, or wrote nothing) for a
-                # file the diff names as a test file -- that proves nothing about
-                # whether the new/changed test fails at base, so it is red, never the
-                # vacuous "0 offending" a bare empty loop would give (finding 5).
-                offending.append(f"{relpath} (no test cases were reported at base -- "
-                                  f"treated as red, not a pass)")
-                continue
             reqs = requirements.get(relpath)
+            if not cases:
+                # No report at all. Proof the whole file could not even run at
+                # base -- as long as the SAME file genuinely runs (reports real
+                # cases) at head; otherwise this is indistinguishable from a
+                # runner broken on both ends, and stays red.
+                if reqs is not None and _file_has_report_at_head(relpath):
+                    continue
+                offending.append(
+                    f"{relpath} (no test cases were reported at base -- treated as red, "
+                    f"not a pass; exit {run.returncode}, output tail: {run.tail})")
+                continue
+            # A file-level collection/import error: every case present is
+            # error/failed, and none of them is one of THIS file's own named
+            # tests (pytest's collection failure reports one aggregate case
+            # whose name is the module path, not any individual test) -- that
+            # alone proves every named test in the file fails at base.
+            file_level_error = (
+                reqs is not None
+                and all(tc.status in ("error", "failed") for tc in cases)
+                and not any(tc.name == name or tc.name.startswith(name + "[")
+                            for tc in cases for name in reqs)
+            )
             seen: set = set()
             for tc in cases:
                 if reqs is None:
@@ -343,7 +426,10 @@ def _check1(cfg: RepoGateConfig, clone_dir: Path, scratch: Path, python_exe: str
             if reqs:
                 missing = sorted(name for name, must_fail in reqs.items()
                                   if must_fail and name not in seen)
-                offending.extend(f"{relpath}::{name} (never ran at base -- no report for it)"
+                if missing and file_level_error:
+                    missing = []  # the collection failure IS the proof; nothing to flag
+                offending.extend(f"{relpath}::{name} (never ran at base -- no report for it; "
+                                  f"exit {run.returncode}, output tail: {run.tail})"
                                   for name in missing)
         ok = not offending
         detail = ("every new/changed test (not marked a control) fails at base" if ok else
@@ -352,11 +438,22 @@ def _check1(cfg: RepoGateConfig, clone_dir: Path, scratch: Path, python_exe: str
         return Check1Result(mode="tests", tested_files=ran, passed_at_base=offending, ok=ok, detail=detail)
     finally:
         _worktree_remove(clone_dir, base_wt)
+        if "wt" in head_wt_holder:
+            _worktree_remove(clone_dir, head_wt_holder["wt"])
 
 
 def _check2(cfg: RepoGateConfig, clone_dir: Path, scratch: Path, python_exe: str,
             head_sha: str, test_files: list) -> Check2Result:
-    if not test_files:
+    """Round 2 (card t_31caf1fc, finding 2): run each repo's own STANDARD
+    test command, not only the PR's touched files -- ``cfg.standard_test_files``
+    (when a repo defines one) discovers the repo's whole canonical test set
+    from the HEAD worktree, unioned with the PR's own touched files, so a PR
+    that touches no test files at all (a dependency bump, card t_fd92767d's
+    resume-site #110) still gets real coverage instead of a vacuous
+    "0 passed, 0 failed". A repo with no ``standard_test_files`` keeps the
+    old shape (the PR's own touched files are its own standard -- see each
+    such repo's own notes for why)."""
+    if not test_files and cfg.standard_test_files is None:
         return Check2Result(ok=True, passed=0, failed=0, skipped=0, errors=0, ran_files=[],
                              detail="no test files in this PR's diff; nothing run for check 2")
     head_wt = clone_dir.parent / "head-wt"
@@ -364,16 +461,24 @@ def _check2(cfg: RepoGateConfig, clone_dir: Path, scratch: Path, python_exe: str
     try:
         ctx = GateRunContext(worktree=head_wt, scratch=scratch, python_exe=python_exe)
         cfg.prepare(ctx)
+        effective_files = test_files
+        if cfg.standard_test_files is not None:
+            discovered = cfg.standard_test_files(ctx)
+            if discovered:
+                effective_files = sorted(set(test_files) | set(discovered))
+        if not effective_files:
+            return Check2Result(ok=True, passed=0, failed=0, skipped=0, errors=0, ran_files=[],
+                                 detail="no test files in this PR's diff; nothing run for check 2")
         tally: Counter = Counter()
         ran = []
         no_report = []
-        for relpath in test_files:
-            cases = _run_test_file(cfg, ctx, relpath, scratch / "junit-head")
+        for relpath in effective_files:
+            run = _run_test_file(cfg, ctx, relpath, scratch / "junit-head")
             ran.append(relpath)
-            if not cases:
-                no_report.append(relpath)
+            if not run.cases:
+                no_report.append(f"{relpath} (exit {run.returncode}, output tail: {run.tail})")
                 continue
-            tally.update(tc.status for tc in cases)
+            tally.update(tc.status for tc in run.cases)
         passed, failed = tally["passed"], tally["failed"]
         skipped, errors = tally["skipped"], tally["error"]
         # A file that reported zero test cases at head (the runner crashed before
@@ -382,8 +487,8 @@ def _check2(cfg: RepoGateConfig, clone_dir: Path, scratch: Path, python_exe: str
         ok = failed == 0 and errors == 0 and not no_report
         detail = f"{passed} passed, {failed} failed, {skipped} skipped, {errors} errors"
         if no_report:
-            detail += (f"; no test cases were reported at head for: {', '.join(no_report)} "
-                       f"-- treated as red, not a pass")
+            detail += ("; no test cases were reported at head for: " + "; ".join(no_report) +
+                       " -- treated as red, not a pass")
         return Check2Result(ok=ok, passed=passed, failed=failed, skipped=skipped, errors=errors,
                              ran_files=ran, detail=detail)
     finally:

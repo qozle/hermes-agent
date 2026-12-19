@@ -79,6 +79,15 @@ class RepoGateConfig:
     # need a false ``no-test:`` marker just because its tests are in a
     # language/runner this repo's gate entry does not run yet.
     other_test_file: Callable[[str], bool] = field(default=lambda path: False)
+    # (ctx) -> every repo-relative test file that makes up this repo's OWN
+    # canonical test command (its worker skill's standard), independent of
+    # what any one PR touches -- card t_31caf1fc round 2 finding 2: check 2
+    # unions this with the PR's own touched files, so a PR touching no test
+    # files (a dependency bump) still gets real coverage instead of "0
+    # passed, 0 failed". ``None`` (the default) means this repo's own
+    # worker-skill standard really IS "the files the PR touches" -- see
+    # each repo's own ``notes`` below for which is which and why.
+    standard_test_files: Optional[Callable] = field(default=None)
 
 
 _CONTROL_MARKER_RE = re.compile(r"gate:\s*no-fail-at-base", re.IGNORECASE)
@@ -248,6 +257,39 @@ def _wall_of_cats_env(ctx: GateRunContext) -> dict:
     return {"PATH": f"{bun_bin}:{os.environ.get('PATH', '')}"}
 
 
+def _wall_of_cats_standard_files(ctx: GateRunContext) -> list:
+    """Every ``test/*.test.ts`` file -- this repo's own worker skill runs
+    `bun test` with no path argument (the whole suite), and measured during
+    this card's build it is cheap and green (109 tests, about 1.4s): unlike
+    kanban-view's backend suite (see its own notes), there is no reason to
+    limit check 2 here to only the PR's own touched files."""
+    test_dir = ctx.worktree / "test"
+    if not test_dir.is_dir():
+        return []
+    return sorted(str(p.relative_to(ctx.worktree)) for p in test_dir.glob("*.test.ts"))
+
+
+def _security_feed_build_cmd(ctx: GateRunContext, relpath: str, junit_path: Path) -> list:
+    return ["uv", "run", "--no-project", "--with", "pytest", "python", "-m", "pytest",
+            "-p", "no:cacheprovider", relpath, f"--junitxml={junit_path}"]
+
+
+def _security_feed_env(ctx: GateRunContext) -> dict:
+    # The gate's own process inherits a PYTHONPATH pointed at Hermes's own
+    # python (the worker skill: "the terminal's PYTHONPATH points into
+    # Hermes's own python; leave it out") -- None means unset, not "".
+    return {"PYTHONPATH": None}
+
+
+def _mf_setup_board_test_file(path: str) -> bool:
+    """mf-hermes-setup's own `kanban/board/tests/` copy -- a cleaned mirror
+    of qozle/kanban-view's backend needing that same env bootstrap (see
+    kanban-view's own notes above); not run here, so a PR whose only test
+    changes live there reads not-covered, same shape as finding 6."""
+    name = path.rsplit("/", 1)[-1]
+    return path.startswith("kanban/board/tests/") and name.startswith("test_") and name.endswith(".py")
+
+
 GATE_REPOS: dict[str, RepoGateConfig] = {
     "qozle/hermes-agent": RepoGateConfig(
         repo="qozle/hermes-agent", language="python",
@@ -258,7 +300,11 @@ GATE_REPOS: dict[str, RepoGateConfig] = {
               "'always scripts/run_tests.sh, never bare pytest'); HERMES_PYTHON pins the "
               "live venv so a fresh checkout skips the uv/python bootstrap. The desktop app "
               "and website's own *.test.ts(x) suites (vitest) are not run here yet -- a "
-              "PR touching only those reads as not-covered, not refused (finding 6).",
+              "PR touching only those reads as not-covered, not refused (finding 6). "
+              "check 2 has no `standard_test_files` here (card t_31caf1fc round 2 finding "
+              "2): this repo's own worker skill runs tests per file ('always "
+              "scripts/run_tests.sh <file>'), never a whole-tree invocation -- the PR's own "
+              "touched files already ARE this repo's standard.",
     ),
     "qozle/kanban-view": RepoGateConfig(
         repo="qozle/kanban-view", language="python",
@@ -270,7 +316,21 @@ GATE_REPOS: dict[str, RepoGateConfig] = {
               "local node_modules link the worker skill sets up by hand "
               "(kv_local_node_modules.sh) before vitest can run at all; a PR whose only "
               "test changes are ui/tests/*.test.tsx reads as not-covered, not refused "
-              "(finding 6).",
+              "(finding 6). check 2 has no `standard_test_files` here (round 2 finding 2): "
+              "its own worker skill's standard IS the whole backend pytest run (no path "
+              "argument), but a measured attempt from this gate's generic clone (no "
+              "HERMES_KANBAN_HOME/systemd bootstrap of its own) found it unsafe to wire up "
+              "this round -- one combined invocation across all 48 files crashes outright "
+              "(test_security_headers.py's disconnect-less `receive()` stub triggers "
+              "pytest-timeout's hard os._exit() once enough prior files' threads have "
+              "accumulated; isolated per-file it instead finishes in about a minute), and "
+              "even run file-by-file two of the 48 fail for reasons that have nothing to do "
+              "with any PR (test_studio_prices_units.py asserts a systemd unit's hardcoded "
+              "live-host venv path that does not exist on this gate's host; "
+              "test_collect_repos.py's deep-JSON-nesting case is Python-version-sensitive). "
+              "Giving kanban-view a real standard-suite check 2 needs this gate to borrow "
+              "the worker skill's own env bootstrap first -- a follow-up, not built here; "
+              "check 2 keeps running the PR's own touched files for this repo.",
     ),
     "qozle/resume-site": RepoGateConfig(
         repo="qozle/resume-site", language="bun/typescript",
@@ -278,15 +338,48 @@ GATE_REPOS: dict[str, RepoGateConfig] = {
         prepare=_resume_site_prepare, env_overrides=_resume_site_env,
         extract_new_test_names=_ts_new_test_names,
         notes="bun test per file via its junit reporter; node_modules symlinked from the "
-              "dev checkout the same way a builder's own worktree does.",
+              "dev checkout the same way a builder's own worktree does. check 2 has no "
+              "`standard_test_files` here (round 2 finding 2): this repo's own worker "
+              "skill runs `bun test <files that cover your edit>`, never the whole tree -- "
+              "the full suite runs once on GitHub per PR instead, so a PR touching no test "
+              "files (card t_fd92767d finding 8's resume-site #110 example) correctly has "
+              "nothing of this repo's own standard to run either.",
     ),
     "qozle/new-wall-of-cats": RepoGateConfig(
         repo="qozle/new-wall-of-cats", language="bun/typescript",
         is_test_file=_bun_test_file, build_cmd=_wall_of_cats_build_cmd,
         prepare=_wall_of_cats_prepare, env_overrides=_wall_of_cats_env,
         extract_new_test_names=_ts_new_test_names,
+        standard_test_files=_wall_of_cats_standard_files,
         notes="bun test per file via its junit reporter, the same shape as resume-site; "
-              "node_modules symlinked from ~/wall-of-cats-dev.",
+              "node_modules symlinked from ~/wall-of-cats-dev. check 2 DOES run a "
+              "`standard_test_files` here (round 2 finding 2): unlike resume-site, a whole "
+              "`bun test` run over test/*.test.ts is cheap and green (measured: 109 tests, "
+              "about 1.4s, no fixed ports -- app.listen() picks an ephemeral one), so every "
+              "hand-off gets real coverage even when the PR touches no test file.",
+    ),
+    "qozle/security-feed": RepoGateConfig(
+        repo="qozle/security-feed", language="python",
+        is_test_file=_is_py_test, build_cmd=_security_feed_build_cmd,
+        env_overrides=_security_feed_env, extract_new_test_names=_py_new_test_names,
+        notes="Card t_fd92767d finding 7, covered this round after a verified dry run (not "
+              "assumed from the worker skill alone): `uv run --no-project --with pytest "
+              "python -m pytest <file>` per the worker skill, PYTHONPATH unset (the gate's "
+              "own process inherits one pointed at Hermes's own python). Measured against "
+              "the real repo: tests/test_bell.py, 29 passed in under a second.",
+    ),
+    "qozle/mf-hermes-setup": RepoGateConfig(
+        repo="qozle/mf-hermes-setup", language="python",
+        is_test_file=_is_py_test, build_cmd=_security_feed_build_cmd,
+        env_overrides=_security_feed_env, extract_new_test_names=_py_new_test_names,
+        other_test_file=_mf_setup_board_test_file,
+        notes="Card t_fd92767d finding 7, covered this round after a verified dry run: same "
+              "`uv run --no-project --with pytest` command as security-feed. Measured "
+              "against the real repo: tests/test_check_tree.py, 3 passed. The repo's own "
+              "`kanban/board/tests/` copy (a cleaned mirror of qozle/kanban-view's backend, "
+              "needing that same env bootstrap) is not run here -- `is_test_file` only "
+              "matches `tests/*.py` at the repo's own top level, so a PR whose only test "
+              "changes are under kanban/board/ reads not-covered, not refused.",
     ),
 }
 
@@ -313,15 +406,6 @@ UNCOVERED_REPOS_REASONS: dict[str, str] = {
     "qozle/netboot": (
         "hardware-dependent (PXE/iPXE boot, DHCP, physical rack machines) -- there is no "
         "disposable sandboxed environment to run its suite in at all."
-    ),
-    "qozle/security-feed": (
-        "private repo, pytest-based (`uv run --no-project --with pytest`), plausible to "
-        "cover but not dry-run in this round -- add once a live gate run against it is "
-        "verified, not assumed from the worker skill alone."
-    ),
-    "qozle/mf-hermes-setup": (
-        "private repo, pytest-based, same as security-feed -- plausible but not dry-run "
-        "this round."
     ),
     "qozle/films": (
         "its tests that matter (motion, renders) are Blender/GPU jobs on a shared rack "
