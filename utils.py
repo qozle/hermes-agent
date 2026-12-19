@@ -684,9 +684,13 @@ def safe_json_loads(text: str, default: Any = None) -> Any:
         return default
 
 
-def fast_safe_load(stream: Any) -> Any:
-    """Use the shared safe reader (which selects ruamel's C parser when available)."""
-    return yaml.safe_load(stream)
+def fast_safe_load(stream: Any, *, source: str | None = None) -> Any:
+    """Use the shared safe reader (which selects ruamel's C parser when available).
+
+    *source* names the path or URL being read, for a refusal message only (byte cap / merge-key
+    expansion cap — see ``hermes_yaml.safe_load``); omit when none is cheaply available.
+    """
+    return yaml.safe_load(stream, source=source)
 
 
 _YAML_FILE_CACHE: dict = {}
@@ -706,7 +710,7 @@ def load_yaml_file_readonly(path: str | Path) -> Any:
         if cached is not None and cached[0] == sig:
             return cached[1]
     with open(path, encoding="utf-8") as f:
-        data = fast_safe_load(f)
+        data = fast_safe_load(f, source=str(path))
     with _YAML_FILE_CACHE_LOCK:
         _YAML_FILE_CACHE[key] = (sig, data)
     return data

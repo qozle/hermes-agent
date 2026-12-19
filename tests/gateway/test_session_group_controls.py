@@ -278,7 +278,8 @@ def test_profiles_list_reuses_its_disk_scan_until_a_profile_changes(tmp_path, mo
     real_iter, real_load = profiles._iter_named_profile_dirs, hermes_yaml.safe_load
     monkeypatch.setattr(profiles, '_iter_named_profile_dirs',
                         lambda *a, **k: scans.append(1) or real_iter(*a, **k))
-    monkeypatch.setattr(hermes_yaml, 'safe_load', lambda text: parses.append(text) or real_load(text))
+    monkeypatch.setattr(hermes_yaml, 'safe_load',
+                        lambda text, **k: parses.append(text) or real_load(text, **k))
 
     def sibling_parses():
         return sum('Writer' in str(text) for text in parses)

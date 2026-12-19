@@ -52,10 +52,10 @@ skills:
     parse_count = 0
     real_load = utils.fast_safe_load
 
-    def counting_load(stream):
+    def counting_load(stream, source=None):
         nonlocal parse_count
         parse_count += 1
-        return real_load(stream)
+        return real_load(stream, source=source)
 
     monkeypatch.setenv("HERMES_HOME", str(hermes_home))
     skill_utils._external_dirs_cache_clear()
@@ -90,7 +90,7 @@ class TestMultiprofileRawConfigCache:
         import utils
 
         real = utils.fast_safe_load
-        monkeypatch.setattr(utils, "fast_safe_load", lambda stream: parse(stream.read(), real))
+        monkeypatch.setattr(utils, "fast_safe_load", lambda stream, source=None: parse(stream.read(), real))
 
     @staticmethod
     def _load_under(home) -> list:
@@ -489,4 +489,74 @@ class TestBOMToleranceSiblingSites:
         fm = _split_frontmatter("\ufeff---\nname: bp\n---\nbody")
         assert fm is not None
         assert fm.get("name") == "bp"
+
+
+# --- Security (F1958/F1959): merge-key (alias) expansion bomb in skill frontmatter ----------
+
+
+def _nested_merge_bomb_frontmatter(levels: int) -> str:
+    lines = ["---", "base: &a0 {x: 1}"]
+    for i in range(1, levels + 1):
+        lines.append(f"l{i}: &a{i} {{<<: [*a{i - 1}, *a{i - 1}]}}")
+    lines += ["---", "", "# Body", ""]
+    return "\n".join(lines)
+
+
+def _call_with_hard_timeout(fn, timeout: float):
+    import threading
+
+    outcome: dict = {}
+
+    def target():
+        try:
+            outcome["value"] = fn()
+        except BaseException as exc:  # re-raised on the calling thread below
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        pytest.fail(f"did not return within {timeout}s — the merge-expansion bound appears missing")
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["value"]
+
+
+class TestMergeKeyBombFrontmatter:
+    """A SKILL.md whose frontmatter is a merge-key bomb must not hang parse_frontmatter: its
+    documented contract ("Malformed YAML falls back to key:value line splitting") must still
+    apply, and apply fast, instead of hanging the whole skill scan ("previous state untouched":
+    other skills keep loading normally; see test_other_skills_still_load_beside_a_bomb)."""
+
+    def test_degrades_to_naive_fallback_quickly_instead_of_hanging(self):
+        content = _nested_merge_bomb_frontmatter(levels=24)
+        frontmatter, body = _call_with_hard_timeout(lambda: parse_frontmatter(content), timeout=5.0)
+        assert isinstance(frontmatter, dict)
+        assert "# Body" in body
+
+    def test_other_skills_still_load_beside_a_bomb(self, tmp_path):
+        from agent.skill_utils import iter_skill_index_files
+
+        good = tmp_path / "good-skill"
+        good.mkdir()
+        (good / "SKILL.md").write_text(
+            "---\nname: good-skill\ndescription: fine\n---\n\nBody\n", encoding="utf-8",
+        )
+        bomb = tmp_path / "bomb-skill"
+        bomb.mkdir()
+        (bomb / "SKILL.md").write_text(_nested_merge_bomb_frontmatter(levels=24), encoding="utf-8")
+
+        files = list(iter_skill_index_files(tmp_path, "SKILL.md"))
+        assert {f.parent.name for f in files} == {"good-skill", "bomb-skill"}
+
+        def parse_all():
+            return {
+                f.parent.name: parse_frontmatter(f.read_text(encoding="utf-8-sig"))[0]
+                for f in files
+            }
+
+        parsed = _call_with_hard_timeout(parse_all, timeout=10.0)
+        assert parsed["good-skill"]["name"] == "good-skill"
+        assert isinstance(parsed["bomb-skill"], dict)  # degraded, not raised
 
