@@ -966,54 +966,7 @@ def test_request_review_rollback_discards_staged_copies(kanban_home):
 # ---------------------------------------------------------------------------
 # Deferred scratch cleanup for parent/child handoff (#33774)
 # ---------------------------------------------------------------------------
-
-
-
-
-def _scratch_ws(conn, task_id):
-    ws = kbw.resolve_workspace(kb.get_task(conn, task_id))
-    kbw.set_workspace_path(conn, task_id, ws)
-    return ws
-
-
-def test_chain_middle_completion_with_open_child_sweeps_grandparent(kanban_home):
-    """A -> B -> C: B completes while C is still open. B's own dir must wait for
-    C, but A (done, only child B now terminal) must be removed. Before the fix
-    the defer branch returned without the parent sweep and A leaked forever."""
-    with kbc.connect() as conn:
-        a = kb.create_task(conn, title="build")
-        b = kb.create_task(conn, title="review")
-        c = kb.create_task(conn, title="round 1 fixes")
-        kb.link_tasks(conn, a, b)
-        kb.link_tasks(conn, b, c)
-        a_ws, b_ws = _scratch_ws(conn, a), _scratch_ws(conn, b)
-
-        kb.complete_task(conn, a, result="handoff")
-        assert a_ws.exists(), "A deferred while B is open"
-
-        kb.complete_task(conn, b, result="changes requested")
-        assert b_ws.exists(), "B deferred while C is open"
-        assert not a_ws.exists(), "A must be swept once its only child B is done"
-
-
-def test_parent_sweep_failure_is_logged_not_silent(kanban_home, monkeypatch, caplog):
-    """An error inside the deferred parent sweep never blocks completion, and
-    it leaves a warning instead of vanishing."""
-    def boom(*_a, **_k):
-        raise RuntimeError("sweep exploded")
-
-    monkeypatch.setattr(kbw, "_is_terminal_task", boom)
-    with kbc.connect() as conn:
-        a = kb.create_task(conn, title="build")
-        b = kb.create_task(conn, title="fix")
-        kb.link_tasks(conn, a, b)
-        _scratch_ws(conn, a)
-        _scratch_ws(conn, b)
-        kb.complete_task(conn, a, result="x")
-        with caplog.at_level("WARNING"):
-            assert kb.complete_task(conn, b, result="y")
-    assert "Deferred parent workspace cleanup failed" in caplog.text
-    assert "sweep exploded" in caplog.text
+# Chain (A -> B -> C) tests moved to test_kanban_workspace_chain_sweep.py.
 
 
 def test_dir_child_completion_unblocks_deferred_scratch_parent(kanban_home, tmp_path):
