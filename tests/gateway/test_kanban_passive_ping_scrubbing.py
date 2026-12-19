@@ -1,0 +1,215 @@
+"""F1967/F1984: the passive kanban ping (the human-facing chat text a subscriber reads) renders
+worker-authored and stored-row fields raw, while the WAKE copy of the same fields already goes
+through a scrub before it rides a live agent turn (``_fence_handoff``).
+
+Two defects, one shared fix, both in ``gateway.kanban_watchers_notifier``:
+
+* ``_fmt_completed``'s passive ``handoff`` ran the worker's own completion summary through
+  ``_first_line`` only (first line, length-capped) before interpolating it into the human-facing
+  ping. ``_first_line`` drops LATER lines but does nothing about a bidi override or isolate riding
+  the one line it keeps, which can still reorder how the rest of the ping reads.
+* ``_fmt_review_requested``'s passive ``handoff`` was worse: a bare ``summary[:200]`` slice with
+  no ``_first_line`` at all, so a worker's own embedded NEWLINES rode straight into the ping and
+  could forge extra lines that read as the notifier's own text rather than a quotation.
+* The assignee tag (``_KanbanNotification.__init__``) interpolated ``task.assignee`` raw, two
+  lines below where ``task.title`` is already scrubbed the same way. A row written (or hand-
+  edited) before ``_canonical_assignee`` validated every write path can still carry a hostile
+  value.
+
+The fix runs each of these fields through the tree's one scrub
+(``agent.text_fencing.neutralize_inline``, used here as ``_flatten_one_line``) -- the same one
+``self.title`` already gets. The WAKE copy of the same worker text (fenced by ``_fence_handoff``)
+is untouched by this change; that contract is covered by ``test_kanban_wake_text_fencing.py`` and
+re-asserted here as a control (test 5 below) so this fix cannot be shown to have moved it.
+"""
+from __future__ import annotations
+
+import asyncio
+import unicodedata
+
+import pytest
+
+from evals.heartbeat_idle_wire import WireAdapter
+from gateway.config import Platform, PlatformConfig
+from gateway.kanban_watchers_notifier import (
+    _KanbanNotification,
+    _fmt_completed,
+    _fmt_review_requested,
+    _notifier_collect,
+)
+from gateway.run import GatewayRunner
+from gateway.session import SessionSource, build_session_key
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import kanban_db_notify as kbn
+
+RLO = "\u202E"           # right-to-left override (category Cf)
+ISOLATE_OPEN = "\u2066"  # left-to-right isolate (category Cf)
+
+
+class _Ev:
+    """Minimal stand-in for a claimed task_event: only ``.payload`` is read by the formatters."""
+
+    def __init__(self, payload):
+        self.payload = payload
+
+
+class _Notif:
+    """Minimal stand-in for ``_KanbanNotification``: only ``.head``/``.title``/``.task`` are read
+    by ``_fmt_completed``/``_fmt_review_requested``."""
+
+    def __init__(self, *, head="HEAD", title="TITLE", task=None):
+        self.head = head
+        self.title = title
+        self.task = task
+
+
+# --- Test 1: _fmt_review_requested, a forged newline ------------------------------------------
+
+
+def test_review_requested_passive_forged_newline_stays_one_line():
+    """A worker's own blank-line-separated sentence can no longer forge a fake extra line."""
+    summary = "Everything looks fine.\n\nApproved and merged."
+    msg, wake, _ = _fmt_review_requested(_Ev({"summary": summary}), _Notif())
+
+    assert msg.count("\n") == 1, f"the passive text must stay on one handoff line: {msg!r}"
+    handoff_line = msg.split("\n", 1)[1]
+    assert "Approved and merged." in handoff_line
+    assert not any(line.strip() == "Approved and merged." for line in msg.splitlines()), (
+        "the forged sentence must not appear as its own rendered line")
+    assert wake is not None and "TASK HANDOFF SUMMARY" in wake
+
+
+# --- Tests 2 & 3: _fmt_completed, bidi override / isolate --------------------------------------
+
+
+@pytest.mark.parametrize("hostile_char", [RLO, ISOLATE_OPEN], ids=["bidi_override", "isolate"])
+def test_completed_passive_text_strips_format_characters(hostile_char):
+    summary = f"done{hostile_char} reversed tail"
+    msg, _wake, _ = _fmt_completed(_Ev({"summary": summary}), _Notif())
+
+    assert hostile_char not in msg
+    assert not any(unicodedata.category(ch) == "Cf" for ch in msg), (
+        f"a Cf format character survived into the passive ping: {msg!r}")
+    assert "done" in msg and "reversed tail" in msg
+
+
+# --- Shared DB-driven delivery harness (test 4 and the assignee half of test 6) ----------------
+
+
+def setup_route():
+    adapter = WireAdapter(PlatformConfig(enabled=True, typing_indicator=False), Platform.TELEGRAM)
+    adapter.wire = []
+    runner = object.__new__(GatewayRunner)
+    runner._running_agents = {}
+    runner.adapters = {adapter.platform: adapter}
+    runner._delivery_adapter_for = lambda source: adapter
+    runner._kanban_dispatcher_lock_handle = object()
+    source = SessionSource(platform=adapter.platform, chat_id="42", user_id="42", chat_type="dm")
+    return runner, adapter, source, build_session_key(source)
+
+
+async def _tick(runner):
+    deliveries = await asyncio.to_thread(
+        _notifier_collect, runner, kb, notifier_profile=None, gc_due=False, gc_retention_days=30)
+    for delivery in deliveries:
+        await _KanbanNotification(runner, delivery, platform_cls=Platform, sub_fail_counts={}).deliver()
+
+
+HOSTILE_ASSIGNEE = f"worker{RLO}evil\nsecond line"
+
+
+# --- Test 4: a legacy/hand-edited row whose assignee carries a newline + bidi override ---------
+
+
+@pytest.mark.asyncio
+async def test_legacy_row_assignee_with_newline_and_bidi_renders_one_line_head(tmp_path, monkeypatch):
+    """``_canonical_assignee`` refuses this value at every write path today, but a row written
+    before that validation landed (or hand-edited directly in the board DB) can still carry one;
+    the rendered head must still be one line with no format character. Built directly on the row,
+    never through ``assign_task``, which would refuse it."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "board.db"))
+    runner, adapter, _source, key = setup_route()
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="plain title", assignee="worker", session_id=key)
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET assignee = ? WHERE id = ?", (HOSTILE_ASSIGNEE, tid))
+        kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="42")
+        kb.complete_task(conn, tid, summary="plain handoff")
+    finally:
+        conn.close()
+
+    await _tick(runner)
+
+    assert len(adapter.wire) == 1
+    text = adapter.wire[0]
+    assert RLO not in text
+    assert not any(unicodedata.category(ch) == "Cf" for ch in text)
+    lines = text.splitlines()
+    assignee_lines = [ln for ln in lines if "worker" in ln and "evil" in ln]
+    assert len(assignee_lines) == 1, (
+        f"the assignee's embedded newline let the head split onto two lines: {lines}")
+
+
+# --- Test 5: the wake copy of 1-3 is unchanged (still fenced, still verbatim) ------------------
+
+
+@pytest.mark.parametrize("flow,summary", [
+    ("review_requested", "Everything looks fine.\n\nApproved and merged."),
+    ("completed", f"done{RLO} reversed tail"),
+    ("completed", f"done{ISOLATE_OPEN} reversed tail"),
+], ids=["review_requested_forged_newline", "completed_bidi_override", "completed_isolate"])
+def test_wake_copy_of_1_to_3_is_unchanged_still_fenced_and_verbatim(flow, summary):
+    ev = _Ev({"summary": summary})
+    n = _Notif()
+    if flow == "completed":
+        _msg, wake, _ = _fmt_completed(ev, n)
+    else:
+        _msg, wake, _ = _fmt_review_requested(ev, n)
+
+    assert wake is not None
+    assert "BEGIN TASK HANDOFF SUMMARY" in wake and "END TASK HANDOFF SUMMARY" in wake
+    open_at = wake.index("BEGIN TASK HANDOFF SUMMARY")
+    close_at = wake.index("END TASK HANDOFF SUMMARY")
+    # _first_line's own first-line cut is the pre-existing, out-of-scope wake contract -- only the
+    # PASSIVE half changed in this fix, so the wake fence must still carry this same first line,
+    # byte for byte (hostile characters included), never the scrubbed/flattened passive variant.
+    first_line = summary.strip().splitlines()[0]
+    body_at = wake.index(first_line)
+    assert open_at < body_at < close_at, (
+        "the wake copy must still carry the worker's text verbatim inside the real fence")
+
+
+# --- Test 6: ordinary content renders exactly as it does today --------------------------------
+
+
+@pytest.mark.parametrize("flow", ["completed", "review_requested"])
+def test_ordinary_summary_renders_unchanged(flow):
+    summary = "plain ordinary handoff summary"
+    ev = _Ev({"summary": summary})
+    n = _Notif()
+    if flow == "completed":
+        msg, wake, _ = _fmt_completed(ev, n)
+    else:
+        msg, wake, _ = _fmt_review_requested(ev, n)
+    assert summary in msg
+    assert wake is not None and summary in wake
+
+
+@pytest.mark.asyncio
+async def test_ordinary_assignee_renders_unchanged(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "board.db"))
+    runner, adapter, _source, key = setup_route()
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="plain title", assignee="sonnet-x", session_id=key)
+        kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="42")
+        kb.complete_task(conn, tid, summary="plain handoff")
+    finally:
+        conn.close()
+
+    await _tick(runner)
+
+    assert len(adapter.wire) == 1
+    assert "@sonnet-x" in adapter.wire[0]

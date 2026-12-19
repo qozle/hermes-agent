@@ -377,10 +377,18 @@ def _payload(ev: Any, key: str) -> Any:
 
 
 def _clip(ev: Any, key: str, msg_key: str, limit: int) -> str:
-    """Catalog message ``msg_key`` (``{value}`` placeholder) rendered with the truncated payload
-    value, or ``""`` when absent."""
+    """Catalog message ``msg_key`` (``{value}`` placeholder) rendered with the scrubbed, truncated
+    payload value, or ``""`` when absent.
+
+    The value can be worker-authored free text riding the PASSIVE ping unfenced (a
+    ``kanban_block(reason=...)`` string surfacing in ``blocked``/``block_loop_detected``, a
+    captured crash message in ``gave_up``): scrub it through the one shared one-line collapse
+    (:func:`_flatten_one_line`) instead of a bare slice, the same way ``_fmt_completed`` and
+    ``_fmt_review_requested``'s handoff text now are (#F1967/#F1984). A plain int (``recurrences``)
+    round-trips through this unchanged.
+    """
     value = _payload(ev, key)
-    return t(msg_key, value=str(value)[:limit]) if value else ""
+    return t(msg_key, value=_flatten_one_line(str(value), limit)) if value else ""
 
 
 _NL = "\n{}"
@@ -443,7 +451,13 @@ def _fmt_completed(ev, n) -> tuple:
         wake_handoff = _first_line(str(payload_summary), 200)
     elif n.task and n.task.result:
         wake_handoff = _first_line(n.task.result, 160)
-    handoff = f"\n{wake_handoff}" if wake_handoff is not None else ""
+    # ``wake_handoff`` is worker-authored (the task's own completion summary/result). The WAKE
+    # copy below is fenced by ``_fence_handoff`` unchanged, but the PASSIVE half (``handoff`` --
+    # read and judged by a human, never fenced) must be scrubbed the same way ``self.title`` is:
+    # ``_first_line`` only drops LATER lines, so a bidi override or isolate riding the one line it
+    # keeps still survives and can reorder how the rest of the ping reads (#F1984).
+    passive_handoff = _flatten_one_line(wake_handoff, 200) if wake_handoff is not None else None
+    handoff = f"\n{passive_handoff}" if passive_handoff is not None else ""
     return (t("gateway.kanban.ping.completed", head=n.head, title=n.title, handoff=handoff),
             _fence_handoff(wake_handoff), None)
 
@@ -456,7 +470,13 @@ def _fmt_review_requested(ev, n) -> tuple:
     summary = _payload(ev, "summary")
     if summary:
         summary = str(summary)
-        handoff = f"\n{summary[:200]}"
+        # The PASSIVE half used to be a bare ``summary[:200]`` slice with none of
+        # ``_fmt_completed``'s ``_first_line`` either: a worker's own embedded newlines rode
+        # straight into the ping and could forge extra lines that read as the notifier's own text
+        # rather than a quotation of the worker's (#F1984). Scrub it through the same one-line
+        # collapse every other untrusted field here uses. The WAKE half (``wake_handoff``, fenced
+        # by ``_fence_handoff`` below) is unchanged.
+        handoff = f"\n{_flatten_one_line(summary, 200)}"
         wake_handoff = _first_line(summary, 200)
     return (t("gateway.kanban.ping.review_requested", head=n.head, title=n.title, handoff=handoff),
             _fence_handoff(wake_handoff), None)
@@ -625,8 +645,11 @@ class _KanbanNotification:
         self.sub_profile = sub.get("notifier_profile") or ""
         self.title = neutralize_inline(task.title if task else sub["task_id"], 120)
         self.board_tag = t("gateway.kanban.ping.board_tag", board=self.board_slug) if self.board_slug else ""
-        # Attribute the ping to the worker that did the work.
-        tag = t("gateway.kanban.ping.assignee_tag", assignee=task.assignee) if task and task.assignee else ""
+        # Attribute the ping to the worker that did the work. ``assignee`` is stored on the row
+        # (``_canonical_assignee`` now refuses an invalid value at every write path), but a row
+        # written before that fix landed can still carry one, and this rides the PASSIVE ping
+        # unfenced -- scrub it the same way ``self.title`` two lines up already is (#F1967).
+        tag = t("gateway.kanban.ping.assignee_tag", assignee=neutralize_inline(task.assignee, 64)) if task and task.assignee else ""
         self.head = t("gateway.kanban.ping.head", board_tag=self.board_tag, assignee_tag=tag, task_id=self.task_id)
         # The wake self-post path needs the key even when every event was skipped.
         self.sub_key = (sub["task_id"], sub["platform"], sub["chat_id"], sub.get("thread_id") or "")
