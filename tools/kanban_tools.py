@@ -747,6 +747,15 @@ def _handle_complete(args: dict, **kw) -> str:
     _check(summary or result, "provide at least one of: summary (preferred), result")
     _require_dict_metadata(metadata)
     metadata = _stamp_worker_session_metadata(tid, metadata)
+    # Finding 2 (card t_39fdbc2d): a Round-N fixes card (`created_by ==
+    # "review-loop"`, see `_open_review_fix_card`) ends with kanban_complete,
+    # never kanban_request_review, so the hand-off gate must also run there --
+    # same ordering as _handle_request_review, a quick read then the slow gate
+    # call outside any held board connection.
+    with _board(args.get("board")) as (kb, conn):
+        precheck_task = kb.get_task(conn, tid)
+    if precheck_task is not None and precheck_task.created_by == "review-loop":
+        metadata = _apply_handoff_gate((summary or result or "").strip(), metadata)
     with _board(args.get("board")) as (kb, conn):
         # Goal-mode pre-completion judge gate (Issue #38367). Prevent workers from bypassing the auxiliary
         # judge by calling kanban_complete before acceptance criteria are met. Only enforce when a judge is
@@ -879,7 +888,13 @@ def _handle_schedule(args: dict, **kw) -> str:
 
 def _apply_handoff_gate(summary: str, metadata: Optional[dict]) -> Optional[dict]:
     """Hand-off gate (card t_31caf1fc, Max 2026-12-19): run the two checks on
-    the card's PR before letting ``kanban_request_review`` through. A hand-off
+    the card's PR before letting a BUILDER's hand-off through —
+    ``kanban_request_review`` claimed from ready/todo, or a Round-N fixes
+    card's ``kanban_complete`` (``created_by == "review-loop"``). It is
+    skipped on a ``kanban_request_review`` claimed from the review lane (a
+    reviewer handing the same card on, e.g. code review -> security review):
+    that is not new work to gate, see
+    ``hermes_cli.kanban_db.current_run_claimed_from_review``. A hand-off
     whose summary/metadata names no PR the gate recognises (an un-configured
     repo, or no ``PR #N (owner/repo)``/github.com PR URL at all) is not
     enforced and returns ``metadata`` unchanged — see
@@ -944,7 +959,14 @@ def _handle_request_review(args: dict, **kw) -> str:
         _check(profile_exists(reviewer),
                f"reviewer profile {reviewer!r} is not installed. "
                f"Installed profiles: {', '.join(list_profile_names())}")
-    metadata = _apply_handoff_gate(summary, metadata)
+    # Finding 1 (card t_39fdbc2d): the gate is for a BUILDER's hand-off; a
+    # reviewer handing the same card on to the next review phase (current run
+    # claimed from the review lane, e.g. code review -> security review) is
+    # not new work to re-gate. Quick read, closed before the slow gate call.
+    with _board(args.get("board")) as (kb, conn):
+        skip_gate = kb.current_run_claimed_from_review(conn, tid)
+    if not skip_gate:
+        metadata = _apply_handoff_gate(summary, metadata)
     with _board(args.get("board")) as (kb, conn):
         _goal_gate("kanban_request_review", kb.get_task(conn, tid), tid, summary)
         try:

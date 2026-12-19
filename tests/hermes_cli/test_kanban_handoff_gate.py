@@ -359,3 +359,199 @@ def test_run_gate_skips_an_unconfigured_repo():
     assert report.covered is False
     assert report.ok is True
     assert "not configured" in report.skip_reason
+
+
+# --------------------------------------------------------------------------
+# Card t_39fdbc2d: tests for the findings 3-6 fixes (card t_fd92767d) that
+# were not yet covered by a test.
+
+def test_check1_scenario_a_body_only_edit_is_detected_sibling_never_named(tmp_path, scratch):
+    """Check 1 scenario A: a body-only edit to an EXISTING test -- its own
+    ``def`` line unchanged across base/head -- is still read as "changed" via
+    the AST range overlapping the diff's added lines (not an added-lines-only
+    regex on the ``def`` line itself), and an untouched sibling test living in
+    the same file is never named even though it also ran."""
+    repo = _init_repo(tmp_path)
+    _write(repo, "calc.py", "def inc(x):\n    return x\n")  # bug: not incrementing
+    _write(repo, "tests/test_calc.py",
+           "def test_placeholder():\n    assert True\n\n\n"
+           "def test_inc():\n    assert True\n")
+    base = _commit(repo, "base")
+    _write(repo, "tests/test_calc.py",
+           "def test_placeholder():\n    assert True\n\n\n"
+           "def test_inc():\n    assert True  # edited but proves nothing\n")
+    head = _commit(repo, "body-only edit to test_inc, its def line untouched")
+
+    diff = gate._diff_name_status(repo, base, head)
+    test_files = sorted({p for s, p in diff if s != "D" and PY_CFG.is_test_file(p)})
+    result = gate._check1(PY_CFG, repo, scratch, sys.executable, base, head, test_files)
+
+    # Detected as changed: a vacuous body edit is still required to fail at
+    # base, and it does not (both revisions assert True), so it is refused.
+    assert result.ok is False
+    assert "test_inc" in result.detail
+    assert "test_placeholder" not in result.detail, "an untouched sibling must never be named"
+
+
+def test_check1_scenario_b_new_test_does_not_flag_a_longer_untouched_sibling(tmp_path, scratch):
+    """Check 1 scenario B (card t_fd92767d finding 4B regression guard): a
+    new ``test_add`` must not also flag an untouched ``test_add_basic`` via a
+    substring match -- only an exact test name (optionally with a parametrize
+    suffix) counts."""
+    repo = _init_repo(tmp_path)
+    _write(repo, "calc.py", "def add(a, b):\n    return a + b - 1\n")  # off-by-one bug
+    _write(repo, "tests/test_calc.py",
+           "def test_placeholder():\n    assert True\n\n\n"
+           "def test_add_basic():\n    assert True\n")
+    base = _commit(repo, "base")
+    _write(repo, "calc.py", "def add(a, b):\n    return a + b\n")  # fixed
+    _write(repo, "tests/test_calc.py",
+           "from calc import add\n\n\n"
+           "def test_placeholder():\n    assert True\n\n\n"
+           "def test_add_basic():\n    assert True\n\n\n"
+           "def test_add():\n    assert add(2, 2) == 4\n")
+    head = _commit(repo, "add a new test_add; sibling test_add_basic untouched")
+
+    diff = gate._diff_name_status(repo, base, head)
+    test_files = sorted({p for s, p in diff if s != "D" and PY_CFG.is_test_file(p)})
+    result = gate._check1(PY_CFG, repo, scratch, sys.executable, base, head, test_files)
+
+    assert result.ok is True, result.detail
+    assert "test_add_basic" not in result.detail
+
+
+def test_check1_scenario_d_an_edit_that_weakens_a_test_to_prove_nothing_is_caught(tmp_path, scratch):
+    """Check 1 scenario D: an existing test that used to exercise real
+    behaviour has its body weakened to ``assert True`` -- a regression that
+    makes it pass at base too. It must still be caught even though only its
+    body changed (the ``def`` line is untouched)."""
+    repo = _init_repo(tmp_path)
+    _write(repo, "calc.py", "def add(a, b):\n    return a + b - 1\n")  # off-by-one bug
+    _write(repo, "tests/test_calc.py",
+           "from calc import add\n\n\n"
+           "def test_add():\n    assert add(2, 2) == 4\n")
+    base = _commit(repo, "base")
+    _write(repo, "tests/test_calc.py",
+           "from calc import add\n\n\n"
+           "def test_add():\n    assert True  # weakened, proves nothing now\n")
+    head = _commit(repo, "weaken test_add's assertion, def line untouched")
+
+    diff = gate._diff_name_status(repo, base, head)
+    test_files = sorted({p for s, p in diff if s != "D" and PY_CFG.is_test_file(p)})
+    result = gate._check1(PY_CFG, repo, scratch, sys.executable, base, head, test_files)
+
+    assert result.ok is False
+    assert "test_add" in result.detail
+
+
+NO_REPORT_CFG = RepoGateConfig(
+    repo="fixture/no-report", language="python", is_test_file=_is_py_test,
+    # Never writes junit_path at all -- a crash before the framework starts,
+    # or simply a misconfigured build_cmd.
+    build_cmd=lambda ctx, relpath, junit_path: [sys.executable, "-c", "pass"],
+    extract_new_test_names=_py_new_test_names,
+)
+
+
+def test_check1_and_check2_are_red_when_the_runner_writes_no_report(tmp_path, scratch):
+    """Card t_fd92767d finding 5: a runner that writes no report at all must
+    read red on both checks, never the vacuous "0 passed, 0 failed" that
+    used to read as a silent pass."""
+    repo = _init_repo(tmp_path)
+    _write(repo, "tests/test_calc.py", "def test_placeholder():\n    assert True\n")
+    base = _commit(repo, "base")
+    _write(repo, "tests/test_calc.py",
+           "def test_placeholder():\n    assert True\n\n\n"
+           "def test_new():\n    assert True\n")
+    head = _commit(repo, "add a test; the runner never produces a report")
+
+    diff = gate._diff_name_status(repo, base, head)
+    test_files = sorted({p for s, p in diff if s != "D" and NO_REPORT_CFG.is_test_file(p)})
+
+    r1 = gate._check1(NO_REPORT_CFG, repo, scratch, sys.executable, base, head, test_files)
+    assert r1.ok is False
+    assert "no test cases were reported at base" in r1.detail
+
+    r2 = gate._check2(NO_REPORT_CFG, repo, scratch, sys.executable, head, test_files)
+    assert r2.ok is False
+    assert "no test cases were reported at head" in r2.detail
+
+
+def test_run_gate_resolves_a_renamed_repo_before_the_gate_repos_lookup(monkeypatch, tmp_path):
+    """Card t_fd92767d finding 3: a repo's pre-transfer name is not in
+    GATE_REPOS directly, but resolves to a configured canonical name via
+    GitHub's current owner/name (a rename or org transfer) before falling
+    back to "not configured"."""
+    repo = _init_repo(tmp_path)
+    _write(repo, "calc.py", "def mul(a, b):\n    return a * b\n")
+    _write(repo, "tests/test_calc.py", "def test_placeholder():\n    assert True\n")
+    _commit(repo, "base")
+    _git(repo, "branch", "-m", "dev")
+    _git(repo, "checkout", "-q", "-b", "pr-branch")
+    _write(repo, "tests/test_calc.py",
+           "def test_placeholder():\n    assert True\n\n\n"
+           "def test_mul():\n    assert True\n")
+    head = _commit(repo, "a new test")
+
+    monkeypatch.setitem(gate.GATE_REPOS, "fixture/py", PY_CFG)
+    monkeypatch.setattr(gate, "fetch_pr_info", lambda repo_name, number: _pr_info("dev", head))
+    monkeypatch.setattr(gate, "_clone", lambda repo_name, dest, timeout=170: gate._run(
+        ["git", "clone", "-q", str(repo), str(dest)], timeout=timeout))
+    monkeypatch.setattr(gate, "_fetch_pr_refs", lambda *a, **k: None)
+    monkeypatch.setattr(gate, "_canonical_repo_name",
+                         lambda name: "fixture/py" if name == "old-owner/py" else None)
+
+    report = gate.run_gate("old-owner/py", 1)
+    assert report.covered is True
+    assert report.repo == "fixture/py"
+
+
+def test_run_gate_does_not_resolve_a_name_canonical_resolution_cannot_place(monkeypatch):
+    """The fallback only helps when the resolved canonical name IS
+    configured; an unrelated/unresolvable repo still reads not-configured."""
+    monkeypatch.setattr(gate, "_canonical_repo_name", lambda name: None)
+    report = gate.run_gate("some-owner/not-configured-at-all", 3)
+    assert report.covered is False
+    assert "not configured" in report.skip_reason
+
+
+def test_extract_pr_reference_prefers_url_over_a_bracketed_branch_name_same_number():
+    """Card t_fd92767d finding 3: a github.com PR URL plus prose naming a
+    branch name in brackets for the SAME PR number (not a second repo) must
+    resolve to the URL's repo, not read as ambiguous."""
+    summary = ("Pushed to PR #48 (feat/buy-steps-next-on-fill) -- see "
+               "https://github.com/qozle/resume-site/pull/48")
+    assert gate.extract_pr_reference(summary, None) == ("qozle/resume-site", 48)
+
+
+PY_CFG_WITH_OTHER = RepoGateConfig(
+    repo="fixture/py-with-other", language="python", is_test_file=_is_py_test,
+    build_cmd=PY_CFG.build_cmd, extract_new_test_names=_py_new_test_names,
+    other_test_file=lambda path: path.endswith(".test.ts"),
+)
+
+
+def test_run_gate_reads_not_covered_when_only_other_test_files_changed(monkeypatch, tmp_path):
+    """Card t_fd92767d finding 6: a PR whose only test changes are in a
+    language/runner this repo's gate config does not run yet (``other_test_file``)
+    reads ``mode="not-covered"``, ``ok=True`` -- never refused as "no tests"."""
+    repo = _init_repo(tmp_path)
+    _write(repo, "calc.py", "def mul(a, b):\n    return a * b\n")
+    _write(repo, "tests/test_calc.py", "def test_placeholder():\n    assert True\n")
+    _commit(repo, "base")
+    _git(repo, "branch", "-m", "dev")
+    _git(repo, "checkout", "-q", "-b", "pr-branch")
+    _write(repo, "ui/foo.test.ts", "test('x', () => { expect(1).toBe(1) })\n")
+    head = _commit(repo, "only a vitest-shaped file touched, no python test")
+
+    monkeypatch.setitem(gate.GATE_REPOS, "fixture/py-with-other", PY_CFG_WITH_OTHER)
+    monkeypatch.setattr(gate, "fetch_pr_info", lambda repo_name, number: _pr_info("dev", head))
+    monkeypatch.setattr(gate, "_clone", lambda repo_name, dest, timeout=170: gate._run(
+        ["git", "clone", "-q", str(repo), str(dest)], timeout=timeout))
+    monkeypatch.setattr(gate, "_fetch_pr_refs", lambda *a, **k: None)
+
+    report = gate.run_gate("fixture/py-with-other", 1)
+    assert report.covered is True
+    assert report.ok is True
+    assert report.check1 is not None
+    assert report.check1.mode == "not-covered"

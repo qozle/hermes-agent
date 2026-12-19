@@ -526,6 +526,8 @@ Three reasons:
 
 `kanban_request_review` can run a self-check against the card's own pull request before the hand-off is accepted, for repos listed in `hermes_cli/kanban_handoff_gate_repos.py::GATE_REPOS`. It fires only when the call's `summary` or `metadata` names a PR the gate recognises — a `PR #<n> (<owner>/<repo>)` mention or a `https://github.com/<owner>/<repo>/pull/<n>` URL — and it is a no-op for any other repo or any hand-off that names no PR at all.
 
+It runs on a BUILDER's hand-off only: a `kanban_request_review` whose current run was claimed from the review lane (a reviewer handing the same card on to the next phase, e.g. the code review handing off to the security review) skips it, since that run did not change the PR. The same gate also runs on `kanban_complete` for a Round-N fixes card (`created_by == "review-loop"`), since those cards end with `kanban_complete` rather than `kanban_request_review`.
+
 Two checks, both plain code, no model calls:
 
 1. **A new or changed test must fail without the change.** Every test file the PR adds or modifies is run, with its PR-head content, against the PR's base commit. A test that passes there proves nothing and is named in the refusal. A deliberate control test — proving a fix costs nothing on the ordinary path, meant to stay green at both base and head — is exempted by a `GATE: no-fail-at-base` marker in its own docstring or comment. A PR touching no test files passes this check only with an explicit `no-test: <reason>` marker in the PR body.
