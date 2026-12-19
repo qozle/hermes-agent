@@ -324,6 +324,20 @@ class TestControlCharSplitTokens:
         tok = "ghp_abcdef1234567890ABCDEF1234567890abcdef"
         self._assert_split_masked(f"{tok[:10]}\u200b{tok[10:]}", tok)
 
+    def test_c1_control_split_token_masks(self):
+        """F1983: the old class covered only \\x00-\\x1f/\\x7f, not the C1 range U+0080-U+009F —
+        a credential split by a C1 control (e.g. NEL U+0085) escaped the contiguous prefix regex
+        and was printed in cleartext. Red on dev 36362867."""
+        tok = "ghp_abcdef1234567890ABCDEF1234567890abcdef"
+        for c1 in ("\u0085", "\u0090"):
+            self._assert_split_masked(f"{tok[:10]}{c1}{tok[10:]}", tok)
+
+    def test_bidi_isolate_split_token_masks(self):
+        """F1983: a directional isolate (U+2066-U+2069) also escaped the old class, which only
+        went as far as the single word-joiner U+2060. Red on dev 36362867."""
+        tok = "ghp_abcdef1234567890ABCDEF1234567890abcdef"
+        self._assert_split_masked(f"{tok[:10]}\u2066{tok[10:]}", tok)
+
     def test_complete_token_does_not_swallow_next_line(self):
         # A COMPLETE token at end-of-line followed by ordinary text must not
         # be joined across the newline — the ordinary prefix pass masks the

@@ -4,6 +4,7 @@ from __future__ import annotations
 from agent.compression_marker import _COMPRESSION_MARKER_RE
 from agent.lsp.reporter import (
     MAX_PER_FILE,
+    _sanitize_field,
     format_diagnostic,
     report_for_file,
     truncate,
@@ -108,3 +109,27 @@ def test_report_for_file_escapes_file_path_attribute():
     # And the surrounding block structure must still close cleanly.
     assert report.count("<diagnostics ") == 1
     assert report.count("</diagnostics>") == 1
+
+
+# -- F1985: category-Zs separators must survive, control/format chars must not -------------
+
+
+def test_sanitize_field_keeps_non_breaking_space_as_separator():
+    """F1985: the old filter (``ch == " " or ch.isprintable()``) dropped every category-Zs
+    separator except the plain ASCII space, so NBSP ran the words either side together.
+    Red on dev 36362867."""
+    assert _sanitize_field("alpha\u00a0beta", limit=300) == "alpha beta"
+
+
+def test_sanitize_field_keeps_ideographic_space_as_separator():
+    """F1985: the CJK ideographic space (U+3000) vanished the same way. Red on dev 36362867."""
+    assert _sanitize_field("alpha\u3000beta", limit=300) == "alpha beta"
+
+
+def test_sanitize_field_still_strips_control_and_bidi_override():
+    """The widened keep-set must not reopen the hole _sanitize_field exists to close: a plain
+    control character and a bidi override are removed outright, not turned into a space."""
+    out = _sanitize_field("alpha\x07\u202ebeta", limit=300)
+    assert "\x07" not in out
+    assert "\u202e" not in out
+    assert out == "alphabeta"
