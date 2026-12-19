@@ -142,7 +142,7 @@ def parse_pack(text: str, *, source: str = "<pack>") -> PluginPack:
     """Parse and validate a pack YAML document."""
     import hermes_yaml as yaml
     try:
-        raw = yaml.safe_load(text)
+        raw = yaml.safe_load(text, source=source)
     except yaml.YAMLError as exc:
         raise PackError(f"Pack {source} is not valid YAML: {exc}") from exc
     if not isinstance(raw, dict):

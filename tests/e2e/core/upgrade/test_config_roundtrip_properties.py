@@ -399,13 +399,13 @@ class ReadFaults:
         import utils
         real = utils.fast_safe_load
 
-        def wrapped(stream):
+        def wrapped(stream, source=None):
             name = getattr(stream, "name", None)
             if isinstance(name, str) and os.path.abspath(name) == self.path:
                 self.count += 1
                 if self.count in self.fail_at:
                     raise OSError(errno.EMFILE, "Too many open files (C18 injected)")
-            return real(stream)
+            return real(stream, source=source)
         monkeypatch.setattr(utils, "fast_safe_load", wrapped)
 
     def arm(self, *ks: int) -> None:

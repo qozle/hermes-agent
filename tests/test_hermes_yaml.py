@@ -1,6 +1,7 @@
 """Contracts for Hermes' shared YAML reader and writer."""
 
 import io
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -105,3 +106,103 @@ def test_parallel_calls_do_not_share_parser_or_emitter_state():
     with pytest.raises(yaml.YAMLError):
         yaml.safe_dump(object())
     assert yaml.safe_load(yaml.safe_dump({"healthy": True})) == {"healthy": True}
+
+
+# --- Security: F1958/F1959 — byte cap + merge-key (alias) expansion bound -------------------
+#
+# safe_load previously handed the whole document to ruamel's safe loader with no byte cap and
+# no bound on merge-key expansion, so a tiny nested-merge document (``<<: [*prev, *prev]``,
+# doubling every level) made construction cost exponential in the document's size — measured on
+# this tree at a few hundred bytes: 25s+ and climbing. These tests pin the fix: both caps live in
+# ``hermes_yaml`` as ``MAX_YAML_DOCUMENT_BYTES`` / ``MAX_YAML_MERGE_EXPANSIONS``.
+
+
+def _nested_merge_bomb(levels: int) -> str:
+    """A ``<<: [*prev, *prev]`` document that doubles in materialized size every level —
+    built in the test, not a committed fixture blob, so the exploit shape stays visible here."""
+    lines = ["base: &a0 {x: 1}"]
+    for i in range(1, levels + 1):
+        lines.append(f"l{i}: &a{i} {{<<: [*a{i - 1}, *a{i - 1}]}}")
+    return "\n".join(lines) + "\n"
+
+
+def _call_with_hard_timeout(fn, timeout: float):
+    """Run *fn* in a thread and return its result, or fail the test at *timeout* instead of
+    hanging the whole suite — the point of this helper: if a future change removes the
+    merge-expansion bound, the exploit document would otherwise block this test (and the
+    per-file runner) for as long as the doubling takes to notice, rather than failing fast."""
+    outcome: dict = {}
+
+    def target():
+        try:
+            outcome["value"] = fn()
+        except BaseException as exc:  # re-raised on the calling thread below
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        pytest.fail(
+            f"did not return within {timeout}s — the merge-expansion bound appears to be "
+            "missing or raised (this is the mutant-red case: it must fail fast, not hang)"
+        )
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["value"]
+
+
+def test_merge_key_bomb_is_refused_instead_of_expanding_exponentially():
+    """A document whose merge keys double in materialized size every level is refused with the
+    cap named, in well under a second, regardless of how many levels it declares. Unbounded, 21
+    levels of this exact shape measured 5.7s and climbing on this tree (see hermes_yaml.py's
+    module docstring for the full curve) — 24 levels here is comfortably past that cliff, so a
+    regression that removes the bound hangs instead of raising and is caught by the hard timeout
+    above rather than wedging the test run (proven by hand: monkeypatching
+    ``MAX_YAML_MERGE_EXPANSIONS`` to a no-op value turns this red — see the PR description for
+    the before/after run)."""
+    doc = _nested_merge_bomb(levels=24)
+    with pytest.raises(yaml.YamlSafetyError, match=r"merge-key.*20000"):
+        _call_with_hard_timeout(lambda: yaml.safe_load(doc), timeout=5.0)
+
+
+def test_oversized_document_is_refused_and_names_the_cap_and_source():
+    oversized = "x: '" + ("a" * (yaml.MAX_YAML_DOCUMENT_BYTES + 1)) + "'"
+    with pytest.raises(yaml.YamlSafetyError) as exc_info:
+        yaml.safe_load(oversized, source="/fake/path/config.yaml")
+    message = str(exc_info.value)
+    assert str(yaml.MAX_YAML_DOCUMENT_BYTES) in message
+    assert "/fake/path/config.yaml" in message
+
+
+def test_oversized_document_refused_even_without_a_source():
+    oversized = "x: '" + ("a" * (yaml.MAX_YAML_DOCUMENT_BYTES + 1)) + "'"
+    with pytest.raises(yaml.YamlSafetyError, match=str(yaml.MAX_YAML_DOCUMENT_BYTES)):
+        yaml.safe_load(oversized)
+
+
+def test_normal_documents_of_realistic_size_still_parse_unchanged():
+    """The cap must not refuse what the real system produces: a config.yaml-sized document (the
+    largest one measured in this tree, ~27 KB) and ordinary merge-key use both parse exactly as
+    before."""
+    big = "\n".join(f"key_{i}: value number {i}" for i in range(1200))  # ~27 KB, config.yaml-scale
+    assert len(big.encode("utf-8")) < yaml.MAX_YAML_DOCUMENT_BYTES
+    parsed = yaml.safe_load(big)
+    assert parsed["key_0"] == "value number 0"
+    assert parsed["key_1199"] == "value number 1199"
+
+    merged = yaml.safe_load(
+        "defaults: &defaults {enabled: true, retries: 3}\n"
+        "profile_a: {<<: *defaults, enabled: false}\n"
+        "profile_b: {<<: *defaults}\n"
+    )
+    assert merged["profile_a"] == {"enabled": False, "retries": 3}
+    assert merged["profile_b"] == {"enabled": True, "retries": 3}
+
+
+def test_safe_load_source_kwarg_accepts_file_and_bytes_streams():
+    """*source* is accepted on every stream shape safe_load already supports."""
+    assert yaml.safe_load(io.StringIO("a: 1"), source="s") == {"a": 1}
+    assert yaml.safe_load(b"a: 1", source="b") == {"a": 1}
+    assert fast_safe_load("a: 1", source="fast") == {"a": 1}
+

@@ -190,7 +190,7 @@ class FileBackend:
     def read_path(path: Path) -> Any:
         from utils import fast_safe_load
         with open(path, encoding="utf-8-sig") as f:
-            return fast_safe_load(f)
+            return fast_safe_load(f, source=str(path))
 
     @staticmethod
     def read_path_readonly(path: Path) -> Any:

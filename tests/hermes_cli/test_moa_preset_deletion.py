@@ -274,11 +274,11 @@ def test_moa_save_refuses_transient_read_failure_without_losing_config(tmp_path,
     real_load = utils.fast_safe_load
     failed_reads = []
 
-    def fail_once(stream):
+    def fail_once(stream, source=None):
         if getattr(stream, "name", None) == str(config_path) and not failed_reads:
             failed_reads.append(str(config_path))
             raise OSError(errno.EMFILE, "Too many open files")
-        return real_load(stream)
+        return real_load(stream, source=source)
 
     # Config reads go through the ConfigBackend seam, which parses with utils.fast_safe_load.
     monkeypatch.setattr(utils, "fast_safe_load", fail_once)
