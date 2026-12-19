@@ -191,9 +191,16 @@ def _save_index(index: dict) -> None:
 
 
 def _url_digest(url: str, format: Optional[str], provider: str = "") -> str:
+    """Cache key for one (url, format, provider) request identity. Full SHA-256 hex (not
+    truncated): this key doubles as the on-disk filename AND the sole index entry for this
+    request, so a short truncated digest colliding between two DIFFERENT requests would let one
+    write silently evict the other's file and index metadata — a later read for the evicted
+    request would then serve the other request's content under its own url/title. The full
+    digest keeps identical requests coalescing (the only thing a short key bought) while making
+    that collision practically unreachable."""
     # format AND provider are part of the key: html != markdown, and one backend's rendering is not another's.
     raw = f"{url}\n{format or 'markdown'}\n{provider or ''}"
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def _entry_file_path(url: str, format: Optional[str], provider: str) -> Optional[Path]:

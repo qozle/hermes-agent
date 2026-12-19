@@ -329,6 +329,19 @@ def test_index_eviction_keeps_newest(monkeypatch, _isolated_cache):
     assert set(saved) == {"digest3", "digest4", "digest5"}
 
 
+def test_url_digest_is_full_sha256_not_truncated():
+    """Regression for F1993's sibling sweep: _url_digest doubles as both the on-disk filename
+    and the sole index key for one (url, format, provider) request. A truncated digest that
+    two DIFFERENT requests could collide on would let one extract_cache_put silently evict
+    another request's file and index entry (a later get for the evicted request would then
+    read back the colliding request's content under its own url/title). Keeping the full
+    64-char hex digest makes that collision practically unreachable while identical requests
+    still coalesce (test_extract_cache_roundtrip and friends, above)."""
+    digest = wrc._url_digest("https://example.com/page", "markdown", "firecrawl")
+    assert len(digest) == 64
+    int(digest, 16)  # valid hex
+
+
 def test_ttl_clamping(monkeypatch):
     monkeypatch.setattr(wrc, "_web_config", lambda: {"cache_ttl_minutes": 0})
     assert wrc.ttl_seconds() == 60.0          # floor 1 minute
