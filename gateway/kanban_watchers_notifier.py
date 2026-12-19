@@ -80,14 +80,23 @@ _LOCAL_PATH_RE = re.compile(r"(?<![\w:/])(?:/(?:Users|home|private|tmp|var|etc|w
 
 
 def _safe_review_reason(value: Any, limit: int = 160) -> str:
-    """Return a mobile-friendly review reason safe for external delivery."""
+    """Return a mobile-friendly review reason safe for external delivery.
+
+    This is reviewer-authored free text (``reason``/``reviewer``/``implementer`` on a
+    ``changes_requested`` event) riding the PASSIVE ping unfenced, the same class of untrusted
+    field as a worker's handoff summary or the assignee tag. Redaction and path masking ran here
+    before this scrub existed, but neither removes a bidi override or isolate, so a hostile value
+    in any of those three fields reached the ping with the format character intact. Order matters:
+    redact FIRST (a secret must never survive even inside a format character's reach), then mask
+    paths, then collapse to one line with :func:`_flatten_one_line`'s underlying scrub
+    (``neutralize_inline`` -- also folds in the whitespace-collapse and length-cap this function
+    used to do itself).
+    """
     from agent.redact import redact_sensitive_text
 
     reason = redact_sensitive_text("" if value is None else str(value), force=True, redact_url_credentials=True)
-    reason = " ".join(_LOCAL_PATH_RE.sub("[local path]", reason).split())
-    if len(reason) > limit:
-        reason = reason[: limit - 1].rstrip() + "…"
-    return reason
+    reason = _LOCAL_PATH_RE.sub("[local path]", reason)
+    return neutralize_inline(reason, limit)
 
 
 def _wake_scope_id(adapter: Any, sub: dict) -> Optional[str]:
@@ -579,16 +588,21 @@ def _fmt_approval_requested(ev, n) -> tuple:
     as more of the handoff; ``command`` gets the same scrub plus a stated cut marker
     (``_flatten_command_with_cut_notice``) naming how much was dropped, since silently cutting
     the one field an approval is actually about is what let a worker hide the part that
-    mattered past the 600th character. The locale strings place both under a heading that marks
-    them as the worker's own claim, quoted, with the "decide now" / "answer" instruction fixed
-    ABOVE that heading so appended text can never masquerade as part of the instruction itself.
+    mattered past the 600th character. ``token`` is a stored row value too (same class as the
+    assignee tag and ``status``): every live writer only ever stores a hex string
+    (``secrets.token_hex(4)``), but a legacy or hand-edited row could still carry a newline or
+    format character, so it goes through the same one-line flatten before it reaches either the
+    passive message or the wake handoff (it is used, unfenced, in both). The locale strings place
+    both under a heading that marks them as the worker's own claim, quoted, with the "decide now" /
+    "answer" instruction fixed ABOVE that heading so appended text can never masquerade as part of
+    the instruction itself.
     An approval is still bound to the exact command by its digest
     (``tools/approval_kanban.py::decision_matches_command``), never by whatever this display
     happens to show — the marker here is so a reader never mistakes a short view for the whole
     command, not the thing that actually enforces the binding.
     """
     payload = ev.payload or {}
-    token = str(payload.get("token") or "")
+    token = _flatten_one_line(str(payload.get("token") or ""), 64)
     aim = _flatten_one_line(str(payload.get("aim") or ""), 400)
     raw_length = payload.get("command_length")
     try:
@@ -614,7 +628,15 @@ _EVENT_FORMATTERS: dict[str, Callable[[Any, _KanbanNotification], tuple]] = {
     "gave_up": _fmt_gave_up,
     "crashed": lambda ev, n: (t("gateway.kanban.ping.crashed", head=n.head), None, None),
     "timed_out": _fmt_timed_out,
-    "status": lambda ev, n: (t("gateway.kanban.ping.status", head=n.head, status=_payload(ev, "status") or ""), None, None),
+    # ``status`` is a stored row value (dashboard drag-drop, `_set_status_direct()`), the same kind
+    # of field the assignee tag and ``_clip``'s free-text payloads are scrubbed for -- a legacy or
+    # hand-edited row can still carry one with an embedded newline/format character, even though
+    # every live writer only ever stores a fixed enum word (#F1990).
+    "status": lambda ev, n: (
+        t("gateway.kanban.ping.status", head=n.head,
+          status=_flatten_one_line(str(_payload(ev, "status") or ""), 64)),
+        None, None,
+    ),
     "review_requested": _fmt_review_requested,
     "changes_requested": _fmt_changes_requested,
     "block_loop_detected": _fmt_block_loop_detected,

@@ -29,11 +29,16 @@ import unicodedata
 
 import pytest
 
+from agent.i18n import t
 from evals.heartbeat_idle_wire import WireAdapter
 from gateway.config import Platform, PlatformConfig
 from gateway.kanban_watchers_notifier import (
+    _EVENT_FORMATTERS,
     _KanbanNotification,
+    _fmt_approval_requested,
+    _fmt_changes_requested,
     _fmt_completed,
+    _fmt_gave_up,
     _fmt_review_requested,
     _notifier_collect,
 )
@@ -55,13 +60,15 @@ class _Ev:
 
 
 class _Notif:
-    """Minimal stand-in for ``_KanbanNotification``: only ``.head``/``.title``/``.task`` are read
-    by ``_fmt_completed``/``_fmt_review_requested``."""
+    """Minimal stand-in for ``_KanbanNotification``: only ``.head``/``.title``/``.task``/
+    ``.board_tag``/``.task_id`` are read by the formatters under test."""
 
-    def __init__(self, *, head="HEAD", title="TITLE", task=None):
+    def __init__(self, *, head="HEAD", title="TITLE", task=None, board_tag="", task_id="T1"):
         self.head = head
         self.title = title
         self.task = task
+        self.board_tag = board_tag
+        self.task_id = task_id
 
 
 # --- Test 1: _fmt_review_requested, a forged newline ------------------------------------------
@@ -92,6 +99,91 @@ def test_completed_passive_text_strips_format_characters(hostile_char):
     assert not any(unicodedata.category(ch) == "Cf" for ch in msg), (
         f"a Cf format character survived into the passive ping: {msg!r}")
     assert "done" in msg and "reversed tail" in msg
+
+
+# --- Tests new-1 & new-2: _fmt_changes_requested, bidi override in reason/reviewer/implementer -
+
+
+@pytest.mark.parametrize("field", ["reason", "reviewer", "implementer"])
+def test_changes_requested_passive_strips_format_characters(field):
+    """``_safe_review_reason`` redacted secrets and masked paths but never removed a bidi
+    override/isolate, so a hostile ``reason``/``reviewer``/``implementer`` rode the
+    ``changes_requested`` passive ping with the format character intact."""
+    payload = {"reason": "needs more tests", "reviewer": "bob", "implementer": "alice"}
+    payload[field] = f"plain{RLO}text"
+    msg, _wake, reason_text = _fmt_changes_requested(_Ev(payload), _Notif())
+
+    assert RLO not in msg
+    assert not any(unicodedata.category(ch) == "Cf" for ch in msg), (
+        f"a Cf format character survived into the changes_requested ping: {msg!r}")
+    if field == "reason":
+        assert reason_text is not None and RLO not in reason_text
+
+
+def test_changes_requested_reason_secret_still_redacted():
+    """The bidi-stripping fix must not weaken the pre-existing secret redaction on this field."""
+    secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyz"
+    msg, _wake, reason_text = _fmt_changes_requested(_Ev({"reason": secret}), _Notif())
+
+    assert secret not in msg
+    assert reason_text is not None and secret not in reason_text
+
+
+# --- Tests new-3 & new-4: the `status` ping and the approval `token`, newline + bidi override ---
+
+
+HOSTILE_FREE_TEXT = f"root cause{RLO}evil\nsecond line"
+
+
+def test_status_ping_strips_format_characters_and_stays_one_line():
+    """``status`` is read straight off the stored row (dashboard drag-drop, ``_set_status_direct``);
+    a legacy/hand-edited row can carry a hostile value even though every live writer stores only a
+    fixed enum word."""
+    msg, _wake, _ = _EVENT_FORMATTERS["status"](_Ev({"status": HOSTILE_FREE_TEXT}), _Notif())
+
+    assert RLO not in msg
+    assert not any(unicodedata.category(ch) == "Cf" for ch in msg), (
+        f"a Cf format character survived into the status ping: {msg!r}")
+    assert not any(ln.startswith("second line") for ln in msg.splitlines()), (
+        f"the status value's embedded newline let 'second line' render as its own line: {msg!r}")
+
+
+def test_approval_requested_token_strips_format_characters_and_stays_one_line():
+    """``token`` is a stored row value read unfenced into both the passive message and the wake
+    handoff; a legacy/hand-edited row can carry a hostile value even though every live writer
+    stores only a hex string."""
+    payload = {"token": HOSTILE_FREE_TEXT, "aim": "do a thing", "command": "echo hi"}
+    msg, handoff, _ = _fmt_approval_requested(_Ev(payload), _Notif())
+
+    for rendered in (msg, handoff):
+        assert RLO not in rendered
+        assert not any(unicodedata.category(ch) == "Cf" for ch in rendered), (
+            f"a Cf format character survived into the approval_requested text: {rendered!r}")
+        assert not any(ln.startswith("second line") for ln in rendered.splitlines()), (
+            f"the token's embedded newline let 'second line' render as its own line: {rendered!r}")
+
+
+# --- Tests new-5 & new-6: _clip (blocked reason / gave_up error), newline + bidi override -------
+
+
+def test_blocked_passive_reason_strips_format_characters():
+    msg, _wake, _ = _EVENT_FORMATTERS["blocked"](_Ev({"reason": HOSTILE_FREE_TEXT}), _Notif())
+
+    assert RLO not in msg
+    assert not any(unicodedata.category(ch) == "Cf" for ch in msg), (
+        f"a Cf format character survived into the blocked ping: {msg!r}")
+    assert not any(ln.startswith("second line") for ln in msg.splitlines()), (
+        f"the blocked reason's embedded newline let 'second line' render as its own line: {msg!r}")
+
+
+def test_gave_up_passive_error_strips_format_characters():
+    msg, _wake, _ = _fmt_gave_up(_Ev({"failures": 3, "error": HOSTILE_FREE_TEXT}), _Notif())
+
+    assert RLO not in msg
+    assert not any(unicodedata.category(ch) == "Cf" for ch in msg), (
+        f"a Cf format character survived into the gave_up ping: {msg!r}")
+    assert not any(ln.startswith("second line") for ln in msg.splitlines()), (
+        f"the gave_up error's embedded newline let 'second line' render as its own line: {msg!r}")
 
 
 # --- Shared DB-driven delivery harness (test 4 and the assignee half of test 6) ----------------
@@ -150,6 +242,12 @@ async def test_legacy_row_assignee_with_newline_and_bidi_renders_one_line_head(t
     assignee_lines = [ln for ln in lines if "worker" in ln and "evil" in ln]
     assert len(assignee_lines) == 1, (
         f"the assignee's embedded newline let the head split onto two lines: {lines}")
+    # A mutant that strips only U+202E and leaves the newline intact passes every assertion
+    # above (no Cf char, "worker"+"evil" still share one line) while still splitting "second
+    # line" onto its own rendered line. Assert the exact property the scrub promises: the
+    # newline half of the hostile value can never start a line of its own.
+    assert not any(ln.startswith("second line") for ln in lines), (
+        f"the assignee's embedded newline let 'second line' render as its own line: {lines}")
 
 
 # --- Test 5: the wake copy of 1-3 is unchanged (still fenced, still verbatim) ------------------
@@ -186,14 +284,19 @@ def test_wake_copy_of_1_to_3_is_unchanged_still_fenced_and_verbatim(flow, summar
 
 @pytest.mark.parametrize("flow", ["completed", "review_requested"])
 def test_ordinary_summary_renders_unchanged(flow):
+    """Compares the WHOLE rendered message against the catalog-built string, not just a
+    substring check -- ``summary in msg`` alone cannot catch a mutant that also changes
+    ``head``/``title`` rendering or adds stray characters elsewhere in the line."""
     summary = "plain ordinary handoff summary"
     ev = _Ev({"summary": summary})
     n = _Notif()
     if flow == "completed":
         msg, wake, _ = _fmt_completed(ev, n)
+        expected = t("gateway.kanban.ping.completed", head=n.head, title=n.title, handoff="\n" + summary)
     else:
         msg, wake, _ = _fmt_review_requested(ev, n)
-    assert summary in msg
+        expected = t("gateway.kanban.ping.review_requested", head=n.head, title=n.title, handoff="\n" + summary)
+    assert msg == expected, f"ordinary content must render exactly as today: {msg!r} != {expected!r}"
     assert wake is not None and summary in wake
 
 
