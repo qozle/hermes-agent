@@ -193,6 +193,12 @@ async def test_task_id_with_embedded_newline_and_bidi_renders_as_one_line_wake_h
     task_lines = [ln for ln in lines if ln.startswith("[kanban] Task")]
     assert len(task_lines) == 1, (
         f"the task_id's embedded newline let the wake heading split onto two lines: {lines}")
-    assert "evil" in task_lines[0]
-    assert not any(ln.strip() == "second line" for ln in lines), (
+    # Pin the WHOLE heading, not just a substring: a mutant that scrubs only the bidi override
+    # (category Cf) and leaves the newline intact still passes a `"evil" in task_lines[0]` check
+    # and a `ln.strip() == "second line"` check (the status word follows "second line" on the same
+    # rendered line, so `.strip()` never equals it) -- both would stay green on a split heading.
+    # The exact-match below is the one assertion that goes red for that mutant.
+    assert task_lines[0] == "[kanban] Task t_hostile evil second line completed.", (
+        f"the wake heading is not the expected one-line rendering: {lines}")
+    assert not any(ln.startswith("second line") for ln in lines), (
         f"the task_id's embedded newline let 'second line' render as its own line: {lines}")
