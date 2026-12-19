@@ -820,12 +820,8 @@ def _is_basic_pair_password(password: str) -> bool:
 # Form-urlencoded body: only when the ENTIRE text is a k=v&k=v string.
 _FORM_BODY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*=[^&\s]*(?:&[A-Za-z_][A-Za-z0-9_.-]*=[^&\s]*)+$")
 
-# Control/format chars that can split a token body (``sk-abc\x1bdef``) and escape the contiguous
-# prefix regexes, PLUS U+202F (narrow no-break space, category Zs — outside the shared Cc/Cf/Zl/Zp
-# class in agent.control_chars): a credential split by U+202F must still be masked here even
-# though tools/path_security.py's ``_UNSAFE_PATH_CHARS`` (the same shared class, unextended) must
-# NOT refuse it, because U+202F appears in legitimate macOS screenshot filenames. See
-# agent/control_chars.py's docstring for the full rationale.
+# Control/format chars that can split a token body, plus U+202F (narrow no-break space) —
+# see agent/control_chars.py's docstring for the full rationale.
 _CONTROL_CHARS_RE = re.compile(f"[{CONTROL_FORMAT_CHAR_CLASS}\u202f]")
 
 # Union of every _PREFIX_PATTERNS body class: a control-stripped match may only
