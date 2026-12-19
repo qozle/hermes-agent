@@ -41,12 +41,12 @@ class _ReadFaults:
         import utils
         self.path, self.count, self.fail_at, real = str(path), 0, 0, utils.fast_safe_load
 
-        def flaky(stream):
+        def flaky(stream, source=None):
             if getattr(stream, "name", None) == self.path:
                 self.count += 1
                 if self.count == self.fail_at:
                     raise OSError(errno.EMFILE, "Too many open files")
-            return real(stream)
+            return real(stream, source=source)
         # Every config read parses through the file config backend, which calls utils.fast_safe_load.
         monkeypatch.setattr(utils, "fast_safe_load", flaky)
 
