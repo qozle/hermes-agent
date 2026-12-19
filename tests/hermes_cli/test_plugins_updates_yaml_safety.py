@@ -103,3 +103,38 @@ def test_feed_with_a_self_referencing_anchor_is_refused_not_crashed(tmp_path):
     assert result.reason.startswith("feed unparseable:")
     assert result.update_available is None
     assert result.latest is None
+
+
+def _deeply_nested_merge_feed(levels: int) -> str:
+    """``levels`` levels of nested inline merge keys under an ordinary feed body — the same
+    F2169 shape tested directly against ``hermes_yaml.safe_load`` in
+    ``tests/test_hermes_yaml.py``, reached here through the real caller to prove the crash is
+    gone end-to-end, not only at the helper that happens to own the cap."""
+    doc = "{a: 1}"
+    for _ in range(levels):
+        doc = "{<<: " + doc + "}"
+    return "version: '1'\nbomb: " + doc + "\n"
+
+
+def test_feed_with_deep_nesting_is_refused_not_a_bare_recursionerror(tmp_path):
+    """F2169: a feed with ~1,000 levels of nested inline merge keys has no repeated anchor, so
+    the merge/alias expansion cap never engages — it instead blows the interpreter's recursion
+    limit inside ruamel's own composer/constructor and, before the fix, raised a bare
+    ``RecursionError`` straight out of ``check_provenanced``: past ``parse_feed_yml``'s
+    ``except yaml.YAMLError`` (which a ``RecursionError`` is not), and past
+    ``check_provenanced``'s own ``except ValueError`` around the parse. A downloaded update feed
+    of any shape must degrade to a reason, never crash the update check."""
+    feed_url = "https://example.invalid/feed.yml"
+    prov = _git_provenance(tmp_path, update_url=feed_url)
+
+    def stub_fetch(url: str) -> str:
+        assert url == feed_url
+        return _deeply_nested_merge_feed(levels=1_000)
+
+    result = _call_with_hard_timeout(
+        lambda: check_provenanced(prov, fetch=stub_fetch, ls_remote=_never_called),
+        timeout=5.0,
+    )
+    assert result.reason.startswith("feed unparseable:")
+    assert result.update_available is None
+    assert result.latest is None

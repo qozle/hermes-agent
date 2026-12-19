@@ -27,9 +27,13 @@ class _Yaml11Resolver(VersionedResolver):
 # result (``hermes_cli.config._expand_env_vars`` rebuilds every list/dict it visits) re-expands
 # a shared alias at every reference instead of once — so N nested levels of ``<<: [*prev,
 # *prev]`` *or* of plain ``[*prev, *prev, ...]`` aliasing cost roughly O(k**N) one way or the
-# other, with no cap stopping it. These two numbers are the whole defense for every caller of
-# ``safe_load`` (config, plugin manifests, skill frontmatter, downloaded feeds/packs) and are
-# named together here deliberately, so a change to one is reviewed against the other.
+# other, with no cap stopping it. These two numbers are the whole defense against that
+# *exponential-reuse* cost class for every caller of ``safe_load`` (config, plugin manifests,
+# skill frontmatter, downloaded feeds/packs) and are named together here deliberately, so a
+# change to one is reviewed against the other. A document that nests deeply WITHOUT reusing any
+# anchor/alias costs this pair nothing at all (nothing here is repeated to charge) and is a
+# separate failure mode — ruamel's own composer/constructor recursing once per level and
+# blowing the interpreter's stack — bounded instead by ``MAX_YAML_NESTING_DEPTH`` below.
 #
 # Merge-key curve (``<<: [*prev, *prev]`` nested N levels, direct ``hermes_yaml.safe_load`` call,
 # dev 36362867, python3 3.14.9, ruamel 0.18.16 — this growth is in ruamel's own construction, so
@@ -63,14 +67,53 @@ MAX_YAML_DOCUMENT_BYTES = 2 * 1024 * 1024
 # of where either one becomes expensive unbounded.
 MAX_YAML_MERGE_EXPANSIONS = 20_000
 
+# MAX_YAML_NESTING_DEPTH: bounds collection nesting (block or flow, sequence or mapping),
+# measured *before* the document ever reaches ruamel's composer/constructor — unlike the
+# expansion cap above, which only charges a *repeated* reference to the same composed node, a
+# document that nests without ever reusing an anchor costs that walk nothing, yet still blows
+# the interpreter's recursion limit inside ruamel's own composer (``yaml.compose``) or
+# constructor (``flatten_mapping``) — in C, on CPython builds whose C extension is active, which
+# raises no ``RecursionError`` at all: it kills the process outright with ``SIGSEGV`` once the C
+# stack itself overflows, something no ``except`` clause anywhere can catch (measured on python
+# 3.11.15 / ruamel 0.18.16: a ~29,000-level flow-sequence shape, a ~29,000-level *compact block
+# sequence* shape (``"- " * 29000``, no bracket at all), and a ~1,000-level nested-merge-key
+# shape all crash this way; python 3.12/3.13 crash the same way at ~30,000 levels; python 3.14's
+# own stack-overflow detection converts the same crash into a catchable ``RecursionError``
+# instead, which is what the ``except RecursionError`` in ``_load`` was relying on — a guarantee
+# that does not hold on every interpreter this project declares support for).
+#
+# The measurement is driven by the real scanner/parser's own event stream (``YAML.parse()``,
+# see ``_scan_nesting_depth`` below), not a text heuristic: a prior version of this cap counted
+# only literal ``[``/``{`` characters and skipped anything it judged to be inside a quoted
+# scalar, which undercounted to 0 — and so never refused — on documents that nest with no
+# bracket at all (compact block sequences: ``"- " * N``) or that open a quote state the scan
+# never closes (a bare apostrophe in a plain scalar, e.g. ``don't``, or inside a block scalar's
+# content), letting every bracket after it slide past uncounted. Driving the real parser instead
+# cannot be fooled by either shape, because every level this module counts is a level the
+# composer would recurse one frame into right after it — both are reading the identical token
+# stream. Measured: the deepest of 1,667 YAML documents in this tree is 23 levels (largest real
+# config ~27 KB at 12); 200 leaves roughly an order of magnitude of headroom over that.
+#
+# The cap is bounded above, not just below, by this tree's own recursive consumers of a parsed
+# document: with this check stubbed out, in fresh subprocesses, a document that loads fine stops
+# surviving those consumers within a few hundred levels — measured (bisected) on python 3.14.9,
+# ``hermes_yaml.safe_dump`` first raises ``RecursionError`` at depth 331 and ``copy.deepcopy`` at
+# depth 500; on python 3.11.15 the same bisection lands within one level (331 / 499) — both
+# python versions fail well under a few thousand. Raising this cap enough to keep a
+# several-thousand-level document parsing would just hand callers an object that breaks the
+# first time anything walks or dumps it, so 200 is chosen to sit under both of those failure
+# points with headroom, not only under the deepest real document on disk.
+MAX_YAML_NESTING_DEPTH = 200
+
 
 class YamlSafetyError(YAMLError):
-    """A document was refused by ``MAX_YAML_DOCUMENT_BYTES`` or ``MAX_YAML_MERGE_EXPANSIONS``,
-    never by a syntax error. A ``YAMLError`` subclass on purpose: every existing ``except
-    YAMLError`` / ``except yaml.YAMLError`` call site already treats a refusal here exactly like
-    any other malformed document (skip, fall back, report "unparseable") with no code change.
-    Never caught by safe_load's own C-parser-rejects/pure-parser-accepts retry — retrying would
-    just re-spend the same bounded cost for the same refusal.
+    """A document was refused by ``MAX_YAML_DOCUMENT_BYTES``, ``MAX_YAML_NESTING_DEPTH``, or
+    ``MAX_YAML_MERGE_EXPANSIONS``, never by a syntax error. A ``YAMLError`` subclass on purpose:
+    every existing ``except YAMLError`` / ``except yaml.YAMLError`` call site already treats a
+    refusal here exactly like any other malformed document (skip, fall back, report
+    "unparseable") with no code change. Never caught by safe_load's own
+    C-parser-rejects/pure-parser-accepts retry — retrying would just re-spend the same bounded
+    cost for the same refusal.
     """
 
 
@@ -86,6 +129,60 @@ def _check_byte_cap(document: str | bytes) -> None:
     if size > MAX_YAML_DOCUMENT_BYTES:
         raise YamlSafetyError(
             f"YAML document refused: {size} bytes exceeds the {MAX_YAML_DOCUMENT_BYTES}-byte cap"
+        )
+
+
+def _scan_nesting_depth(document: str | bytes, *, pure: bool) -> int | None:
+    """Maximum collection-nesting depth *document* reaches (block or flow, sequence or
+    mapping), measured by driving the real scanner/parser's own event stream
+    (``YAML(typ="safe", pure=pure).parse(document)``) and counting ``*StartEvent``/
+    ``*EndEvent`` pairs — never composing a node or constructing a Python object. This cannot
+    undercount the way a text scan can: a mapping or sequence boundary the composer would later
+    recurse one frame into is exactly what emits a ``MappingStartEvent``/``SequenceStartEvent``
+    here, whatever the surrounding text looks like (a bracket-free compact block sequence, a
+    quote character inside a plain scalar) — there is no separate notion of \"nesting\" for this
+    scan to miscount, because it is reading the identical token stream the composer would.
+
+    Stops as soon as the running depth exceeds ``MAX_YAML_NESTING_DEPTH`` and returns
+    immediately: a document that nests far past the cap costs no more than reaching one level
+    past it, never a full parse (measured: a 58 KB/29,000-level document breaks out in under a
+    second even under the slow pure-Python parser, versus 15s+ to finish unbroken).
+
+    Returns ``None`` if the parser raises a ``YAMLError`` before any cap is reached — this is not
+    a depth problem: ``_load`` composes and constructs by pulling events from this exact same
+    scanner/parser class, so whatever raised here raises identically, at the identical point in
+    the document, when the real load path runs under the same ``pure`` value. The caller should
+    either retry under the other parser variant (the two can disagree on what parses at all —
+    see ``safe_load``'s docstring) or, if both disagree, let the real load path raise its own
+    error; either way nothing here can let a document past the cap slip through undetected.
+    """
+    yaml = YAML(typ="safe", pure=pure)
+    yaml.version = (1, 1)
+    depth = 0
+    max_depth = 0
+    try:
+        for event in yaml.parse(document):
+            name = type(event).__name__
+            if name == "SequenceStartEvent" or name == "MappingStartEvent":
+                depth += 1
+                max_depth = max(max_depth, depth)
+                if max_depth > MAX_YAML_NESTING_DEPTH:
+                    return max_depth
+            elif name == "SequenceEndEvent" or name == "MappingEndEvent":
+                depth -= 1
+    except YAMLError:
+        return None
+    return max_depth
+
+
+def _check_nesting_cap(document: str | bytes) -> None:
+    depth = _scan_nesting_depth(document, pure=False)
+    if depth is None:
+        depth = _scan_nesting_depth(document, pure=True)
+    if depth is not None and depth > MAX_YAML_NESTING_DEPTH:
+        raise YamlSafetyError(
+            f"YAML document refused: nesting depth {depth} exceeds the "
+            f"{MAX_YAML_NESTING_DEPTH}-level cap"
         )
 
 
@@ -219,33 +316,64 @@ def _check_expansion_cap(root: Any) -> None:
 def _load(document: str | bytes, *, pure: bool) -> Any:
     yaml = YAML(typ="safe", pure=pure)
     yaml.version = (1, 1)
-    root = yaml.compose(document)
-    _check_expansion_cap(root)
-    if root is None:
-        return None
-    return yaml.constructor.construct_document(root)
+    try:
+        root = yaml.compose(document)
+        _check_expansion_cap(root)
+        if root is None:
+            return None
+        return yaml.constructor.construct_document(root)
+    except RecursionError:
+        # Backstop only: MAX_YAML_NESTING_DEPTH (checked in safe_load, before this function is
+        # ever called) refuses the two known deep-nesting shapes — ~29,000 levels of plain flow
+        # sequences, ~1,000 levels of nested inline merge keys — long before either reaches
+        # ruamel's composer/constructor, specifically *because* a RecursionError is not
+        # guaranteed here: on a CPython build whose C extension is active, that recursion runs
+        # in C and a C-stack overflow kills the process with SIGSEGV instead of raising
+        # anything Python can catch (measured on python 3.11.15 / ruamel 0.18.16 — see
+        # MAX_YAML_NESTING_DEPTH's comment). This clause remains as a backstop for any other
+        # deep-nesting shape the pre-parse scan does not enumerate, on the interpreters where
+        # recursion *does* degrade to a catchable RecursionError (python 3.14's own
+        # stack-overflow detection, or the pure-Python fallback path generally): it runs for
+        # both the C and the pure path (``_load`` is called with each ``pure`` value), so every
+        # caller of ``safe_load`` sees this module's own error type instead of a bare
+        # ``RecursionError`` escaping past every ``except YAMLError`` call site in the tree —
+        # including a downloaded update feed (``hermes_cli.plugins_updates.check_provenanced``),
+        # which must return a reason, never crash the update check.
+        raise YamlSafetyError(
+            "YAML document refused: exceeded the interpreter's recursion limit while "
+            "parsing (excessive nesting)"
+        ) from None
 
 
 def safe_load(stream: str | bytes | IO[str] | IO[bytes], *, source: str | None = None) -> Any:
     """Read standard YAML data; existing configs use YAML 1.1 booleans.
 
-    Bounded on two axes before anything is materialized into Python objects:
-    ``MAX_YAML_DOCUMENT_BYTES`` refuses an oversized document outright — read at most that many
-    bytes from the stream, never the whole thing — and ``MAX_YAML_MERGE_EXPANSIONS`` refuses a
-    merge-key/alias bomb on the composed node graph before construction even starts, instead of
-    letting it grow exponentially (see the constants above for the measurements both numbers
-    came from). *source* names the path or URL the document came from, for the refusal message
-    only — pass it when the caller has one.
+    Bounded on three axes before anything is materialized into Python objects, and before any
+    of it reaches ruamel's composer: ``MAX_YAML_DOCUMENT_BYTES`` refuses an oversized document
+    outright — read at most that many bytes from the stream, never the whole thing;
+    ``MAX_YAML_NESTING_DEPTH`` refuses excessive collection nesting (block or flow, sequence or
+    mapping) found by driving the real scanner/parser's own event stream (never composing or
+    constructing), which blows the interpreter's recursion limit inside the composer/constructor
+    on some interpreters and kills the process outright with no catchable exception at all on
+    others (see that constant's comment); and ``MAX_YAML_MERGE_EXPANSIONS`` refuses a merge-key/
+    alias bomb on the composed node graph before construction even starts, instead of letting it
+    grow exponentially (see the constants above for the measurements each one came from).
+    *source* names the path or URL the document came from, for the refusal message only — pass
+    it when the caller has one.
 
     The pure parser defines what parses: Windows ARM64 has no C extension, and libyaml rejects
-    documents the pure parser accepts (``[{url: http://h}]``), so a C rejection is re-read pure.
-    A refusal from either bound above is never retried under the other parser: both run the
-    identical bounded compose-then-construct path, so a retry would only re-spend the same
-    bounded cost for the same refusal.
+    documents the pure parser accepts (``[{url: http://h}]``), so a C rejection is re-read pure
+    — the nesting-depth measurement checks the same way (``_scan_nesting_depth`` tries the C
+    parser first and only falls back to the pure one if the C parser itself raises before any
+    cap is reached), so a document only the pure parser can parse still gets its depth checked
+    under the parser that will actually load it. A refusal from any bound above is never retried
+    under the other parser: both run the identical bounded compose-then-construct path, so a
+    retry would only re-spend the same bounded cost for the same refusal.
     """
     document = stream if isinstance(stream, (str, bytes)) else _read_bounded(stream)
     try:
         _check_byte_cap(document)
+        _check_nesting_cap(document)
         return _load(document, pure=False)
     except YamlSafetyError as exc:
         raise _named(exc, source) from None
