@@ -463,7 +463,7 @@ Dispatcher-owned workers receive their task lifecycle tools automatically.
 | `kanban_show` | Read the current task (title, body, prior attempts, parent handoffs, comments, full pre-formatted `worker_context`). Defaults to the env's task id. | — |
 | `kanban_list` | List task summaries with filters for `assignee`, `status`, `tenant`, archived visibility, and limit. Intended for orchestrators discovering board work. | — |
 | `kanban_complete` | Finish with `summary` + `metadata` structured handoff. | at least one of `summary` / `result` |
-| `kanban_request_review` | Start same-card review with a durable `summary`, optional `metadata`, and optional reviewer profile. The task moves to `review`; this is not a block. | `summary` |
+| `kanban_request_review` | Start same-card review with a durable `summary`, optional `metadata`, and optional reviewer profile. The task moves to `review`; this is not a block. When the summary or metadata names a PR in a repo the [hand-off gate](#hand-off-gate) covers, the gate runs first and can refuse the call. | `summary` |
 | `kanban_request_changes` | Reviewer verdict from an active review run. Closes that run, reapplies parent gating, and routes the task to its original implementer without block-loop accounting. | `reason` |
 | `kanban_block` | Stop work and route by why: `kind=dependency` (waits in `todo`, auto-resumes when an incomplete parent finishes; with no open parent it is recorded as `needs_input` instead, since the wait could never be satisfied), `needs_input`/`capability`/`transient` (surface to a human). Repeated same-kind re-blocks auto-escalate to `triage`. | `reason` |
 | `kanban_heartbeat` | Signal liveness during long operations. Pure side-effect. | — |
@@ -521,6 +521,19 @@ Three reasons:
 3. **Better errors.** Tool results are structured JSON the model can reason about, not stderr strings it has to parse.
 
 **Zero schema footprint on normal sessions.** A regular `hermes chat` session has zero `kanban_*` tools in its schema unless the active profile explicitly enables the `kanban` toolset for orchestrator work. Dispatcher-spawned task workers get task-scoped tools because `HERMES_KANBAN_TASK` is set; orchestrator profiles get the broader routing surface through config. No tool bloat for users who never touch kanban.
+
+### Hand-off gate
+
+`kanban_request_review` can run a self-check against the card's own pull request before the hand-off is accepted, for repos listed in `hermes_cli/kanban_handoff_gate_repos.py::GATE_REPOS`. It fires only when the call's `summary` or `metadata` names a PR the gate recognises — a `PR #<n> (<owner>/<repo>)` mention or a `https://github.com/<owner>/<repo>/pull/<n>` URL — and it is a no-op for any other repo or any hand-off that names no PR at all.
+
+It runs on a BUILDER's hand-off only: a `kanban_request_review` whose current run was claimed from the review lane (a reviewer handing the same card on to the next phase, e.g. the code review handing off to the security review) skips it, since that run did not change the PR. The same gate also runs on `kanban_complete` for a Round-N fixes card (`created_by == "review-loop"`), since those cards end with `kanban_complete` rather than `kanban_request_review`.
+
+Two checks, both plain code, no model calls:
+
+1. **A new or changed test must fail without the change.** Every test file the PR adds or modifies is run, with its PR-head content, against the PR's base commit. A test that passes there proves nothing and is named in the refusal. A deliberate control test — proving a fix costs nothing on the ordinary path, meant to stay green at both base and head — is exempted by a `GATE: no-fail-at-base` marker in its own docstring or comment. A PR touching no test files passes this check only with an explicit `no-test: <reason>` marker in the PR body.
+2. **The PR's results are written by the gate, not the builder.** The gate re-runs those same test files at the PR's head and writes the real passed/failed/skipped counts, head sha and timestamp into a `<!-- gate-results -->` block in the PR body — rewritten on every hand-off, so a stale or hand-edited block never survives the next one.
+
+Either check failing refuses the `kanban_request_review` call with a `tool_error` naming what to fix, so the builder corrects it in the same session instead of a separate review round. See `hermes_cli/kanban_handoff_gate.py`'s module docstring for the full mechanics and current repo coverage.
 
 The auto-injected kanban guidance teaches the model which tool to call when and in what order. It is injected only for the dispatcher-spawned worker that owns the task: an interactive session that merely has the `kanban` toolset enabled keeps the tools but is not told it "has been assigned ONE task", and a `delegate_task` child or a cron run fired from inside a worker — which inherit the worker's `HERMES_KANBAN_TASK` — neither receives the worker protocol nor records a terminal outcome against the worker's card when its own turn budget runs out.
 

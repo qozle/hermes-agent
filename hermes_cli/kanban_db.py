@@ -3569,6 +3569,22 @@ def _open_review_fix_card(
     return child_id
 
 
+def current_run_claimed_from_review(conn: sqlite3.Connection, task_id: str) -> bool:
+    """True when ``task_id``'s CURRENT run was claimed from the review lane (a
+    reviewer handing the same card on to the next phase, e.g. the code review
+    handing off to the security review) rather than from ready/todo (a
+    builder's hand-off). Mirrors the ``source_status`` check
+    :func:`request_changes` already uses (``claimed_payload.get("source_status")
+    == "review"``) to tell the two kinds of claim apart.
+    """
+    run_id = _current_run_id(conn, task_id)
+    if run_id is None:
+        return False
+    event = _latest_event(conn, task_id, "claimed", run_id)
+    payload = _json_dict(_row_get(event, "payload"))
+    return payload.get("source_status") == "review"
+
+
 def request_changes(
     conn: sqlite3.Connection, task_id: str, *, reason: str, expected_run_id: Optional[int] = None,
 ) -> tuple[bool, Optional[str]]:

@@ -747,6 +747,27 @@ def _handle_complete(args: dict, **kw) -> str:
     _check(summary or result, "provide at least one of: summary (preferred), result")
     _require_dict_metadata(metadata)
     metadata = _stamp_worker_session_metadata(tid, metadata)
+    # Finding 2 (card t_39fdbc2d): a Round-N fixes card (`created_by ==
+    # "review-loop"`, see `_open_review_fix_card`) ends with kanban_complete,
+    # never kanban_request_review, so the hand-off gate must also run there --
+    # same ordering as _handle_request_review, a quick read then the slow gate
+    # call outside any held board connection. Finding 3 (card t_207a13df): a
+    # split continuation of such a card is itself an ordinary worker-created
+    # card, so the check walks its one-parent chain -- see
+    # _completing_task_is_review_loop_work. Round-3 finding 1 (card
+    # t_2132b5f5): the security reviewer's OWN kanban_complete -- approving
+    # a review card whose only parent is its Round-1 fixes card, so the
+    # walk above reads True -- must still be skipped: that run is claimed
+    # from the review lane (current_run_claimed_from_review), not a
+    # builder's hand-off, and the PR is already merged by the time it
+    # fires, so run_gate's "not open" refusal would wrongly block the
+    # approval from ever completing. Same check _handle_request_review
+    # already uses for the code-review -> security-review hand-off below.
+    with _board(args.get("board")) as (kb, conn):
+        gate_applies = (_completing_task_is_review_loop_work(kb, conn, tid)
+                        and not kb.current_run_claimed_from_review(conn, tid))
+    if gate_applies:
+        metadata = _apply_handoff_gate((summary or result or "").strip(), metadata)
     with _board(args.get("board")) as (kb, conn):
         # Goal-mode pre-completion judge gate (Issue #38367). Prevent workers from bypassing the auxiliary
         # judge by calling kanban_complete before acceptance criteria are met. Only enforce when a judge is
@@ -877,6 +898,88 @@ def _handle_schedule(args: dict, **kw) -> str:
         return _ok_landed(kb, conn, tid, "scheduled", reason=reason)
 
 
+def _completing_task_is_review_loop_work(kb, conn, task_id: str, max_hops: int = 10) -> bool:
+    """Whether ``task_id`` is a Round-N fixes card (``created_by ==
+    "review-loop"``, see ``_open_review_fix_card``) or a continuation of one.
+
+    Card t_207a13df finding 3: when such a card splits on context budget, the
+    continuation card it opens via ``kanban_create`` is an ordinary
+    worker-created card (``created_by`` = the splitting session's own
+    identity, e.g. ``"sonnet-x"``) whose SOLE ``parents`` entry is the
+    review-loop card it continues -- this exact shape was observed on card
+    t_39fdbc2d (parent t_fd92767d, created_by "sonnet-x", NOT gated when it
+    completed, before this fix). Walk that one-parent chain upward: an
+    ancestor whose own ``created_by == "review-loop"`` means ``task_id`` IS
+    this shape (gate it); running out of parents, or a fork to more than one
+    parent, means it is not (not gated via this path -- an ordinary card with
+    an ordinary parent must not be gated just because it HAS a parent).
+    Bounded at ``max_hops`` against a pathological cycle.
+    """
+    seen: set = set()
+    current = task_id
+    for _ in range(max_hops):
+        if current in seen:
+            return False
+        seen.add(current)
+        task = kb.get_task(conn, current)
+        if task is None:
+            return False
+        if task.created_by == "review-loop":
+            return True
+        parents = kb.parent_ids(conn, current)
+        if len(parents) != 1:
+            return False
+        current = parents[0]
+    return False
+
+
+def _apply_handoff_gate(summary: str, metadata: Optional[dict]) -> Optional[dict]:
+    """Hand-off gate (card t_31caf1fc, Max 2026-12-19): run the two checks on
+    the card's PR before letting a BUILDER's hand-off through —
+    ``kanban_request_review`` claimed from ready/todo, or a Round-N fixes
+    card's ``kanban_complete`` (``created_by == "review-loop"``). It is
+    skipped on a ``kanban_request_review`` claimed from the review lane (a
+    reviewer handing the same card on, e.g. code review -> security review):
+    that is not new work to gate, see
+    ``hermes_cli.kanban_db.current_run_claimed_from_review``. A hand-off
+    whose summary/metadata names no PR the gate recognises (an un-configured
+    repo, or no ``PR #N (owner/repo)``/github.com PR URL at all) is not
+    enforced and returns ``metadata`` unchanged — see
+    ``hermes_cli.kanban_handoff_gate``'s module docstring for exactly which
+    repos are covered and why the rest are not yet. On a covered, red PR this
+    raises ``_Reject`` so the builder fixes it in the SAME session instead of
+    a Round-N fixes card; on green it publishes the real counts into the
+    PR's ``<!-- gate-results -->`` block and folds a compact summary into the
+    task's own metadata for the reviewer.
+    """
+    try:
+        from hermes_cli import kanban_handoff_gate as gate
+    except ImportError:  # pragma: no cover - module always ships with this tool
+        return metadata
+    ref = gate.extract_pr_reference(summary, metadata)
+    if ref is None:
+        return metadata
+    repo, number = ref
+    report = gate.run_gate(repo, number)
+    if not report.covered:
+        return metadata
+    if not report.ok:
+        raise _Reject(report.render_failure())
+    try:
+        gate.publish_results(repo, number, report)
+    except gate.GateInfraError as exc:
+        raise _Reject(f"hand-off gate passed both checks for {repo}#{number} but could not "
+                       f"write the results block to the PR body: {exc}. Retry "
+                       f"kanban_request_review once the PR is reachable again.") from exc
+    return _merge_metadata_dict(metadata, {"gate_results": report.to_metadata()})
+
+
+def _merge_metadata_dict(metadata: Optional[dict], extra: dict) -> dict:
+    merged = dict(metadata) if isinstance(metadata, dict) else {}
+    merged.update(extra)
+    return merged
+
+
 @_kanban_handler("kanban_request_review")
 def _handle_request_review(args: dict, **kw) -> str:
     """Move implementation into the first-class review phase."""
@@ -903,6 +1006,14 @@ def _handle_request_review(args: dict, **kw) -> str:
         _check(profile_exists(reviewer),
                f"reviewer profile {reviewer!r} is not installed. "
                f"Installed profiles: {', '.join(list_profile_names())}")
+    # Finding 1 (card t_39fdbc2d): the gate is for a BUILDER's hand-off; a
+    # reviewer handing the same card on to the next review phase (current run
+    # claimed from the review lane, e.g. code review -> security review) is
+    # not new work to re-gate. Quick read, closed before the slow gate call.
+    with _board(args.get("board")) as (kb, conn):
+        skip_gate = kb.current_run_claimed_from_review(conn, tid)
+    if not skip_gate:
+        metadata = _apply_handoff_gate(summary, metadata)
     with _board(args.get("board")) as (kb, conn):
         _goal_gate("kanban_request_review", kb.get_task(conn, tid), tid, summary)
         try:
