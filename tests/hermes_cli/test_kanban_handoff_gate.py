@@ -218,6 +218,38 @@ def test_check2_with_no_test_files_in_scope_records_nothing_run(tmp_path, scratc
 
 
 # --------------------------------------------------------------------------
+# Card t_0fd69f45 finding 2: the child that runs a PR's own test-file
+# content must never see provider/tool credentials, whatever the host
+# process has -- the gate's whole point is that the party under test does
+# not control the outcome.
+
+def test_run_test_file_strips_provider_credentials_from_the_child_env(tmp_path, scratch, monkeypatch):
+    import tools.environments.local as env_mod
+    real_hermes_subprocess_env = env_mod.hermes_subprocess_env
+    captured: dict = {}
+
+    def _spy(*, inherit_credentials=False, base_env=None):
+        captured["inherit_credentials"] = inherit_credentials
+        return real_hermes_subprocess_env(inherit_credentials=inherit_credentials, base_env=base_env)
+
+    monkeypatch.setattr(env_mod, "hermes_subprocess_env", _spy)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-should-not-reach-the-child")
+
+    repo = _init_repo(tmp_path)
+    _write(repo, "tests/test_calc.py", "import os\n"
+           "def test_no_anthropic_key_in_child():\n"
+           "    assert 'ANTHROPIC_API_KEY' not in os.environ\n")
+    _commit(repo, "base")
+
+    ctx = gate.GateRunContext(worktree=repo, scratch=scratch, python_exe=sys.executable)
+    run = gate._run_test_file(PY_CFG, ctx, "tests/test_calc.py", scratch / "junit")
+
+    assert captured["inherit_credentials"] is False
+    assert run.cases, run.tail
+    assert all(c.status == "passed" for c in run.cases), (run.tail, [c.message for c in run.cases])
+
+
+# --------------------------------------------------------------------------
 # no-test: marker
 
 def test_find_no_test_marker():
@@ -311,6 +343,72 @@ def test_render_results_block_shows_fail_for_a_red_report():
 
 
 # --------------------------------------------------------------------------
+# Card t_0fd69f45 finding 1: a builder-controlled value (the PR body's own
+# `no-test:` reason, a test-file path, a runner's output tail) must not be
+# able to plant a fake gate-results block that survives later rewrites.
+
+def _report_with_detail(no_test_reason: str) -> "gate.GateReport":
+    """A green no-test-marker report whose check1.detail embeds *no_test_reason*
+    verbatim, the same way ``run_gate`` builds one from the PR body."""
+    c1 = gate.Check1Result(mode="no-test-marker", tested_files=[], passed_at_base=[],
+                            ok=True, detail=f"no-test marker accepted: {no_test_reason}")
+    c2 = gate.Check2Result(ok=True, passed=0, failed=0, skipped=0, errors=0, ran_files=[],
+                            detail="no test files in this PR's diff; nothing run for check 2")
+    return gate.GateReport(covered=True, ok=True, repo="qozle/hermes-agent", pr_number=1,
+                            head_sha="abc123", pr_url="https://github.com/qozle/hermes-agent/pull/1",
+                            check1=c1, check2=c2)
+
+
+def test_render_results_block_escapes_a_planted_end_marker_in_a_detail_value():
+    """A ``no-test:`` reason carrying the block's own end marker (plus a
+    fabricated PASS line meant to look like a real gate result) must not
+    produce a second, premature end marker in the rendered block."""
+    planted = ("harmless wording " + gate._BLOCK_END +
+               " Check 2 (results at head): PASS -- 999 passed, 0 failed")
+    text = gate.render_results_block(_report_with_detail(planted))
+    assert text.count(gate._BLOCK_START) == 1
+    assert text.count(gate._BLOCK_END) == 1
+    # the planted marker survives only in escaped form -- never as a live delimiter
+    assert "--&gt;" in text
+    assert gate._BLOCK_END not in text[len(gate._BLOCK_START):-len(gate._BLOCK_END)]
+
+
+def test_render_results_block_escapes_a_planted_start_marker_in_a_detail_value():
+    planted = "wording " + gate._BLOCK_START + " a fake second block starts here"
+    text = gate.render_results_block(_report_with_detail(planted))
+    assert text.count(gate._BLOCK_START) == 1
+    assert text.count(gate._BLOCK_END) == 1
+
+
+def test_two_rewrite_passes_do_not_let_a_planted_marker_survive():
+    """Reproduces the reviewer's exact finding: run 1 is a no-test hand-off
+    whose reason carries a planted end marker plus a fabricated PASS line;
+    run 2 is an honest later hand-off. Before the fix, ``_BLOCK_RE``'s
+    non-greedy match stopped at the planted end marker and both the planted
+    line and run 1's own counts survived run 2's rewrite forever."""
+    planted = ("some reason " + gate._BLOCK_END +
+               " Check 2 (results at head): PASS -- 999 passed, 0 failed")
+    run1_block = gate.render_results_block(_report_with_detail(planted))
+    body_after_run1 = gate._rewrite_body("Desc.\n", run1_block)
+    assert body_after_run1.count(gate._BLOCK_START) == 1
+    assert body_after_run1.count(gate._BLOCK_END) == 1
+
+    run2_block = gate.render_results_block(_report(head_sha="honestsha"))
+    body_after_run2 = gate._rewrite_body(body_after_run1, run2_block)
+
+    assert body_after_run2.count(gate._BLOCK_START) == 1
+    assert body_after_run2.count(gate._BLOCK_END) == 1
+    assert "999 passed, 0 failed" not in body_after_run2
+    assert "honestsha" in body_after_run2
+
+
+def test_sanitize_for_block_escapes_both_delimiters():
+    assert gate._sanitize_for_block("x <!-- y --> z") == "x &lt;!-- y --&gt; z"
+    assert gate._sanitize_for_block("") == ""
+    assert gate._sanitize_for_block(None) is None
+
+
+# --------------------------------------------------------------------------
 # run_gate end to end, gh-calling seams monkeypatched to a local fixture
 
 def _pr_info(base_branch: str, head_sha: str, body: str = ""):
@@ -362,6 +460,52 @@ def test_run_gate_skips_an_unconfigured_repo():
     assert report.covered is False
     assert report.ok is True
     assert "not configured" in report.skip_reason
+
+
+# --------------------------------------------------------------------------
+# Card t_0fd69f45 finding 2: the gate must refuse to run a PR that did not
+# come from the gated repo itself (a fork, or a same-repo branch pushed by
+# a different account) -- it runs the PR's own test-file content with
+# provider credentials in the child env, and the gated repos are public.
+
+def _fork_pr_payload(**overrides):
+    payload = {"baseRefName": "dev", "headRefOid": "deadbeef", "body": "", "url": "u",
+               "state": "OPEN", "title": "t", "isCrossRepository": True,
+               "author": {"login": "someone-else"},
+               "headRepositoryOwner": {"login": "someone-else"}}
+    payload.update(overrides)
+    return payload
+
+
+def test_fetch_pr_info_refuses_a_cross_repository_pr(monkeypatch):
+    monkeypatch.setattr(gate, "_gh_json", lambda args, timeout=30: _fork_pr_payload())
+    with pytest.raises(gate.GateInfraError, match="did not come from"):
+        gate.fetch_pr_info("qozle/hermes-agent", 999)
+
+
+def test_fetch_pr_info_refuses_a_same_repo_pr_from_a_different_account(monkeypatch):
+    """Not a fork (``isCrossRepository`` False), but authored by and pushed
+    from an account that is not the repo's own owner -- still refused."""
+    monkeypatch.setattr(gate, "_gh_json", lambda args, timeout=30: _fork_pr_payload(
+        isCrossRepository=False))
+    with pytest.raises(gate.GateInfraError, match="did not come from"):
+        gate.fetch_pr_info("qozle/hermes-agent", 999)
+
+
+def test_fetch_pr_info_accepts_a_pr_from_the_repos_own_owner(monkeypatch):
+    monkeypatch.setattr(gate, "_gh_json", lambda args, timeout=30: _fork_pr_payload(
+        isCrossRepository=False, author={"login": "qozle"},
+        headRepositoryOwner={"login": "qozle"}))
+    data = gate.fetch_pr_info("qozle/hermes-agent", 46)
+    assert data["headRefOid"] == "deadbeef"
+
+
+def test_fetch_pr_info_still_refuses_a_non_open_pr_before_the_origin_check(monkeypatch):
+    monkeypatch.setattr(gate, "_gh_json", lambda args, timeout=30: _fork_pr_payload(
+        isCrossRepository=False, author={"login": "qozle"},
+        headRepositoryOwner={"login": "qozle"}, state="CLOSED"))
+    with pytest.raises(gate.GateInfraError, match="not open"):
+        gate.fetch_pr_info("qozle/hermes-agent", 46)
 
 
 # --------------------------------------------------------------------------

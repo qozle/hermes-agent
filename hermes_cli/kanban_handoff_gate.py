@@ -185,11 +185,40 @@ def _gh_json(args: list, timeout=30):
         raise GateInfraError(f"gh returned unparseable JSON for {args}: {exc}") from exc
 
 
+def _pr_is_from_inside(repo: str, pr: dict) -> bool:
+    """Whether *pr* (a ``gh pr view`` answer) was opened from ``repo`` itself.
+
+    Finding 2 (card t_0fd69f45): the gate runs a PR's own test files as the
+    gateway's own account, home directory intact, provider credentials in
+    the child env. ``repo`` is public, so anyone can open a PR on it;
+    nothing upstream of this checked where a PR actually came from. A fork
+    PR trips ``isCrossRepository``; a same-repo branch pushed by a
+    different account (no fork needed to open a PR that way) is caught by
+    the author/head-owner login not matching the repo's own owner.
+    """
+    if pr.get("isCrossRepository"):
+        return False
+    owner = repo.split("/", 1)[0].lower()
+    author_login = ((pr.get("author") or {}).get("login") or "").lower()
+    head_owner_login = ((pr.get("headRepositoryOwner") or {}).get("login") or "").lower()
+    if author_login and author_login != owner:
+        return False
+    if head_owner_login and head_owner_login != owner:
+        return False
+    return True
+
+
 def fetch_pr_info(repo: str, number: int) -> dict:
     data = _gh_json(["pr", "view", str(number), "-R", repo,
-                      "--json", "baseRefName,headRefOid,body,url,state,title"])
+                      "--json", "baseRefName,headRefOid,body,url,state,title,"
+                                "isCrossRepository,author,headRepositoryOwner"])
     if data.get("state") != "OPEN":
         raise GateInfraError(f"PR #{number} on {repo} is not open (state={data.get('state')})")
+    if not _pr_is_from_inside(repo, data):
+        raise GateInfraError(
+            f"PR #{number} on {repo} did not come from {repo} itself (cross-repository, or its "
+            "author/head owner is not the repo's own owner) -- the gate refuses to run an "
+            "outside PR's code")
     return data
 
 
@@ -383,7 +412,14 @@ def _run_test_file(cfg: RepoGateConfig, ctx: GateRunContext, relpath: str, junit
     cwd = ctx.worktree / cfg.cwd_subdir
     from tools.environments.local import hermes_subprocess_env
 
-    env = hermes_subprocess_env(inherit_credentials=True)
+    # Finding 2 (card t_0fd69f45): this runs a PR's own test-file content --
+    # the gate's whole point is that the party under test does not control
+    # the outcome, so the child gets no provider/tool credentials. None of
+    # GATE_REPOS's covered suites (plain pytest/bun runs against local
+    # fixtures -- see each repo's own notes in kanban_handoff_gate_repos.py)
+    # calls a live provider API; fetch_pr_info's inside-repo check above is
+    # the first line of defence, this is the second.
+    env = hermes_subprocess_env(inherit_credentials=False)
     # A value of None means "unset this key" (e.g. a repo whose own test
     # command must run with no inherited PYTHONPATH) -- env.update() cannot
     # express a deletion, so each override is applied individually.
@@ -711,6 +747,26 @@ def run_gate(repo: str, number: int, *, python_exe: Optional[str] = None,
 # --------------------------------------------------------------------------
 # PR body results block
 
+def _sanitize_for_block(text: str) -> str:
+    """Neutralise this block's own HTML-comment delimiters inside *text*.
+
+    Everything rendered into the ``<!-- gate-results -->`` block ultimately
+    comes from the party the gate exists to police: a PR body's free-text
+    ``no-test:`` reason, file paths the PR itself added, and a test runner's
+    output tail (which a PR's own new test file fully controls). Without
+    this, a value carrying a literal ``-->`` closes the block early and a
+    value carrying ``<!-- gate-results -->`` plants a second, fake start
+    marker -- both survive every later rewrite because ``_BLOCK_RE`` is
+    non-greedy and stops at the first end marker it finds (finding 1, card
+    t_0fd69f45). Escaping to HTML entities keeps the text visibly
+    near-identical and safe in both Markdown and raw HTML; it is not meant
+    to be reversed.
+    """
+    if not text:
+        return text
+    return text.replace("<!--", "&lt;!--").replace("-->", "--&gt;")
+
+
 def render_results_block(report: GateReport) -> str:
     now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
     lines = [_BLOCK_START,
@@ -720,12 +776,14 @@ def render_results_block(report: GateReport) -> str:
     c1 = report.check1
     if c1 is not None:
         status = "PASS" if c1.ok else "FAIL"
-        lines.append(f"- Check 1 (new/changed test must fail without the change): {status} -- {c1.detail}")
+        lines.append(f"- Check 1 (new/changed test must fail without the change): {status} -- "
+                      f"{_sanitize_for_block(c1.detail)}")
     c2 = report.check2
     if c2 is not None:
         status = "PASS" if c2.ok else "FAIL"
-        files = f" (files: {', '.join(c2.ran_files)})" if c2.ran_files else ""
-        lines.append(f"- Check 2 (results at head): {status} -- {c2.detail}{files}")
+        files = (f" (files: {', '.join(_sanitize_for_block(f) for f in c2.ran_files)})"
+                 if c2.ran_files else "")
+        lines.append(f"- Check 2 (results at head): {status} -- {_sanitize_for_block(c2.detail)}{files}")
     lines.append(_BLOCK_END)
     return "\n".join(lines)
 
