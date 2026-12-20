@@ -205,10 +205,11 @@ _TOOL_STUBS = {
         '{"path": path, "old_string": old_string, "new_string": new_string, "replace_all": replace_all, "mode": mode, "patch": patch, "cross_profile": cross_profile}'),
     "terminal": ("command: str, timeout: int = None, workdir: str = None, purpose: str = None",
         '"""Run a shell command (foreground only). Returns dict with "output" and "exit_code". '
-        'purpose: for a command that might need approval (sudo, rm, restarts, writes outside the '
-        'workspace, anything destructive or privileged), one or two plain sentences saying what the '
-        'command is for and what it changes; shown on the approval prompt as the Aim line. Harmless '
-        'for read-only commands."""',
+        "purpose: REQUIRED whenever the command could need the user's approval (sudo, rm, "
+        'restarts, writes outside the workspace, anything destructive or privileged): one or two '
+        'plain sentences saying what the command is for and what it will change, as the user '
+        'would read it. Shown on the approval prompt above the flag reason. Harmless for '
+        'read-only commands."""',
         '{"command": command, "timeout": timeout, "workdir": workdir, "purpose": purpose}'),
 }
 
@@ -948,8 +949,12 @@ _TOOL_DOC_LINES = [
      "    target: \"content\" (search inside files) or \"files\" (find files by name). Returns {\"matches\": [...]}"),
     ("patch", "  patch(path: str, old_string: str, new_string: str, replace_all: bool = False) -> dict\n"
      "    Replaces old_string with new_string in the file."),
-    ("terminal", "  terminal(command: str, timeout=None, workdir=None) -> dict\n"
-     "    Foreground only (no background/pty). Returns {\"output\": \"...\", \"exit_code\": N}"),
+    ("terminal", "  terminal(command: str, timeout=None, workdir=None, purpose=None) -> dict\n"
+     "    Foreground only (no background/pty). Returns {\"output\": \"...\", \"exit_code\": N}\n"
+     "    purpose: REQUIRED whenever the command could need the user's approval (sudo, rm, "
+     "restarts, writes outside the workspace, anything destructive or privileged): one or two "
+     "plain sentences saying what the command is for and what it will change, as the user would "
+     "read it. Shown on the approval prompt above the flag reason. Harmless for read-only commands."),
 ]
 
 

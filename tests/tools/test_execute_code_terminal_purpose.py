@@ -17,7 +17,7 @@ import pytest
 
 from tools import terminal_tool
 from tools.code_execution_rpc import _handle_rpc_request, _default_dispatch
-from tools.code_execution_tool import generate_hermes_tools_module
+from tools.code_execution_tool import build_execute_code_schema, generate_hermes_tools_module
 
 _AIM = "Clean up a scratch directory this script created earlier."
 _FLAGGED_COMMAND = "rm -rf /tmp/test-exec-ask-sandbox-purpose"
@@ -122,3 +122,32 @@ class TestSandboxedTerminalPurposeReachesApproval:
         assert called_with
         _, seen_description = called_with[0]
         assert "Aim:" not in seen_description
+
+
+class TestExecuteCodeSchemaAdvertisesTerminalPurpose:
+    """F2195 round 1 (blocking): the model writes execute_code scripts from the
+    execute_code tool's own schema (build_execute_code_schema), not from the generated
+    hermes_tools.py docstring. If that schema's terminal() doc line never mentions
+    `purpose`, a model never learns the sandbox stub can take one, and every flagged
+    command issued from inside execute_code keeps reaching the approver with no Aim
+    line — the fix in _TOOL_STUBS above is never exercised in practice. Red on
+    3c2d60fda4 (the doc line had no purpose at all)."""
+
+    def test_schema_description_terminal_line_advertises_purpose(self):
+        schema = build_execute_code_schema({"terminal"})
+        desc = schema["description"]
+        assert "terminal(" in desc, desc
+        start = desc.index("terminal(")
+        end = desc.index("\n\n", start)
+        terminal_block = desc[start:end]
+        assert "purpose" in terminal_block, (
+            "execute_code's terminal() doc line must advertise `purpose`, in the real "
+            "schema's words (\"REQUIRED whenever the command could need the user's "
+            f"approval ...\"), or a model never learns it can pass one: {terminal_block!r}"
+        )
+        assert "purpose=None" in terminal_block, (
+            f"the terminal() signature in the doc line must list purpose=None: {terminal_block!r}"
+        )
+        assert "REQUIRED whenever the command could need the user's approval" in terminal_block, (
+            f"the doc line must use the real schema's own wording, not a paraphrase: {terminal_block!r}"
+        )
