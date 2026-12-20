@@ -20,6 +20,7 @@ wake event's ``.text``.
 from __future__ import annotations
 
 import asyncio
+import unicodedata
 
 import pytest
 
@@ -31,6 +32,7 @@ from gateway.session import SessionSource, build_session_key
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_notify as kbn
+from tools import approval_kanban as ak
 
 
 def setup_route():
@@ -202,3 +204,44 @@ async def test_task_id_with_embedded_newline_and_bidi_renders_as_one_line_wake_h
         f"the wake heading is not the expected one-line rendering: {lines}")
     assert not any(ln.startswith("second line") for ln in lines), (
         f"the task_id's embedded newline let 'second line' render as its own line: {lines}")
+
+
+# --- F2231: the approval handoff's OWN task_id interpolation (distinct from the generic wake
+# heading fixed just above by #F2186/PR #44) ----------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_task_id_with_embedded_newline_and_bidi_renders_one_line_in_approval_handoff(
+    tmp_path, monkeypatch,
+):
+    """``_fmt_approval_requested`` builds its OWN wake handoff text
+    (``gateway.kanban.wake.approval_handoff``) separately from the generic wake heading --
+    it repeats ``task_id`` raw in the `hermes kanban approve {task_id} {token}` / `deny
+    {task_id} {token}` commands a live agent is told to run. This is the handoff the card calls
+    out as the one that matters: it rides a live agent turn, not a human-read ping."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "board.db"))
+    runner, adapter, _source, key = setup_route()
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="plain title, nothing hostile", assignee="worker",
+                              session_id=key)
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET id = ? WHERE id = ?", (HOSTILE_TASK_ID, tid))
+        _subscribe_wake(conn, HOSTILE_TASK_ID)
+        ak.post_request(conn, HOSTILE_TASK_ID, command="echo hi", description="do a thing",
+                         pattern_key="k", profile=None)
+    finally:
+        conn.close()
+
+    text = await _collect_one_wake_text(runner, adapter)
+
+    assert RLO not in text
+    assert not any(unicodedata.category(ch) == "Cf" for ch in text), (
+        f"a Cf format character survived into the approval wake handoff: {text!r}")
+    lines = text.splitlines()
+    assert not any(ln.startswith("second line") for ln in lines), (
+        f"the task_id's embedded newline let 'second line' render as its own line: {lines}")
+    approve_lines = [ln for ln in lines if "hermes kanban approve" in ln]
+    assert approve_lines, f"expected an approve/deny command line in the handoff: {lines}"
+    assert "t_hostile evil second line" in approve_lines[0], (
+        f"the live approve command does not carry the scrubbed task id: {approve_lines[0]!r}")

@@ -142,7 +142,9 @@ def test_a_command_over_the_stored_limit_marks_its_own_cut_and_records_the_true_
 
     from gateway import kanban_watchers_notifier as kwn
     ev = SimpleNamespace(kind="approval_requested", payload=row)
-    n = SimpleNamespace(head="[kanban] t", task_id=tid, title="x", board_tag="", task=None)
+    # GATE: no-fail-at-base -- fixture only: the stub notification gains task_id_safe, which the
+    # new formatter reads; what this test checks is unchanged, so it passes at base by design.
+    n = SimpleNamespace(head="[kanban] t", task_id=tid, task_id_safe=tid, title="x", board_tag="", task=None)
     msg, handoff, _ = kwn._fmt_approval_requested(ev, n)
     for rendered in (msg, handoff):
         # True total dropped = 21030 - 600, NOT the old buggy (20000ish - 600).
