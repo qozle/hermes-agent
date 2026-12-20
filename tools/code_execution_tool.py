@@ -203,9 +203,13 @@ _TOOL_STUBS = {
     "patch": ('path: str = None, old_string: str = None, new_string: str = None, replace_all: bool = False, mode: str = "replace", patch: str = None, cross_profile: bool = False',
         '"""Targeted find-and-replace (mode="replace") or V4A multi-file patches (mode="patch"). Returns dict with status."""',
         '{"path": path, "old_string": old_string, "new_string": new_string, "replace_all": replace_all, "mode": mode, "patch": patch, "cross_profile": cross_profile}'),
-    "terminal": ("command: str, timeout: int = None, workdir: str = None",
-        '"""Run a shell command (foreground only). Returns dict with "output" and "exit_code"."""',
-        '{"command": command, "timeout": timeout, "workdir": workdir}'),
+    "terminal": ("command: str, timeout: int = None, workdir: str = None, purpose: str = None",
+        '"""Run a shell command (foreground only). Returns dict with "output" and "exit_code". '
+        'purpose: for a command that might need approval (sudo, rm, restarts, writes outside the '
+        'workspace, anything destructive or privileged), one or two plain sentences saying what the '
+        'command is for and what it changes; shown on the approval prompt as the Aim line. Harmless '
+        'for read-only commands."""',
+        '{"command": command, "timeout": timeout, "workdir": workdir, "purpose": purpose}'),
 }
 
 

@@ -489,17 +489,24 @@ class TestStubSchemaDrift(unittest.TestCase):
         import re
         from tools.code_execution_tool import _TOOL_STUBS
 
-        # Import the registry and trigger tool registration
+        # Import the registry and trigger tool registration — every tool a stub
+        # names must actually be imported here, or entry lookup below silently
+        # passes having checked nothing (the class this guards against: a stub
+        # drifts from its real schema and nothing catches it).
         from tools.registry import registry
         import tools.file_tools
         import tools.web_tools
+        import tools.terminal_tool
 
         for tool_name, (sig, doc, args_expr) in _TOOL_STUBS.items():
             entry = registry._tools.get(tool_name)
-            if not entry:
-                # Tool might not be registered yet (e.g., terminal uses a
-                # different registration path).  Skip gracefully.
-                continue
+            self.assertIsNotNone(
+                entry,
+                f"Tool '{tool_name}' (named in _TOOL_STUBS) is not registered in "
+                "tools.registry — this check cannot verify its stub against a real "
+                "schema. Import the module that registers it above, next to "
+                "tools.file_tools/tools.web_tools."
+            )
 
             schema_props = entry.schema.get("parameters", {}).get("properties", {})
             schema_params = set(schema_props.keys()) - self._INTERNAL_PARAMS
