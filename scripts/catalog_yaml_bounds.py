@@ -14,19 +14,47 @@ The numbers and the expansion-counting algorithm are copied from ``hermes_yaml.p
 see that module's comments for the measured cost curves these refuse (a tiny nested-merge
 document doubling in materialized size every level, costing seconds and climbing with no cap).
 Kept as a separate small copy here, not an import, so these two scripts keep their no-install
-guarantee intact. ``hermes_yaml.py``'s third bound, ``MAX_YAML_NESTING_DEPTH`` (a document that
-nests deeply without ever reusing an anchor, which the expansion cap below does not charge
-anything for), is out of scope here: F2170 names only the byte and expansion bounds, and the
-nesting gap is tracked as its own, separate issue against ``hermes_yaml.py`` itself.
+guarantee intact.
+
+``hermes_yaml.py``'s third bound, ``MAX_YAML_NESTING_DEPTH``, refuses a document that nests
+collections deeply without ever reusing an anchor -- the one shape the expansion cap above
+charges nothing for, because nothing in it is repeated. F2170 named only the byte and expansion
+bounds and left this module's ``yaml.compose()`` call below with no nesting cap at all: a
+~200 KB catalog entry holding on the order of 100,000 levels of nested flow sequences passes
+the byte cap, is charged nothing by the expansion cap (no anchor is reused), and reaches
+ruamel's composer, which recurses once per level in C -- a sufficiently deep document blows the
+C stack outright with ``SIGSEGV`` instead of raising anything Python can catch. Unlike the byte
+and expansion numbers above, the depth measurement is *imported* from ``hermes_yaml`` rather
+than copied: that module has no import of its own beyond ``ruamel`` and the stdlib (verified
+below), so pulling in its ``MAX_YAML_NESTING_DEPTH`` and ``_check_nesting_cap`` costs these two
+scripts nothing extra to install -- only this checkout's own ``hermes_yaml.py`` needs to be on
+``sys.path``, exactly like the ``catalog_yaml_bounds`` import each caller already does for
+itself -- and a future change to the measurement algorithm only has to happen in one place.
 """
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
 from typing import Any
 
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 from ruamel.yaml.nodes import MappingNode, SequenceNode
+
+# hermes_yaml.py sits at the repo root, one level above this scripts/ directory, as a standalone
+# module with no import beyond ruamel + the stdlib -- it is never itself a trigger for installing
+# the rest of hermes-agent (hermes_cli, agent, etc. are never imported transitively). Adding the
+# repo root to sys.path (the same technique validate_plugin_catalog.py and catalog_entry_fields.py
+# already use to reach this very module) makes the import below resolve from this checkout's own
+# files, with no pip install beyond the ruamel.yaml both scripts already require.
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from hermes_yaml import MAX_YAML_NESTING_DEPTH as MAX_CATALOG_YAML_NESTING_DEPTH
+from hermes_yaml import YamlSafetyError as _HermesYamlSafetyError
+from hermes_yaml import _check_nesting_cap as _hermes_check_nesting_cap
 
 # Copied from hermes_yaml.MAX_YAML_DOCUMENT_BYTES: see that module's comment for the
 # measurement (the largest real document in this tree is ~27 KB; 2 MiB leaves roughly 75x
@@ -40,11 +68,11 @@ MAX_CATALOG_YAML_EXPANSIONS = 20_000
 
 
 class CatalogYamlRefused(YAMLError):
-    """A document was refused by the byte cap or the merge/alias expansion cap, never by a
-    syntax error. A ``YAMLError`` subclass on purpose: every existing ``except YAMLError`` /
-    bare ``except Exception`` call site in these two scripts already treats a refusal here
-    exactly like any other malformed document (skip, fall back, report "unparseable") with no
-    code change needed at the call site.
+    """A document was refused by the byte cap, the nesting-depth cap, or the merge/alias
+    expansion cap, never by a syntax error. A ``YAMLError`` subclass on purpose: every existing
+    ``except YAMLError`` / bare ``except Exception`` call site in these two scripts already
+    treats a refusal here exactly like any other malformed document (skip, fall back, report
+    "unparseable") with no code change needed at the call site.
     """
 
 
@@ -132,12 +160,15 @@ def _charge_expansion(node: Any, memo: dict[int, int], charged: list[int]) -> in
 def load_bounded_catalog_yaml(
     path: Any, *, encoding: str = "utf-8", yaml_version: tuple[int, int] | None = None,
 ) -> Any:
-    """Read and parse one catalog YAML file, bounded on the two axes ``hermes_yaml.safe_load``
+    """Read and parse one catalog YAML file, bounded on the three axes ``hermes_yaml.safe_load``
     applies and these scripts otherwise skip entirely.
 
     Refuses a document over ``MAX_CATALOG_YAML_BYTES`` before anything is parsed (reads at most
-    that many units from the file, never the whole thing first), and a merge-key/alias bomb over
-    ``MAX_CATALOG_YAML_EXPANSIONS`` on the composed node graph before construction ever starts.
+    that many units from the file, never the whole thing first); a document whose collection
+    nesting exceeds ``MAX_CATALOG_YAML_NESTING_DEPTH`` before it ever reaches ruamel's composer
+    (``hermes_yaml._check_nesting_cap``, imported rather than copied -- see the module
+    docstring); and a merge-key/alias bomb over ``MAX_CATALOG_YAML_EXPANSIONS`` on the composed
+    node graph before construction ever starts.
 
     *encoding* and *yaml_version* match each caller's existing ``open()``/``YAML()`` settings --
     ``validate_plugin_catalog.py`` reads catalog entries as ``utf-8-sig`` (BOM-tolerant) under
@@ -157,6 +188,17 @@ def load_bounded_catalog_yaml(
             f"YAML document refused: {size} bytes exceeds the {MAX_CATALOG_YAML_BYTES}-byte cap"
             f" (source: {path})"
         )
+    # Must run before yaml.compose() below: a document nested past the cap reaches ruamel's own
+    # composer/constructor and recurses once per level in C, which can blow the C stack outright
+    # (SIGSEGV, no catchable Python exception) long before either the byte cap above or the
+    # expansion cap after compose ever sees it. hermes_yaml._check_nesting_cap drives the real
+    # scanner/parser's own event stream (never a text heuristic), so it cannot be fooled by a
+    # bracket-free compact block sequence or a quote character that opens a plain/block scalar
+    # the scanner never closes -- the same shapes hermes_yaml.py's own fix had to learn.
+    try:
+        _hermes_check_nesting_cap(document)
+    except _HermesYamlSafetyError as exc:
+        raise CatalogYamlRefused(f"{exc} (source: {path})") from None
     yaml = YAML(typ="safe")
     if yaml_version is not None:
         yaml.version = yaml_version
