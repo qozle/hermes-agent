@@ -827,12 +827,63 @@ def delete_link(parent_id: str = Query(...), child_id: str = Query(...), board: 
         return {"ok": bool(kanban_db.unlink_tasks(conn, parent_id, child_id))}
 
 
+def _bulk_precheck_refusal(payload: BulkTaskBody) -> Optional[str]:
+    """Static validation of everything this payload could refuse on its own (no DB
+    access): a bad/unknown status verb, a malformed assignee name, or an invalid
+    override combination. Returns the first such error message, or ``None`` when
+    nothing here blocks the payload.
+
+    Run BEFORE ``_bulk_apply_one``'s destructive ops (``archive``, a status
+    drag/transition via ``_drag_to``/``archive_task`` can reclaim-and-kill a running
+    worker) so a payload that is certainly going to be refused for one of these
+    reasons never applies that destructive step first and only discovers the refusal
+    on a later, syntactic check. Does NOT cover refusals that depend on the task's
+    current row (unsatisfied parent dependencies, a live claim without
+    ``reclaim_first``, a concurrent race) — those can only be discovered at apply
+    time and stay recorded per-op in ``_bulk_apply_one``, unchanged."""
+    if payload.status is not None and not payload.archive:
+        s = payload.status
+        if s == "running":
+            return _RUNNING_DIRECT_MSG
+        if s not in _STATUS_HANDLERS:
+            return f"unknown status {s!r}"
+    if payload.assignee is not None:
+        try:
+            kanban_db._canonical_assignee(payload.assignee or None)
+        except ValueError as e:
+            return str(e)
+    if payload.clear_model_override or payload.model_override is not None:
+        try:
+            kanban_db._validate_model_override(
+                None if payload.clear_model_override else payload.model_override, payload.provider_override)
+        except ValueError as e:
+            return str(e)
+    if payload.clear_reasoning_effort or payload.reasoning_effort is not None:
+        try:
+            kanban_db.normalize_reasoning_effort(
+                None if payload.clear_reasoning_effort else payload.reasoning_effort)
+        except ValueError as e:
+            return str(e)
+    return None
+
+
 def _bulk_apply_one(conn, tid: str, payload: BulkTaskBody, board: Optional[str], entry: dict) -> None:
     """Apply the bulk patch to one task, recording refusals in ``entry`` without aborting the
-    remaining ops — except a rejected status verb (``_StatusRejected`` propagates)."""
-    if payload.archive and not kanban_db.archive_task(conn, tid):
+    remaining ops — except a rejected status verb (``_StatusRejected`` propagates).
+
+    ``_bulk_precheck_refusal`` runs first and gates only the two ops that can
+    reclaim-and-kill a running worker (``archive``, the status transition below): when
+    it finds something the payload will certainly refuse, those two are skipped for
+    this id and the refusal is recorded directly, so a worker is never killed only to
+    have an unrelated, syntactic refusal surface afterward. The assignee/priority/
+    override blocks still run and record their own refusal independently either way —
+    an unaffected op in the same payload still applies, exactly as before."""
+    precheck_error = _bulk_precheck_refusal(payload)
+    if precheck_error is not None:
+        entry.update(ok=False, error=precheck_error)
+    elif payload.archive and not kanban_db.archive_task(conn, tid):
         entry.update(ok=False, error="archive refused")
-    if payload.status is not None and not payload.archive:
+    if payload.status is not None and not payload.archive and precheck_error is None:
         s = payload.status
         try:
             ok = _apply_status(conn, tid, s, payload, f"unknown status {s!r}")
@@ -1048,9 +1099,16 @@ def reassign_task_endpoint(task_id: str, payload: ReassignBody, board: Optional[
     """Reassign to another profile, optionally reclaiming first
     (``hermes kanban reassign <task_id> <profile> [--reclaim]``)."""
     with _board_conn(board) as (board, conn):
-        with _value_error_400():
-            ok = kanban_db.reassign_task(
-                conn, task_id, payload.profile or None, reclaim_first=bool(payload.reclaim_first), reason=payload.reason)
+        try:
+            with _value_error_400():
+                ok = kanban_db.reassign_task(
+                    conn, task_id, payload.profile or None,
+                    reclaim_first=bool(payload.reclaim_first), reason=payload.reason)
+        except RuntimeError as e:
+            # A race after a committed reclaim already terminated the previous
+            # worker; the generic "unknown id, or still running" below would
+            # wrongly tell the caller nothing happened.
+            raise _conflict(str(e))
         if not ok:
             raise _conflict(
                 f"cannot reassign {task_id}: unknown id, or still "

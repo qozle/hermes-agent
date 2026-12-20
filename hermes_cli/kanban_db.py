@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- security fix: reassign_task distinguishes a genuine "still running, no reclaim attempted" refusal from a race where reclaim_task already committed and terminated the previous worker; the added lines are a minimal branch + message at this existing chokepoint, no new line budget otherwise.
 """SQLite-backed Kanban board shared across profiles (the cross-profile coordination primitive).
 
 Lives under the shared Hermes root: ``default`` board DB at ``<root>/kanban.db`` (pre-boards
@@ -2525,12 +2526,18 @@ def reassign_task(
     releases its claim. Validates first (#F2197): a refused name must never reach
     reclaim_task, which signals the worker and commits the claim release."""
     profile = _canonical_assignee(profile)
-    if reclaim_first:
-        reclaim_task(conn, task_id, reason=reason or "reassign")  # profile already valid
+    reclaimed = bool(reclaim_first) and reclaim_task(conn, task_id, reason=reason or "reassign")
     try:
         return assign_task(conn, task_id, profile)
     except RuntimeError:
-        return False  # still running, reclaim_first False; caller may retry w/ reclaim
+        if reclaimed:
+            # reclaim_task already committed (the previous worker is terminated) --
+            # not "still running, no reclaim attempted"; say what actually happened.
+            raise RuntimeError(
+                f"reassign race on {task_id}: a new claim landed after reclaim already "
+                f"terminated the previous worker; retry reassigning to {profile!r}"
+            ) from None
+        return False  # still running, reclaim_first False (or nothing to reclaim)
 
 
 def _verify_created_cards(
