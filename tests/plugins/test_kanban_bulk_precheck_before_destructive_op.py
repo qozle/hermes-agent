@@ -197,7 +197,7 @@ def test_bulk_status_and_valid_assignee_with_reclaim_first_still_applies_both(cl
 def test_bulk_valid_assignee_and_reclaim_with_refusal_on_an_unrelated_field_kills_nothing(
     client, conn, extra_fields,
 ):
-    """Round 1 (t_3e216b70's reviewer, reproduced on HPE): a precheck refusal on a
+    """Round 1 (t_3e216b70's reviewer): a precheck refusal on a
     field OTHER than assignee — a bad ``reasoning_effort`` or an invalid
     ``provider_override``/``model_override`` combination — must still block the
     assignee/``reclaim_first`` op in the SAME payload. Before this fix,
