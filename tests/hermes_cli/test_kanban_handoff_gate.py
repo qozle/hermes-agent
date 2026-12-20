@@ -8,6 +8,7 @@ no ``gh``); ``run_gate`` end to end and ``publish_results`` monkeypatch the
 """
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import time
@@ -755,6 +756,27 @@ def test_check1_and_check2_real_mf_hermes_setup_config_end_to_end(tmp_path, scra
 # covered repo's OWN top-level package from wherever `python_exe`'s
 # installation has it editable-installed -- only from the base worktree.
 
+def _clean_env() -> dict:
+    """``os.environ`` with ``PYTHONPATH`` stripped.
+
+    Card t_2132b5f5 round 3 finding 2 fix-up: ``qozle/hermes-agent`` gates
+    its OWN test files, so when this gate's wiring tests actually run
+    THROUGH the gate (not just invoked directly by hand), the outer
+    ``HERMES_PYTHON`` the gate itself set up is ``_isolated_python_exe``'s
+    own wrapper -- which exports a PYTHONPATH that strips any
+    ``__editable_``-named meta-path finder. That var is inherited by any
+    plain ``subprocess.run`` this test file spawns with no explicit
+    ``env=``, including the ones below that build a FRESH fake editable
+    install specifically so a test can observe one -- stripping it before
+    the test code underneath even gets a chance to import the fixture's own
+    module. These fixture-building/probing calls must run uncontaminated by
+    whatever the outer test invocation happens to be wrapped with.
+    """
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    return env
+
+
 def _write_leaking_interpreter(tmp_path: Path) -> str:
     """A ``python_exe`` that, unwrapped, can import ``fakepkg.newmod`` from
     an ``another_tree`` directory that has NOTHING to do with any worktree
@@ -782,7 +804,7 @@ def _write_leaking_interpreter(tmp_path: Path) -> str:
     for attempt in range(3):
         venv_dir = tmp_path / f"leaking_venv_{attempt}"
         subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv_dir)],
-                       check=True, capture_output=True, text=True, timeout=60)
+                       check=True, capture_output=True, text=True, timeout=60, env=_clean_env())
         site_packages = next((venv_dir / "lib").glob("python*/site-packages"))
         # --system-site-packages resolves against the interpreter venv's OWN
         # base (often the bare system python, with no pytest) when
@@ -816,7 +838,7 @@ def _write_leaking_interpreter(tmp_path: Path) -> str:
         python_exe = str(venv_dir / "bin" / "python")
         probe = subprocess.run(
             [python_exe, "-c", "import fakepkg.newmod"],
-            capture_output=True, text=True, timeout=30)
+            capture_output=True, text=True, timeout=30, env=_clean_env())
         if probe.returncode == 0:
             return python_exe
         last_err = probe.stderr
@@ -837,7 +859,7 @@ def test_leaking_interpreter_fixture_actually_leaks_without_isolation(tmp_path):
     for _ in range(5):
         result = subprocess.run(
             [leaking, "-c", "import fakepkg.newmod as m; print(m.VALUE)"],
-            cwd=worktree, capture_output=True, text=True, timeout=30)
+            cwd=worktree, capture_output=True, text=True, timeout=30, env=_clean_env())
         if result.returncode == 0:
             break
         last = result
