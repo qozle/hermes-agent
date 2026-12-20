@@ -73,9 +73,8 @@ overrides:
   # blanket (not split into a tar@^7 / tar@^8 pair) because moving node-gyp and
   # app-builder-lib/electron-builder onto their newer majors is its own change, not a lockfile
   # override: app-builder-lib alpha.6 -> alpha.18 carries ejs 3->7 and resedit 1->3, both
-  # majors used by this repo's installer templates, and this sandbox can't exercise an actual
-  # packaged build (no g++, same pre-existing gap the desktop-builder suite already hits) to
-  # prove it safe. Tracked as a follow-up, not done here.
+  # majors used by this repo's installer templates, and that bump is not proven by a packaged
+  # build in this change.
   tar: 7.5.24
   source-map-js: 1.2.2
   yaml: 2.9.1
