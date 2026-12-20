@@ -63,11 +63,19 @@ overrides:
   # cacache, electron-builder's app-builder-lib) to the latest 7.x patch. GHSA-ph3c-p786-j4rp
   # (high, fixed 7.5.24) is the only one of the 23 open tar advisories fixed inside the 7.x
   # line; the other 22 (21 high, 1 moderate) need 8.0.0+, which drops Node.js streams and
-  # callbacks for a promise-only API. Every consumer that pulls tar here still depends on that
-  # removed API: node-gyp@10.3.1/12.4.0, cacache@18.0.4 and app-builder-lib@27.0.0-alpha.6 all
-  # declare tar ^6.x/^7.x, and @mapbox/node-pre-gyp@1.0.11's own newest release (2.0.3) still
-  # requires tar ^7.4.0 — none of them has shipped a tar-8-compatible release yet, so the
-  # remaining 22 advisories cannot be lifted by a lockfile override alone.
+  # callbacks for a promise-only API. Measured on the registry (not every consumer is stuck):
+  # node-gyp@latest (13.2.0) and app-builder-lib@next (27.0.0-alpha.18, the same alpha line
+  # this repo pins at alpha.6) both already declare tar ^8.0.2, and cacache@latest (21.0.2) has
+  # dropped its tar dependency entirely. The real holdout is @mapbox/node-pre-gyp (pulled in,
+  # optional, via get-windows@9.3.0): its own newest release, 2.0.3, still requires tar
+  # ^7.4.0, and get-windows' newest, 10.0.0, still requires node-pre-gyp ^2.0.3 — so this one
+  # path keeps a tar@7 resolution alive whatever the other consumers do. This override is left
+  # blanket (not split into a tar@^7 / tar@^8 pair) because moving node-gyp and
+  # app-builder-lib/electron-builder onto their newer majors is its own change, not a lockfile
+  # override: app-builder-lib alpha.6 -> alpha.18 carries ejs 3->7 and resedit 1->3, both
+  # majors used by this repo's installer templates, and this sandbox can't exercise an actual
+  # packaged build (no g++, same pre-existing gap the desktop-builder suite already hits) to
+  # prove it safe. Tracked as a follow-up, not done here.
   tar: 7.5.24
   source-map-js: 1.2.2
   yaml: 2.9.1
