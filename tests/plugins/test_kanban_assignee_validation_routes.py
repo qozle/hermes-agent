@@ -110,12 +110,15 @@ def test_patch_assignee_with_newline_is_400(client):
 # ---------------------------------------------------------------------------
 
 
-def test_bulk_three_tasks_invalid_assignee_200_overall_other_ops_still_applied(client):
+def test_bulk_three_tasks_invalid_assignee_200_overall_nothing_else_applies(client):
     """Acceptance #3: the bulk route with three tasks given one (shared — ``assignee`` is
     a single field for the whole call, there is no per-id override) invalid assignee:
-    200 overall, every entry marked not-ok with the validator's reason (not a 500), and
-    the OTHER op in the same request (``priority``) still lands for all three — proving
-    the assignee refusal doesn't abort the rest of ``_bulk_apply_one`` for any of them."""
+    200 overall, every entry marked not-ok with the validator's reason (not a 500).
+
+    A malformed assignee name is caught by ``_bulk_precheck_refusal`` (a static,
+    whole-payload check), which since t_3e216b70's round 1 gates EVERY op in the
+    same payload, not just the assignee itself — so the OTHER op in the same request
+    (``priority``) must NOT land for any of the three ids either."""
     t1, t2, t3 = (_create(client)["id"] for _ in range(3))
     r = client.post(
         "/api/plugins/kanban/tasks/bulk",
@@ -128,7 +131,7 @@ def test_bulk_three_tasks_invalid_assignee_200_overall_other_ops_still_applied(c
         assert "not a valid profile name" in entry["error"], entry
     for tid in (t1, t2, t3):
         got = client.get(f"/api/plugins/kanban/tasks/{tid}").json()["task"]
-        assert got["priority"] == 9, "priority must still apply despite the assignee refusal"
+        assert got["priority"] == 0, "priority must not apply when the whole payload is precheck-refused"
         assert got["assignee"] is None
 
 
@@ -158,11 +161,11 @@ def test_bulk_separate_calls_good_bad_good_each_apply_independently(client):
     assert client.get(f"/api/plugins/kanban/tasks/{t3}").json()["task"]["assignee"] == "worker"
 
 
-def test_bulk_invalid_assignee_does_not_abort_this_tasks_other_ops(client):
-    """``_bulk_apply_one``'s own docstring: refusals are recorded in ``entry`` without
-    aborting the REMAINING ops for that same task. Before the fix, assign_task's
-    ValueError escaped the assignee branch's ``except RuntimeError`` and skipped the
-    priority write below it for that id."""
+def test_bulk_invalid_assignee_precheck_refusal_blocks_this_tasks_other_ops(client):
+    """``_bulk_apply_one``'s own docstring (round 1, t_3e216b70): a malformed assignee
+    name is caught by ``_bulk_precheck_refusal`` BEFORE any op applies, so the
+    ``priority`` write in the SAME payload for the SAME task must not land either —
+    the whole payload is refused together, not op-by-op."""
     task = _create(client)
     r = client.post(
         "/api/plugins/kanban/tasks/bulk",
@@ -171,14 +174,15 @@ def test_bulk_invalid_assignee_does_not_abort_this_tasks_other_ops(client):
     entry = r.json()["results"][0]
     assert entry["ok"] is False and "not a valid profile name" in entry["error"]
     got = client.get(f"/api/plugins/kanban/tasks/{task['id']}").json()["task"]
-    assert got["priority"] == 7, "priority must still apply despite the assignee refusal"
+    assert got["priority"] == 0, "priority must not apply when the whole payload is precheck-refused"
     assert got["assignee"] is None
 
 
-def test_bulk_invalid_reviewer_via_review_status_does_not_abort_other_ops(client):
+def test_bulk_invalid_reviewer_via_review_status_precheck_blocks_other_ops(client):
     """The ``status='review'`` verb also threads ``payload.assignee`` through as the
-    reviewer (kanban_db.request_review); that ValueError must be recorded the same way,
-    not abort the priority write below it for the same task."""
+    reviewer (kanban_db.request_review); that malformed name is caught by
+    ``_bulk_precheck_refusal`` BEFORE anything applies, so the ``priority`` write in
+    the same payload must not land either (status never did — it was already gated)."""
     task = _create(client)
     r = client.post(
         "/api/plugins/kanban/tasks/bulk",
@@ -187,7 +191,7 @@ def test_bulk_invalid_reviewer_via_review_status_does_not_abort_other_ops(client
     entry = r.json()["results"][0]
     assert entry["ok"] is False and "not a valid profile name" in entry["error"]
     got = client.get(f"/api/plugins/kanban/tasks/{task['id']}").json()["task"]
-    assert got["priority"] == 3
+    assert got["priority"] == 0, "priority must not apply when the whole payload is precheck-refused"
     # request_review's ValueError fires inside its own write_txn, which rolls back whole —
     # the task never actually reached 'review'.
     assert got["status"] == "ready"

@@ -871,19 +871,25 @@ def _bulk_apply_one(conn, tid: str, payload: BulkTaskBody, board: Optional[str],
     """Apply the bulk patch to one task, recording refusals in ``entry`` without aborting the
     remaining ops — except a rejected status verb (``_StatusRejected`` propagates).
 
-    ``_bulk_precheck_refusal`` runs first and gates only the two ops that can
-    reclaim-and-kill a running worker (``archive``, the status transition below): when
-    it finds something the payload will certainly refuse, those two are skipped for
-    this id and the refusal is recorded directly, so a worker is never killed only to
-    have an unrelated, syntactic refusal surface afterward. The assignee/priority/
-    override blocks still run and record their own refusal independently either way —
-    an unaffected op in the same payload still applies, exactly as before."""
+    ``_bulk_precheck_refusal`` runs first over the WHOLE payload (status verb, assignee
+    name, override combination) and gates EVERY op below it, not just the destructive
+    ones: when it finds something the payload will certainly refuse, nothing is applied
+    for this id at all — no archive, status transition, assignee/reclaim, priority or
+    override — and the refusal is recorded directly. This is what stops a bulk body
+    that is refused on one field (e.g. a bad ``reasoning_effort``) from still
+    reassigning the task and, with ``reclaim_first=true`` against a running task,
+    reclaiming-and-killing the live worker via an unrelated ``assignee`` in the same
+    payload. Only once the precheck finds nothing wrong do the ops below run, each
+    still recording its own refusal independently if a *runtime* check (a live claim,
+    an unsatisfied dependency, a concurrent race) fails — those can't be caught by the
+    precheck because they depend on the task's current row."""
     precheck_error = _bulk_precheck_refusal(payload)
     if precheck_error is not None:
         entry.update(ok=False, error=precheck_error)
-    elif payload.archive and not kanban_db.archive_task(conn, tid):
+        return
+    if payload.archive and not kanban_db.archive_task(conn, tid):
         entry.update(ok=False, error="archive refused")
-    if payload.status is not None and not payload.archive and precheck_error is None:
+    if payload.status is not None and not payload.archive:
         s = payload.status
         try:
             ok = _apply_status(conn, tid, s, payload, f"unknown status {s!r}")

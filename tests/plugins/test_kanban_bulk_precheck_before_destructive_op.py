@@ -185,3 +185,87 @@ def test_bulk_status_and_valid_assignee_with_reclaim_first_still_applies_both(cl
     after = _row(conn, task["id"])
     assert after["status"] != "running"
     assert after["assignee"] == "other-worker"
+
+
+@pytest.mark.parametrize(
+    "extra_fields",
+    [
+        pytest.param({"reasoning_effort": "bogus"}, id="bad-reasoning-effort"),
+        pytest.param({"provider_override": "x", "model_override": ""}, id="bad-provider-override"),
+    ],
+)
+def test_bulk_valid_assignee_and_reclaim_with_refusal_on_an_unrelated_field_kills_nothing(
+    client, conn, extra_fields,
+):
+    """Round 1 (t_3e216b70's reviewer, reproduced on HPE): a precheck refusal on a
+    field OTHER than assignee — a bad ``reasoning_effort`` or an invalid
+    ``provider_override``/``model_override`` combination — must still block the
+    assignee/``reclaim_first`` op in the SAME payload. Before this fix,
+    ``_bulk_precheck_refusal`` only gated ``archive`` and the status transition: the
+    assignee block ran unconditionally, so a status="ready" + valid assignee +
+    reclaim_first=true + a bad reasoning_effort still reclaimed-and-killed the
+    running worker and changed the assignee, even though the response reported the
+    whole patch refused.
+    """
+    task = _create(client)
+    claimed = kb.claim_task(conn, task["id"])
+    assert claimed is not None and claimed.status == "running"
+    before = _row(conn, task["id"])
+    assert before["status"] == "running"
+    assert before["current_run_id"] is not None
+    run_id_before = before["current_run_id"]
+    assert _run_row(conn, run_id_before)["ended_at"] is None
+
+    body = {
+        "ids": [task["id"]],
+        "status": "ready",
+        "assignee": "other-worker",
+        "reclaim_first": True,
+    }
+    body.update(extra_fields)
+    r = client.post("/api/plugins/kanban/tasks/bulk", json=body)
+    assert r.status_code == 200, r.text
+    entry = r.json()["results"][0]
+    assert entry["id"] == task["id"]
+    assert entry["ok"] is False, entry
+
+    after = _row(conn, task["id"])
+    assert after["status"] == "running", "a refused patch must not reclaim the running task"
+    assert after["current_run_id"] == run_id_before, "the live run must not be closed"
+    assert after["claim_lock"] == before["claim_lock"], "the claim must survive a refused patch"
+    assert after["worker_pid"] == before["worker_pid"]
+    assert after["assignee"] == before["assignee"], "a refused patch must not change the assignee"
+
+    run_after = _run_row(conn, run_id_before)
+    assert run_after["ended_at"] is None, "the run must still be open, not closed as 'reclaimed'"
+    assert run_after["outcome"] is None
+
+
+def test_bulk_valid_status_and_priority_with_refusal_on_assignee_leaves_priority_untouched(client, conn):
+    """A precheck refusal on the assignee field must also block an unrelated
+    ``priority`` change in the same payload (not just the destructive archive/status
+    ops) — the whole payload is refused, so nothing in it applies."""
+    task = _create(client)
+    before = _row(conn, task["id"])
+    assert before["status"] == "ready"
+    before_priority = conn.execute(
+        "SELECT priority FROM tasks WHERE id = ?", (task["id"],),
+    ).fetchone()["priority"]
+
+    r = client.post(
+        "/api/plugins/kanban/tasks/bulk",
+        json={
+            "ids": [task["id"]],
+            "assignee": BAD_SPACE_PUNCTUATION,
+            "priority": (before_priority or 0) + 5,
+        },
+    )
+    assert r.status_code == 200, r.text
+    entry = r.json()["results"][0]
+    assert entry["ok"] is False
+    assert "not a valid profile name" in entry["error"], entry
+
+    after_priority = conn.execute(
+        "SELECT priority FROM tasks WHERE id = ?", (task["id"],),
+    ).fetchone()["priority"]
+    assert after_priority == before_priority, "priority must not apply when the assignee refuses"
