@@ -500,8 +500,12 @@ def _fmt_changes_requested(ev, n) -> tuple:
     provenance = t("gateway.kanban.ping.reviewer_suffix", reviewer=reviewer) if reviewer else ""
     if implementer:
         provenance += t("gateway.kanban.ping.implementer_suffix", implementer=implementer)
+    # ``task_id`` rides this heading unfenced next to ``reason``/``reviewer``/``implementer``
+    # above, all already scrubbed through ``_safe_review_reason`` -- a legacy/hand-edited row's
+    # id gets the same one shared treatment (``n.task_id_safe``, #F2231) rather than a
+    # call-site-local re-derivation.
     msg = t("gateway.kanban.ping.changes_requested",
-            board_tag=n.board_tag, task_id=n.task_id, reason=reason_text, provenance=provenance)
+            board_tag=n.board_tag, task_id=n.task_id_safe, reason=reason_text, provenance=provenance)
     return msg, None, reason_text
 
 
@@ -533,7 +537,9 @@ def _fmt_gave_up(ev, n) -> tuple:
     count = (t("gateway.kanban.ping.failed_n_times", count=int(failures)) if failures
              else t("gateway.kanban.ping.kept_failing"))
     last = _clip(ev, "error", "gateway.kanban.ping.last_error", 160)
-    return t("gateway.kanban.ping.gave_up", head=n.head, count=count, last=last, task_id=n.task_id), None, None
+    # ``task_id`` rides this heading unfenced (also quoted twice more in the suggested
+    # `unblock`/`reassign`/`log` commands) -- the same one shared scrub as ``n.head`` (#F2231).
+    return t("gateway.kanban.ping.gave_up", head=n.head, count=count, last=last, task_id=n.task_id_safe), None, None
 
 
 def _fmt_timed_out(ev, n) -> tuple:
@@ -611,9 +617,12 @@ def _fmt_approval_requested(ev, n) -> tuple:
         true_length = None
     command = _flatten_command_with_cut_notice(
         str(payload.get("command") or ""), 600, true_length=true_length)
+    # ``task_id`` rides both the passive line and the WAKE handoff unfenced (the handoff is a
+    # live agent turn): the same one shared scrub every neighbouring stored-row field on this
+    # line goes through (``n.task_id_safe``, #F2231), not a fresh ``neutralize_inline`` call here.
     msg = t("gateway.kanban.ping.approval_requested", head=n.head, aim=aim, command=command,
-            task_id=n.task_id, token=token)
-    handoff = t("gateway.kanban.wake.approval_handoff", task_id=n.task_id, token=token,
+            task_id=n.task_id_safe, token=token)
+    handoff = t("gateway.kanban.wake.approval_handoff", task_id=n.task_id_safe, token=token,
                 aim=aim, command=command)
     return msg, handoff, None
 
@@ -664,6 +673,15 @@ class _KanbanNotification:
         self.board_slug = d.get("board")
         self.platform_str = (sub["platform"] or "").lower()
         self.task_id = sub["task_id"]
+        # The board's own key for this notification, interpolated raw into a PASSIVE heading
+        # (``self.head`` below), a wake heading (``build_wake_text``) and the approval
+        # request/handoff (``_fmt_changes_requested`` / ``_fmt_gave_up`` / ``_fmt_approval_requested``)
+        # -- the approval handoff rides a LIVE agent turn. ``create_task`` always generates a
+        # plain hex id, but a legacy or hand-edited row can still carry one with an embedded
+        # newline or format character (#F2186/#F2231): scrub it ONCE here, through the same
+        # bound (``neutralize_inline(..., 64)``) every other stored-row field on these lines
+        # already uses, so every site reads this one value instead of re-deriving its own scrub.
+        self.task_id_safe = neutralize_inline(self.task_id, 64)
         self.sub_profile = sub.get("notifier_profile") or ""
         self.title = neutralize_inline(task.title if task else sub["task_id"], 120)
         self.board_tag = t("gateway.kanban.ping.board_tag", board=self.board_slug) if self.board_slug else ""
@@ -676,7 +694,7 @@ class _KanbanNotification:
         # already scrubbed -- a legacy/hand-edited subscription row can carry one with an
         # embedded newline/format character too (#F2186).
         self.head = t("gateway.kanban.ping.head", board_tag=self.board_tag, assignee_tag=tag,
-                      task_id=neutralize_inline(self.task_id, 64))
+                      task_id=self.task_id_safe)
         # The wake self-post path needs the key even when every event was skipped.
         self.sub_key = (sub["task_id"], sub["platform"], sub["chat_id"], sub.get("thread_id") or "")
         mode = sub.get("delivery_mode") or "notify"
@@ -758,10 +776,11 @@ class _KanbanNotification:
         # one, and this value rides a LIVE agent turn — flatten it the same way ``self.title``
         # already is (#F1779), so an embedded newline can never add a line here that reads as
         # more of this automated message. ``task_id`` (the subscription row's own key) rides
-        # the same heading unfenced and gets the same treatment (#F2186).
+        # the same heading unfenced and gets the same shared treatment (``self.task_id_safe``,
+        # #F2186/#F2231).
         synth = t(
             "gateway.kanban.wake.message",
-            task_id=neutralize_inline(sub["task_id"], 64), status=_status, title=self.title,
+            task_id=self.task_id_safe, status=_status, title=self.title,
             assignee=neutralize_inline(task.assignee if task else None, 64), board=self.board_slug,
         )
         # Label as an automatic notification and carry the handoff so the

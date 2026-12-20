@@ -21,7 +21,8 @@ def _ev(command, token="ab12", aim="do the thing"):
 
 
 def _n(task_id="t_abc"):
-    return SimpleNamespace(head=f"[kanban] {task_id}", task_id=task_id, title="x", board_tag="", task=None)
+    return SimpleNamespace(head=f"[kanban] {task_id}", task_id=task_id, task_id_safe=task_id,
+                            title="x", board_tag="", task=None)
 
 
 def _format(command):

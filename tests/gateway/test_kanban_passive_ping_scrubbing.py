@@ -47,6 +47,7 @@ from gateway.session import SessionSource, build_session_key
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_notify as kbn
+from tools import approval_kanban as ak
 
 RLO = "\u202E"           # right-to-left override (category Cf)
 ISOLATE_OPEN = "\u2066"  # left-to-right isolate (category Cf)
@@ -61,14 +62,20 @@ class _Ev:
 
 class _Notif:
     """Minimal stand-in for ``_KanbanNotification``: only ``.head``/``.title``/``.task``/
-    ``.board_tag``/``.task_id`` are read by the formatters under test."""
+    ``.board_tag``/``.task_id``/``.task_id_safe`` are read by the formatters under test."""
 
-    def __init__(self, *, head="HEAD", title="TITLE", task=None, board_tag="", task_id="T1"):
+    def __init__(self, *, head="HEAD", title="TITLE", task=None, board_tag="", task_id="T1",
+                 task_id_safe=None):
         self.head = head
         self.title = title
         self.task = task
         self.board_tag = board_tag
         self.task_id = task_id
+        # Mirrors ``_KanbanNotification.__init__``'s one computed scrub (#F2231): callers that
+        # want to exercise a hostile raw id pass ``task_id_safe`` explicitly (unscrubbed, as a
+        # pre-fix instance would have read it); ordinary callers get the same already-clean
+        # value as ``task_id`` (the plain-hex-id case the real class always produces today).
+        self.task_id_safe = task_id if task_id_safe is None else task_id_safe
 
 
 # --- Test 1: _fmt_review_requested, a forged newline ------------------------------------------
@@ -290,6 +297,116 @@ async def test_legacy_row_task_id_with_newline_and_bidi_renders_one_line_head(tm
     # absence of the Cf character.
     assert not any(ln.startswith("second line") for ln in lines), (
         f"the task_id's embedded newline let 'second line' render as its own line: {lines}")
+
+
+# --- Tests new-8/9/10 (#F2231): the four sites the #F2186 fix (PR #44) did not touch -----------
+# ``_KanbanNotification.__init__`` now computes ``task_id_safe`` once; these three message-
+# building call sites (plus the wake-handoff sibling in test_kanban_wake_text_fencing.py) used
+# to read ``n.task_id`` raw instead.
+
+
+@pytest.mark.asyncio
+async def test_legacy_row_task_id_in_changes_requested_ping_renders_one_line(tmp_path, monkeypatch):
+    """``_fmt_changes_requested`` interpolated ``n.task_id`` raw into its heading
+    (``gateway.kanban.ping.changes_requested``), right next to ``reason``/``reviewer``/
+    ``implementer`` which were already scrubbed through ``_safe_review_reason`` -- the task_id
+    itself was not. Built directly on the row via a raw ``UPDATE``, same as the sibling test
+    above (only a process already writing the board DB directly, never ``create_task``, can
+    produce a hostile id)."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "board.db"))
+    runner, adapter, _source, key = setup_route()
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="plain title", assignee="worker", session_id=key)
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET id = ? WHERE id = ?", (HOSTILE_TASK_ID, tid))
+        kbn.add_notify_sub(conn, task_id=HOSTILE_TASK_ID, platform="telegram", chat_id="42")
+        kb._append_event(conn, HOSTILE_TASK_ID, kind="changes_requested", payload={
+            "reason": "needs more tests", "reviewer": "bob", "implementer": "alice"})
+    finally:
+        conn.close()
+
+    await _tick(runner)
+
+    assert len(adapter.wire) == 1
+    text = adapter.wire[0]
+    assert RLO not in text
+    assert not any(unicodedata.category(ch) == "Cf" for ch in text), (
+        f"a Cf format character survived into the changes_requested ping: {text!r}")
+    lines = text.splitlines()
+    head_lines = [ln for ln in lines if "Kanban" in ln]
+    assert len(head_lines) == 1, (
+        f"the task_id's embedded newline let the changes_requested heading split onto two lines: {lines}")
+    assert "evil" in head_lines[0]
+    assert not any(ln.startswith("second line") for ln in lines), (
+        f"the task_id's embedded newline let 'second line' render as its own line: {lines}")
+
+
+@pytest.mark.asyncio
+async def test_legacy_row_task_id_in_gave_up_ping_renders_one_line(tmp_path, monkeypatch):
+    """``_fmt_gave_up`` interpolated ``n.task_id`` raw three times (the suggested `unblock`/
+    `reassign`/`log` commands), on the line right after ``n.head`` which the #F2186 fix already
+    scrubs -- leaving the gave_up-specific repeats of the same id unfenced."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "board.db"))
+    runner, adapter, _source, key = setup_route()
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="plain title", assignee="worker", session_id=key)
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET id = ? WHERE id = ?", (HOSTILE_TASK_ID, tid))
+        kbn.add_notify_sub(conn, task_id=HOSTILE_TASK_ID, platform="telegram", chat_id="42")
+        kb._append_event(conn, HOSTILE_TASK_ID, kind="gave_up", payload={
+            "failures": 3, "error": "boom"})
+    finally:
+        conn.close()
+
+    await _tick(runner)
+
+    assert len(adapter.wire) == 1
+    text = adapter.wire[0]
+    assert RLO not in text
+    assert not any(unicodedata.category(ch) == "Cf" for ch in text), (
+        f"a Cf format character survived into the gave_up ping: {text!r}"
+    )
+    assert len(text.splitlines()) == 1, (
+        f"the task_id's embedded newline split the one-line gave_up ping: {text!r}")
+    assert "evil" in text
+    assert "evil second line" in text, (
+        f"the task_id's embedded newline must merge onto the same line as the rest of the id: {text!r}")
+
+
+@pytest.mark.asyncio
+async def test_legacy_row_task_id_in_approval_requested_ping_renders_one_line(tmp_path, monkeypatch):
+    """``_fmt_approval_requested``'s passive line repeats ``n.task_id`` raw in the
+    `hermes kanban approve {task_id} {token}` / `deny {task_id} {token}` answer commands --
+    ``token`` already went through the same scrub (#F1990-adjacent), ``task_id`` did not."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "board.db"))
+    runner, adapter, _source, key = setup_route()
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="plain title", assignee="worker", session_id=key)
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET id = ? WHERE id = ?", (HOSTILE_TASK_ID, tid))
+        kbn.add_notify_sub(conn, task_id=HOSTILE_TASK_ID, platform="telegram", chat_id="42")
+        ak.post_request(conn, HOSTILE_TASK_ID, command="echo hi", description="do a thing",
+                         pattern_key="k", profile=None)
+    finally:
+        conn.close()
+
+    await _tick(runner)
+
+    assert len(adapter.wire) == 1
+    text = adapter.wire[0]
+    assert RLO not in text
+    assert not any(unicodedata.category(ch) == "Cf" for ch in text), (
+        f"a Cf format character survived into the approval_requested ping: {text!r}")
+    lines = text.splitlines()
+    assert not any(ln.startswith("second line") for ln in lines), (
+        f"the task_id's embedded newline let 'second line' render as its own line: {lines}")
+    approve_lines = [ln for ln in lines if "hermes kanban approve" in ln]
+    assert approve_lines, f"expected an approve/deny command line: {lines}"
+    assert "t_hostile evil second line" in approve_lines[0], (
+        f"the approve command does not carry the scrubbed task id: {approve_lines[0]!r}")
 
 
 # --- Test 5: the wake copy of 1-3 is unchanged (still fenced, still verbatim) ------------------

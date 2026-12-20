@@ -141,7 +141,8 @@ def test_notifier_formats_the_approval_ping(kanban_home):
     assert "approval_requested" in kwn.TERMINAL_KINDS and "approval_requested" in kwn._WAKE_KINDS
     ev = SimpleNamespace(kind="approval_requested", payload={
         "token": "ab12", "aim": "serve the new template", "command": "sudo systemctl restart x"})
-    n = SimpleNamespace(head="[kanban] t_abc", task_id="t_abc", title="x", board_tag="", task=None)
+    n = SimpleNamespace(head="[kanban] t_abc", task_id="t_abc", task_id_safe="t_abc",
+                         title="x", board_tag="", task=None)
     msg, handoff, detail = kwn._EVENT_FORMATTERS["approval_requested"](ev, n)
     assert "ab12" in msg and "t_abc" in msg
     assert handoff and "ab12" in handoff

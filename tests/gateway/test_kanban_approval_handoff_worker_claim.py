@@ -35,7 +35,8 @@ def _ev(aim, command="sudo systemctl restart etc-dashboard-dev", token="ab12"):
 
 
 def _n(task_id="t_abc"):
-    return SimpleNamespace(head=f"[kanban] {task_id}", task_id=task_id, title="x", board_tag="", task=None)
+    return SimpleNamespace(head=f"[kanban] {task_id}", task_id=task_id, task_id_safe=task_id,
+                            title="x", board_tag="", task=None)
 
 
 def _format(aim, command="sudo systemctl restart etc-dashboard-dev"):
