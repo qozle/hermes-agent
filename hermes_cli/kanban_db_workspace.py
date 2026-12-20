@@ -548,7 +548,10 @@ def _cleanup_worktree_workspace(
         if branch.startswith("wt/"):
             _git(repo_root, "branch", "-D", branch, timeout=30)
     except Exception:
-        pass  # best-effort — never block completion
+        # best-effort — never block completion, but leave a trace
+        _kb._log.warning(
+            "Worktree cleanup failed for task %s at %s", task_id, path, exc_info=True
+        )
 
 
 def _try_cleanup_parent_workspaces(conn: sqlite3.Connection, task_id: str) -> None:
