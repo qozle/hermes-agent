@@ -757,20 +757,30 @@ def test_check1_and_check2_real_mf_hermes_setup_config_end_to_end(tmp_path, scra
 def _write_leaking_interpreter(tmp_path: Path) -> str:
     """A ``python_exe`` that, unwrapped, can import ``fakepkg.newmod`` from
     an ``another_tree`` directory that has NOTHING to do with any worktree
-    this gate ever checks out -- a self-contained stand-in for a real
-    ``pip install -e .`` editable install, built the same shape setuptools
-    actually uses (a meta-path finder class whose OWN defining module is
-    named ``__editable___<pkg>_<version>_finder``, installed via a
-    ``sitecustomize.py`` found through ``PYTHONPATH``) so it exercises the
-    exact signature ``_isolated_python_exe`` strips, not an invented one."""
+    this gate ever checks out -- a REAL (if minimal) venv with a genuine
+    setuptools PEP-660 editable install placed in its OWN site-packages (a
+    ``.pth`` file plus a finder module named the fixed
+    ``__editable___<pkg>_<version>_finder``, exactly as ``pip install -e .``
+    writes it), so the leak is triggered by real ``.pth`` scanning at
+    interpreter startup -- not a hand-rolled stand-in that could miss how
+    ``_isolated_python_exe``'s own mechanism (also PYTHONPATH + a
+    sitecustomize) actually interacts with it."""
     another_tree = tmp_path / "another_tree" / "fakepkg"
     another_tree.mkdir(parents=True)
     (another_tree / "__init__.py").write_text("")
     (another_tree / "newmod.py").write_text("VALUE = 'leaked from another tree'\n")
 
-    fixture_dir = tmp_path / "fixture_site"
-    fixture_dir.mkdir()
-    (fixture_dir / "__editable___fakepkg_0_0_0_finder.py").write_text(
+    venv_dir = tmp_path / "leaking_venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv_dir)],
+                   check=True, capture_output=True, text=True, timeout=60)
+    site_packages = next((venv_dir / "lib").glob("python*/site-packages"))
+    # --system-site-packages resolves against the interpreter venv's OWN
+    # base (often the bare system python, with no pytest) when `sys.executable`
+    # is itself already a venv -- add THIS interpreter's real site-packages
+    # directly instead, so the fake venv can still run pytest.
+    real_site_packages = next(p for p in sys.path if p.endswith("site-packages"))
+    (site_packages / "_real_site_packages.pth").write_text(real_site_packages + "\n")
+    (site_packages / "__editable___fakepkg_0_0_0_finder.py").write_text(
         "import sys\n"
         "from importlib.util import spec_from_file_location\n"
         "from pathlib import Path\n\n"
@@ -790,19 +800,10 @@ def _write_leaking_interpreter(tmp_path: Path) -> str:
         "    if not any(f is _FakeEditableFinder for f in sys.meta_path):\n"
         "        sys.meta_path.append(_FakeEditableFinder)\n"
     )
-    (fixture_dir / "sitecustomize.py").write_text(
-        "import __editable___fakepkg_0_0_0_finder\n"
-        "__editable___fakepkg_0_0_0_finder.install()\n"
+    (site_packages / "__editable__.fakepkg-0.0.0.pth").write_text(
+        "import __editable___fakepkg_0_0_0_finder; __editable___fakepkg_0_0_0_finder.install()\n"
     )
-
-    wrapper = tmp_path / "leaking_python.sh"
-    wrapper.write_text(
-        "#!/bin/sh\n"
-        f'export PYTHONPATH="{fixture_dir}${{PYTHONPATH:+:$PYTHONPATH}}"\n'
-        f'exec "{sys.executable}" "$@"\n'
-    )
-    wrapper.chmod(0o755)
-    return str(wrapper)
+    return str(venv_dir / "bin" / "python")
 
 
 def test_leaking_interpreter_fixture_actually_leaks_without_isolation(tmp_path):
@@ -817,6 +818,37 @@ def test_leaking_interpreter_fixture_actually_leaks_without_isolation(tmp_path):
         cwd=worktree, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     assert "leaked from another tree" in result.stdout
+
+
+def test_isolated_python_exe_blocks_the_leak_through_a_deeper_respawned_subprocess(tmp_path):
+    """The real production shape (card t_2132b5f5 round 3 finding 2): a
+    covered repo's own test runner does not always run pytest directly with
+    the wrapped interpreter -- hermes-agent's own
+    scripts/run_tests_parallel.py re-derives `sys.executable` and spawns one
+    `python -m pytest <file>` subprocess per file several process-hops below
+    the interpreter the gate was actually given. A fix that only strips the
+    leak in the ONE process it directly wraps (e.g. a one-shot -c prelude)
+    would miss that; the isolation must survive into any further subprocess
+    that re-execs with sys.executable and inherits the environment."""
+    leaking = _write_leaking_interpreter(tmp_path)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    isolated = gate._isolated_python_exe(leaking, scratch)
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    child_script = (
+        "import subprocess, sys, os\n"
+        "r = subprocess.run([sys.executable, '-c', "
+        "'import fakepkg.newmod as m; print(m.VALUE)'], "
+        "env=os.environ.copy(), capture_output=True, text=True)\n"
+        "print('CHILD_RC', r.returncode)\n"
+        "print('CHILD_STDOUT', r.stdout)\n"
+        "print('CHILD_STDERR', r.stderr)\n"
+    )
+    result = subprocess.run([isolated, "-c", child_script], cwd=worktree,
+                            capture_output=True, text=True, timeout=30)
+    assert "CHILD_RC 1" in result.stdout, result.stdout + result.stderr
+    assert "ModuleNotFoundError: No module named 'fakepkg'" in result.stdout
 
 
 def test_check1_base_run_does_not_leak_a_module_from_elsewhere_on_the_interpreter(tmp_path, scratch):

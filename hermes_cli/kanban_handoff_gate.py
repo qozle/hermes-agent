@@ -295,42 +295,43 @@ def _tail_of(text: str, limit: int = 500) -> str:
     return flat[-limit:]
 
 
-_ISOLATE_DISPATCH_CODE = """import runpy, sys
+_ISOLATE_SITECUSTOMIZE = '''"""Card t_2132b5f5 round 3 finding 2: strip any setuptools PEP-660
+editable-install meta-path finder (a class whose defining module is the
+fixed `pip install -e .` name `__editable___<pkg>_<version>_finder`) at
+EVERY interpreter startup this PYTHONPATH entry reaches -- see
+_isolated_python_exe for why this has to be a real sitecustomize (found
+and auto-imported by every subsequent `python`/`python -m pytest`, not
+just the one process our own wrapper directly execs).
+"""
+import sys
 sys.meta_path[:] = [
     f for f in sys.meta_path
     if not str(getattr(f, "__module__", "")).startswith("__editable_")
 ]
-args = sys.argv[1:]
-if args and args[0] == "-m":
-    sys.argv = args[1:]
-    runpy.run_module(args[1], run_name="__main__", alter_sys=True)
-elif args and args[0] == "-c":
-    sys.argv = ["-c"] + args[2:]
-    exec(args[1], {"__name__": "__main__"})
-elif args:
-    sys.argv = args
-    runpy.run_path(args[0], run_name="__main__")
-"""
+'''
 
 _ISOLATE_WRAPPER = """#!/bin/sh
-# Card t_2132b5f5: strip any setuptools PEP-660 editable-install meta-path
-# finder (identified by its defining module's fixed `pip install -e .` name
-# __editable___<pkg>_<version>_finder) before dispatching to whatever the
-# caller actually asked for -- see _isolated_python_exe. Done via a -c
-# prelude (not PYTHONPATH/sitecustomize) so it runs regardless of what
-# site.py already did, survives a hermetic `env -i` re-exec downstream
-# (hermes-agent's own scripts/run_tests.sh), and is transparent to every
-# argv shape a repo's build_cmd uses (-m MODULE, -c CODE, or a plain
-# script path), each forwarded through unchanged.
-exec "{python_exe}" -c '{dispatch_code}' "$@"
+# Card t_2132b5f5: re-adds PYTHONPATH (and so the sitecustomize above) onto
+# a real interpreter invocation that a covered repo's own test runner may
+# have stripped via `env -i` (hermes-agent's scripts/run_tests.sh) -- see
+# _isolated_python_exe. Exported here, not passed as a separate env entry,
+# so it SURVIVES every further subprocess that runner spawns with
+# `sys.executable` directly (env dict inheritance, not this script being
+# re-invoked) -- the leak this fixes happens several process-hops deep.
+export PYTHONPATH="{isolate_dir}${{PYTHONPATH:+:$PYTHONPATH}}"
+exec "{python_exe}" "$@"
 """
 
 
 def _isolated_python_exe(python_exe: str, scratch: Path) -> str:
-    """Wrap ``python_exe`` so every test-file subprocess run with it imports
-    a covered repo's OWN top-level packages (``hermes_cli``, ``tools``, ...)
-    only from the worktree it is actually running in -- never from wherever
-    ``python_exe``'s own installation has them editable-installed.
+    """Wrap ``python_exe`` so every test-file subprocess run with it --
+    and every FURTHER subprocess IT spawns with ``sys.executable`` directly
+    (a covered repo's own test runner routinely re-execs itself that way,
+    e.g. hermes-agent's ``scripts/run_tests_parallel.py`` forking one
+    ``python -m pytest <file>`` per file) -- imports a covered repo's OWN
+    top-level packages (``hermes_cli``, ``tools``, ...) only from the
+    worktree it is actually running in, never from wherever ``python_exe``'s
+    own installation has them editable-installed.
 
     Card t_2132b5f5 round 3 finding 2: the gate's own interpreter (whatever
     ``run_gate`` is called with, normally the live installation's venv) is
@@ -347,11 +348,25 @@ def _isolated_python_exe(python_exe: str, scratch: Path) -> str:
     and simply pass, which check1 reads as "passed at base" (offending) on
     EVERY one of them: a false refusal of an otherwise-good PR, not a false
     pass. Measured reproduction and fix proof: this card's hand-off.
+
+    A PYTHONPATH env var alone does not survive every covered repo's own
+    test runner (hermes-agent's ``scripts/run_tests.sh`` re-execs under
+    ``env -i``, dropping anything not on its own allowlist) -- so this
+    wrapper re-adds it itself, inside the already-hermetic environment,
+    right before exec'ing the real interpreter. From there it travels
+    exactly like any other env var: every further subprocess that
+    interpreter (or anything it spawns) starts inherits it via normal
+    ``env=os.environ.copy()``-style propagation, which is what reaches the
+    actual per-file pytest subprocess a multi-hop runner forks several
+    levels down -- a one-shot ``-c`` prelude applied only to the directly
+    wrapped process does not reach that deep, confirmed against the real
+    chain before settling on this shape (see this card's hand-off).
     """
     isolate_dir = scratch / "isolate"
     isolate_dir.mkdir(parents=True, exist_ok=True)
+    (isolate_dir / "sitecustomize.py").write_text(_ISOLATE_SITECUSTOMIZE)
     wrapper = isolate_dir / "python_wrapper.sh"
-    wrapper.write_text(_ISOLATE_WRAPPER.format(python_exe=python_exe, dispatch_code=_ISOLATE_DISPATCH_CODE))
+    wrapper.write_text(_ISOLATE_WRAPPER.format(isolate_dir=isolate_dir, python_exe=python_exe))
     mode = wrapper.stat().st_mode
     wrapper.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return str(wrapper)
