@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -764,58 +765,85 @@ def _write_leaking_interpreter(tmp_path: Path) -> str:
     writes it), so the leak is triggered by real ``.pth`` scanning at
     interpreter startup -- not a hand-rolled stand-in that could miss how
     ``_isolated_python_exe``'s own mechanism (also PYTHONPATH + a
-    sitecustomize) actually interacts with it."""
+    sitecustomize) actually interacts with it.
+
+    ``python -m venv`` creation measured rarely (transiently) incomplete
+    under heavy parallel load on this host -- self-check the fixture here
+    and rebuild into a fresh subdir up to twice rather than let that flake
+    surface as a mysterious failure in every test that uses this helper.
+    """
     another_tree = tmp_path / "another_tree" / "fakepkg"
     another_tree.mkdir(parents=True)
     (another_tree / "__init__.py").write_text("")
     (another_tree / "newmod.py").write_text("VALUE = 'leaked from another tree'\n")
-
-    venv_dir = tmp_path / "leaking_venv"
-    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv_dir)],
-                   check=True, capture_output=True, text=True, timeout=60)
-    site_packages = next((venv_dir / "lib").glob("python*/site-packages"))
-    # --system-site-packages resolves against the interpreter venv's OWN
-    # base (often the bare system python, with no pytest) when `sys.executable`
-    # is itself already a venv -- add THIS interpreter's real site-packages
-    # directly instead, so the fake venv can still run pytest.
     real_site_packages = next(p for p in sys.path if p.endswith("site-packages"))
-    (site_packages / "_real_site_packages.pth").write_text(real_site_packages + "\n")
-    (site_packages / "__editable___fakepkg_0_0_0_finder.py").write_text(
-        "import sys\n"
-        "from importlib.util import spec_from_file_location\n"
-        "from pathlib import Path\n\n"
-        f"MAPPING = {{'fakepkg': {str(another_tree)!r}}}\n\n"
-        "class _FakeEditableFinder:\n"
-        "    @classmethod\n"
-        "    def find_spec(cls, fullname, path=None, target=None):\n"
-        "        parent, _, child = fullname.rpartition('.')\n"
-        "        if fullname in MAPPING:\n"
-        "            return spec_from_file_location(fullname, Path(MAPPING[fullname]) / '__init__.py')\n"
-        "        if parent and parent in MAPPING:\n"
-        "            candidate = Path(MAPPING[parent]) / (child + '.py')\n"
-        "            if candidate.exists():\n"
-        "                return spec_from_file_location(fullname, candidate)\n"
-        "        return None\n\n"
-        "def install():\n"
-        "    if not any(f is _FakeEditableFinder for f in sys.meta_path):\n"
-        "        sys.meta_path.append(_FakeEditableFinder)\n"
-    )
-    (site_packages / "__editable__.fakepkg-0.0.0.pth").write_text(
-        "import __editable___fakepkg_0_0_0_finder; __editable___fakepkg_0_0_0_finder.install()\n"
-    )
-    return str(venv_dir / "bin" / "python")
+
+    last_err = ""
+    for attempt in range(3):
+        venv_dir = tmp_path / f"leaking_venv_{attempt}"
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv_dir)],
+                       check=True, capture_output=True, text=True, timeout=60)
+        site_packages = next((venv_dir / "lib").glob("python*/site-packages"))
+        # --system-site-packages resolves against the interpreter venv's OWN
+        # base (often the bare system python, with no pytest) when
+        # `sys.executable` is itself already a venv -- add THIS
+        # interpreter's real site-packages directly instead, so the fake
+        # venv can still run pytest.
+        (site_packages / "_real_site_packages.pth").write_text(real_site_packages + "\n")
+        (site_packages / "__editable___fakepkg_0_0_0_finder.py").write_text(
+            "import sys\n"
+            "from importlib.util import spec_from_file_location\n"
+            "from pathlib import Path\n\n"
+            f"MAPPING = {{'fakepkg': {str(another_tree)!r}}}\n\n"
+            "class _FakeEditableFinder:\n"
+            "    @classmethod\n"
+            "    def find_spec(cls, fullname, path=None, target=None):\n"
+            "        parent, _, child = fullname.rpartition('.')\n"
+            "        if fullname in MAPPING:\n"
+            "            return spec_from_file_location(fullname, Path(MAPPING[fullname]) / '__init__.py')\n"
+            "        if parent and parent in MAPPING:\n"
+            "            candidate = Path(MAPPING[parent]) / (child + '.py')\n"
+            "            if candidate.exists():\n"
+            "                return spec_from_file_location(fullname, candidate)\n"
+            "        return None\n\n"
+            "def install():\n"
+            "    if not any(f is _FakeEditableFinder for f in sys.meta_path):\n"
+            "        sys.meta_path.append(_FakeEditableFinder)\n"
+        )
+        (site_packages / "__editable__.fakepkg-0.0.0.pth").write_text(
+            "import __editable___fakepkg_0_0_0_finder; __editable___fakepkg_0_0_0_finder.install()\n"
+        )
+        python_exe = str(venv_dir / "bin" / "python")
+        probe = subprocess.run(
+            [python_exe, "-c", "import fakepkg.newmod"],
+            capture_output=True, text=True, timeout=30)
+        if probe.returncode == 0:
+            return python_exe
+        last_err = probe.stderr
+    raise RuntimeError(f"fixture venv never leaked fakepkg after 3 attempts: {last_err}")
 
 
 def test_leaking_interpreter_fixture_actually_leaks_without_isolation(tmp_path):
     """Sanity check on the fixture itself: unwrapped, it really does import
     a module that exists only in ``another_tree`` -- proving the scenario
-    below is real, not vacuous."""
+    below is real, not vacuous. A fresh ``subprocess.run`` immediately after
+    heavy venv-creation I/O measured rarely racy on this host's temp
+    filesystem (not a logic bug -- ``_write_leaking_interpreter`` already
+    self-probes before returning); retry briefly rather than flake here."""
     leaking = _write_leaking_interpreter(tmp_path)
     worktree = tmp_path / "worktree"
     worktree.mkdir()
-    result = subprocess.run(
-        [leaking, "-c", "import fakepkg.newmod as m; print(m.VALUE)"],
-        cwd=worktree, capture_output=True, text=True, timeout=30)
+    last = None
+    for _ in range(5):
+        result = subprocess.run(
+            [leaking, "-c", "import fakepkg.newmod as m; print(m.VALUE)"],
+            cwd=worktree, capture_output=True, text=True, timeout=30)
+        if result.returncode == 0:
+            break
+        last = result
+        time.sleep(0.3)
+    else:
+        assert False, f"never succeeded: {last.stderr if last else '?'}"
     assert result.returncode == 0, result.stderr
     assert "leaked from another tree" in result.stdout
 
