@@ -157,7 +157,14 @@ def test_bulk_status_and_refused_assignee_leaves_todo_task_untouched(client, con
 
 def test_bulk_status_and_valid_assignee_with_reclaim_first_still_applies_both(client, conn):
     """Mirror of the above: a VALID payload is unaffected by the precheck — both the
-    status drag and the reassign-with-reclaim still happen."""
+    status drag and the reassign-with-reclaim still happen.
+
+    GATE: no-fail-at-base — a payload with nothing to refuse was never broken by
+    the bug (the bug only showed up when a refused op sat alongside a
+    destructive one); the precheck adds no new refusal here. This guards
+    against a future regression where the precheck itself blocks a valid
+    payload, and is expected to pass identically at base and head.
+    """
     task = _create(client)
     claimed = kb.claim_task(conn, task["id"])
     assert claimed is not None and claimed.status == "running"

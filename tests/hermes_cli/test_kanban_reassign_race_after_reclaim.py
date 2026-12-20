@@ -105,7 +105,14 @@ def test_race_after_committed_reclaim_raises_instead_of_bare_false(conn, monkeyp
 
 def test_still_running_no_reclaim_attempted_stays_bare_false(conn):
     """Mirror: the genuine "nothing was touched" case (reclaim_first=False, task
-    really is running+claimed) must keep returning bare False, not raise."""
+    really is running+claimed) must keep returning bare False, not raise.
+
+    GATE: no-fail-at-base — this path (reclaim_first=False) is untouched by the
+    fix, which only changes what happens when assign_task raises AFTER
+    reclaim_task has committed. This test guards against a future regression
+    that makes the untouched case raise too; it is expected to pass identically
+    at base and head.
+    """
     tid = _claimed_running_task(conn)
     before = _row(conn, tid)
     assert before["status"] == "running"
@@ -120,7 +127,14 @@ def test_still_running_no_reclaim_attempted_stays_bare_false(conn):
 
 def test_valid_reclaim_first_happy_path_still_reassigns(conn, monkeypatch):
     """No regression: the ordinary reclaim_first=True success path (no race) still
-    reclaims and reassigns, returning True."""
+    reclaims and reassigns, returning True.
+
+    GATE: no-fail-at-base — this is the non-race happy path, unaffected by the
+    fix (the fix only changes behaviour when assign_task raises a RuntimeError
+    after a committed reclaim). It guards against a future regression breaking
+    the ordinary success path and is expected to pass identically at base and
+    head.
+    """
     terminate_calls: list[tuple] = []
     monkeypatch.setattr(
         kb, "_terminate_reclaimed_worker",
