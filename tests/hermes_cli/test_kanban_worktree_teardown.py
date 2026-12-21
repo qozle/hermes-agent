@@ -196,6 +196,33 @@ def test_non_git_dir_preserved(tmp_path: Path) -> None:
     assert plain.is_dir()
 
 
+def test_cleanup_logs_a_warning_when_removal_raises(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An exception the explicit ``returncode != 0`` branch never sees (e.g. a
+    crash past the ``git worktree remove`` call) must still leave a trace: the
+    catch-all used to swallow it with a bare ``pass``, so a failed removal left
+    no warning, no log line, nothing a human or a later sweep could find."""
+    wt = _make_worktree(repo, "t_raises889900")
+    real_git = kbw._git
+
+    def raising_git(repo_root: Path, *args: str, timeout: int) -> subprocess.CompletedProcess:
+        if args[:2] == ("branch", "-D"):
+            raise RuntimeError("simulated post-removal crash")
+        return real_git(repo_root, *args, timeout=timeout)
+
+    monkeypatch.setattr(kbw, "_git", raising_git)
+    with caplog.at_level("WARNING", logger=kb._log.name):
+        kbw._cleanup_worktree_workspace("t_raises889900", str(wt))
+
+    # completion must never block on the cleanup failure
+    assert not wt.exists()
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert warnings, "a failed worktree cleanup must log a warning, not swallow it"
+    assert any("t_raises889900" in r.getMessage() for r in warnings)
+    assert any(str(wt) in r.getMessage() for r in warnings)
+
+
 def test_tree_dirtied_between_check_and_removal_preserved(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
