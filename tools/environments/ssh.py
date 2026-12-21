@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import logging
 import os
+import posixpath
 import shlex
 import shutil
 import subprocess
@@ -244,16 +245,33 @@ class SSHEnvironment(BaseEnvironment):
                                   f"File sync over SSH to {self.host}", what="the connection")
         logger.debug("SSH: bulk-uploaded %d file(s) via tar pipe", len(files))
 
+    def _sync_back_roots(self, rel_base: str) -> list[str]:
+        """The folders sync-back can use: each folder that holds a pushed file, minus any
+        already covered by a parent in the set. ``_apply_staged_file`` only maps files that were
+        pushed or sit beside one, so anything else under the remote ``.hermes`` (installed
+        tools, package caches: 5+ GB on a rack box) was downloaded on every cleanup for nothing."""
+        prefix = "/" + rel_base + "/"
+        dirs = sorted({posixpath.dirname(remote).lstrip("/")
+                       for _host, remote in iter_sync_files(f"{self._remote_home}/.hermes")
+                       if remote.startswith(prefix)})
+        roots: list[str] = []
+        for d in dirs:
+            if not any(d == r or d.startswith(r + "/") for r in roots):
+                roots.append(d)
+        return roots or [rel_base]
+
     def _ssh_bulk_download(self, dest: Path) -> None:
-        """Download remote .hermes/ as a tar archive."""
+        """Download the pushed folders of remote .hermes/ as a tar archive."""
         # Tar from / with the full path so archive entries keep absolute paths
         # (home/user/.hermes/skills/f.py), matching _pushed_hashes keys.
         rel_base = f"{self._remote_home}/.hermes".lstrip("/")
+        roots = " ".join(shlex.quote(r) for r in self._sync_back_roots(rel_base))
         # Live sockets inside .hermes (gateway.sock and friends) cannot be archived: tar prints
         # "socket ignored" and some builds exit 2, which failed every sync-back and left a
-        # multi-GB temp tar behind on each retry. Exclude them up front.
+        # multi-GB temp tar behind on each retry. Exclude them up front. --ignore-failed-read:
+        # a pushed folder the remote session removed is not an error.
         ssh_cmd = self._build_ssh_command() + [
-            f"tar cf - --exclude='*.sock' -C / {shlex.quote(rel_base)}"]
+            f"tar cf - --ignore-failed-read --exclude='*.sock' -C / {roots}"]
         with open(dest, "wb") as f:
             result = subprocess.run(ssh_cmd, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.PIPE, timeout=120, check=False)
         if result.returncode != 0:

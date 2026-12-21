@@ -111,6 +111,25 @@ class TestSSHBulkDownload:
         assert "ssh" in cmd_str
         assert "testuser@example.com" in cmd_str
 
+    def test_ssh_bulk_download_tars_only_the_folders_it_pushed_into(self, ssh_mock_env, tmp_path):
+        """The download covers only the folders holding files the sync pushed (skills, the
+        pushed cache folders), never the whole remote .hermes: a remote home with 5 GB of
+        installed tools was downloaded in full on every cleanup, then dropped over the cap."""
+        base = "/home/testuser/.hermes"
+        mapping = [("/h/skills/a/SKILL.md", f"{base}/skills/a/SKILL.md"),
+                   ("/h/skills/.bundled_manifest", f"{base}/skills/.bundled_manifest"),
+                   ("/h/cache/web/x.md", f"{base}/cache/web/x.md")]
+        dest = tmp_path / "backup.tar"
+        with patch("tools.environments.ssh.iter_sync_files", return_value=mapping), \
+             patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as mock_run:
+            ssh_mock_env._ssh_bulk_download(dest)
+        remote = mock_run.call_args[0][0][-1]
+        assert "home/testuser/.hermes/skills" in remote
+        assert "home/testuser/.hermes/cache/web" in remote
+        assert "skills/a" not in remote  # covered by its parent folder
+        assert not remote.rstrip().endswith("home/testuser/.hermes")
+        assert "--ignore-failed-read" in remote
+
     def test_ssh_bulk_download_tolerates_only_socket_ignored_exit_2(self, ssh_mock_env, tmp_path):
         """Live sockets are excluded up front, and an rc=2 whose stderr is solely
         'socket ignored' lines (a socket not named *.sock) does not fail the transfer."""
