@@ -51,7 +51,7 @@ overrides:
   undici@^6: 6.29.1
   undici@^7: 7.30.1
   postcss: 8.5.29
-  postcss-selector-parser: 7.1.6
+  postcss-selector-parser: 7.1.8
   # No manifest of ours requests follow-redirects; it is axios's (wait-on's dependency,
   # devDependencies only) nested dependency. GHSA-mrwp-f3q8-3g9p (high) affects 1.16.0 and up,
   # fixed at 1.16.2 — the version website/package.json already carries.
