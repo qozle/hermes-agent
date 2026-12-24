@@ -71,7 +71,7 @@ def test_the_chat_shows_the_copy_and_a_resend_carries_what_the_refused_send_had(
     stub.chat('the resend')
     assert shown[1:] == ['ok']
     refused, resend = _submits(conn)
-    assert resend.get('model_override') == refused.get('model_override') != None  # noqa: E711
+    assert refused.get('model_override') and resend.get('model_override') == refused['model_override']
 
 
 @pytest.mark.asyncio

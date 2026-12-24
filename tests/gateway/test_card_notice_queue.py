@@ -19,7 +19,6 @@ from hermes_cli import kanban_db_notify as kbn
 from hermes_state import SessionDB
 from hermes_state_runtime import RuntimeStoreError, get_session_admission, list_session_admissions
 from tests.gateway.test_local_producer_admission import _Gateway
-from tests.gateway.test_retry_authority_refusal import _exchange, served  # noqa: F401  (fixture)
 from tests.gateway.test_wake_during_restart_drain_authority import Hold, authority_route, start_human_turn
 from tests.waiting import async_wait_until
 
@@ -76,27 +75,6 @@ def test_only_inputs_that_are_not_wakes_count_against_a_person(rt_db):
         _admit(rt, db, epoch, 'uid:app', f'typed{n}')
     _admit(rt, db, epoch, 'automation:' + ROUTE, '["completion","proc",1.0]')  # not a wake: it counts
     assert _refused(_admit, rt, db, epoch, 'uid:app', 'one-more') == 'queue_full'
-
-
-@pytest.mark.asyncio
-async def test_retry_counts_the_queue_the_same_way(served):  # noqa: F811
-    from gateway.session_authorities import active_authority
-    from hermes_state_runtime import ADMISSION_QUEUE_MAX, admit_session_input
-    runner, root = served
-    source, sid, _sent = await _exchange(runner, root)
-    authority = active_authority(runner)
-    owner = authority.logical_owner(sid)
-
-    def admit(principal, request_id):
-        admit_session_input(authority.db, epoch=authority.epoch, principal_id=principal, session_id=owner,
-                            request_id=request_id, payload={'text': request_id})
-
-    for n in range(ADMISSION_QUEUE_MAX):
-        admit('automation:' + ROUTE, json.dumps(['kanban-wake', ROUTE, f'{n}']))
-    assert runner._retry_authority_refusal(source) is None
-    for n in range(ADMISSION_QUEUE_MAX):
-        admit('uid:app', f'typed{n}')
-    assert 'waiting' in runner._retry_authority_refusal(source)
 
 
 class _Chat:
@@ -165,6 +143,24 @@ async def chat(tmp_path, monkeypatch):
     chat = await _Chat().start(tmp_path, monkeypatch)
     yield chat
     chat.hold.finish.set()
+
+
+@pytest.mark.asyncio
+async def test_retry_counts_the_queue_the_same_way(chat):
+    from hermes_state_runtime import ADMISSION_QUEUE_MAX, admit_session_input
+
+    def admit(principal, request_id):
+        admit_session_input(chat.authority.db, epoch=chat.authority.epoch, principal_id=principal,
+                            session_id=chat.owner, request_id=request_id, payload={'text': request_id})
+
+    for n in range(ADMISSION_QUEUE_MAX):
+        admit('automation:' + chat.key, json.dumps(['kanban-wake', chat.key, f'{n}']))
+    assert chat.runner._retry_authority_refusal(chat.source) is None
+    for n in range(ADMISSION_QUEUE_MAX):
+        admit('uid:app', f'typed{n}')
+    assert 'waiting' in chat.runner._retry_authority_refusal(chat.source)
+    # These rows stand for a backlog only; nothing may try to run them after the test.
+    chat.authority._schedule = lambda ref: None
 
 
 @pytest.mark.asyncio
