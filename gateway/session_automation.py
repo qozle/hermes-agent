@@ -254,12 +254,86 @@ def _fold_queued(admission_id, session_id, replaced, skip=()):
         if row is None or any(other[0] not in skip for other in later):
             raise RuntimeStoreError('stale_generation')
         replace(conn)
-        payload = json.loads(row[1])
-        payload['text'] = _FOLDED_TEXT
-        _descriptor(payload).pop('identities', None)
-        conn.execute('UPDATE session_admissions SET payload_json=? WHERE admission_id=?',
-                     (json.dumps(payload, separators=(',', ':'), ensure_ascii=False), admission_id))
+        _strip_replaced(conn, admission_id, row[1], _FOLDED_TEXT, 'identities')
     return guard
+
+
+def _strip_replaced(conn, admission_id, payload_json, placeholder, carried):
+    """The replaced row drops what its replacement carries (its text and the ``carried`` descriptor
+    key)."""
+    payload = json.loads(payload_json)
+    payload['text'] = placeholder
+    _descriptor(payload).pop(carried, None)
+    conn.execute('UPDATE session_admissions SET payload_json=? WHERE admission_id=?',
+                 (json.dumps(payload, separators=(',', ':'), ensure_ascii=False), admission_id))
+
+
+_JOINED_TEXT = '[joined into a later card notice]'
+
+
+def _join_queued(admission_id, session_id, replaced):
+    """``_replace_queued`` for a card notice join, from any place in the FIFO: the waiting notice is
+    cancelled in the joined one's own transaction."""
+    replace = _replace_queued(admission_id, session_id, replaced)
+
+    def guard(conn):
+        replace(conn)
+        row = conn.execute('SELECT payload_json FROM session_admissions WHERE admission_id=?',
+                           (admission_id,)).fetchone()
+        _strip_replaced(conn, admission_id, row[0], _JOINED_TEXT, 'card_notice')
+    return guard
+
+
+async def _admit_wake(authority, adapter, event, identity):
+    """Admit a route wake. A card notice joins the one of its category still waiting on the route,
+    so a busy chat holds one notice with the newest of each card instead of one turn per event. The
+    waiting row is cancelled in the joined notice's own transaction; when it was claimed first, this
+    notice waits by itself."""
+    if 'card_notice' not in event.metadata:
+        await authority.admit_automation(adapter, event, identity)
+        return
+    import asyncio
+    # One at a time: two notices that both found nothing waiting would both queue.
+    async with _runner_lock(authority.runner, '_card_notice_lock'):
+        waiting = await asyncio.to_thread(_waiting_card_notice, authority, event)
+        if waiting is not None:
+            alone = event.text, dict(event.metadata)
+            _join_card_notice(event, waiting)
+            try:
+                await authority.admit_automation(adapter, event, identity, replaces=waiting['admission_id'])
+                return
+            except RuntimeStoreError as exc:
+                if exc.reason != 'stale_generation':
+                    raise
+                event.text, event.metadata = alone
+        await authority.admit_automation(adapter, event, identity)
+
+
+def _waiting_card_notice(authority, event):
+    """The route's own queued card notice of this one's category, or None."""
+    from gateway.session_detached import route_entry
+    entry = route_entry(authority, event.metadata['gateway_session_key'])
+    if entry is None:
+        return None
+    category = event.metadata.get('notification_category', 'result')
+    for row in reversed(list_session_admissions(authority.db, session_id=_route_owner(authority, entry))):
+        descriptor = _descriptor(row['payload'])
+        if (row['status'] == 'queued' and row['principal_id'] == 'automation:' + entry.session_key
+                and descriptor.get('card_notice')
+                and descriptor.get('notification_category', 'result') == category):
+            return row
+    return None
+
+
+def _join_card_notice(event, waiting):
+    """Put the waiting notice's cards in front of this one's; a card named again keeps only its newer
+    text, in its newer place. The shared closing paragraph appears once."""
+    notice = event.metadata['card_notice']
+    newer = {card for card, _text in notice['cards']}
+    cards = [pair for pair in _descriptor(waiting['payload'])['card_notice']['cards']
+             if pair[0] not in newer] + notice['cards']
+    event.metadata['card_notice'] = {'cards': cards, 'closing': notice['closing']}
+    event.text = '\n\n'.join([text for _card, text in cards] + [notice['closing']])
 
 
 async def withdraw_process_ticks(runner, event):
@@ -292,10 +366,14 @@ async def withdraw_process_ticks(runner, event):
 def _heartbeat_lock(runner):
     # A tick's check-and-admit and a completion's admit-and-withdraw: interleaved, a tick checked
     # before the completion landed is admitted after its withdrawal and runs as a stale turn.
+    return _runner_lock(runner, '_heartbeat_lock')
+
+
+def _runner_lock(runner, name):
     import asyncio
-    lock = runner.__dict__.get('_heartbeat_lock')
+    lock = runner.__dict__.get(name)
     if lock is None:
-        lock = runner.__dict__['_heartbeat_lock'] = asyncio.Lock()
+        lock = runner.__dict__[name] = asyncio.Lock()
     return lock
 
 
@@ -416,6 +494,21 @@ def automation_card_wake_metadata(metadata):
 _DISPLAY_TEXT_LIMIT = 2000
 
 
+def automation_card_notice_metadata(metadata):
+    """``{'card_notice': ...}`` for the kanban notifier's card notice, else ``{}``: ``cards`` is
+    ``[card, text]`` pairs in arrival order and ``closing`` the paragraph they share. It rides the
+    stored admission so a later notice can join this one (``_admit_wake``)."""
+    notice = metadata.get('card_notice')
+    if notice is None:
+        return {}
+    if (not isinstance(notice, dict) or set(notice) != {'cards', 'closing'} or not isinstance(notice['closing'], str)
+            or not isinstance(notice['cards'], list) or not notice['cards']
+            or not all(isinstance(pair, list) and len(pair) == 2 and all(isinstance(part, str) for part in pair)
+                       for pair in notice['cards'])):
+        raise RuntimeStoreError('invalid_params')
+    return {'card_notice': deepcopy(notice)}
+
+
 def automation_display_metadata(metadata):
     """Validate a producer's card (an async result, or a liveness tick's one-line receipt): both keys
     or neither, kind from the closed producer set."""
@@ -439,7 +532,7 @@ def automation_display_metadata(metadata):
 _AUTOMATION_METADATA = frozenset({'gateway_session_key', 'gateway_session_id', 'automation_identities',
     'turn_author', 'notification_origin', 'original_trigger_message_id', 'notification_category',
     'display_kind', 'display_text', 'gateway_proven_session_id', 'gateway_completion_ids', 'heartbeat_tick',
-    'card_wake'})
+    'card_wake', 'card_notice'})
 
 
 def admission_display(payload):
@@ -477,7 +570,8 @@ def snapshot_automation(authority, adapter, event, identity):
             or set(event.metadata) - _AUTOMATION_METADATA):
         raise RuntimeStoreError('invalid_params')
     notification = (automation_notification_metadata(event.metadata) | automation_display_metadata(event.metadata)
-                    | _tick_metadata(event.metadata) | automation_card_wake_metadata(event.metadata))
+                    | _tick_metadata(event.metadata) | automation_card_wake_metadata(event.metadata)
+                    | automation_card_notice_metadata(event.metadata))
     entry = _owner(runner, event, authority)
     from gateway.session_detached import detached_route_of
     if event.source.platform == Platform.LOCAL or detached_route_of(event.source):
@@ -565,6 +659,7 @@ def snapshot_local_automation(authority, adapter, event, identity, entry):
     descriptor.update(automation_display_metadata(event.metadata))
     descriptor.update(_tick_metadata(event.metadata))
     descriptor.update(automation_card_wake_metadata(event.metadata))
+    descriptor.update(automation_card_notice_metadata(event.metadata))
     if event.metadata.get('turn_author') is not None:
         from agent.turn_author import parse_turn_author
         descriptor['turn_author'] = parse_turn_author(event.metadata['turn_author'])
@@ -617,9 +712,10 @@ def restore_local_automation(authority, ref, row):
 
 async def admit_automation(authority, adapter, event, identity, replaces=None, fold=None):
     """``replaces``: a queued automation row of the same session this input supersedes (a liveness
-    tick carrying the output of the one still waiting). Its cancellation commits in this admission's
-    own transaction, so neither lands without the other. ``fold``: ``replaces`` is a completion this
-    batch absorbs (``_fold_queued``), given the tick admission ids it may sit behind."""
+    tick carrying the output of the one still waiting, or a card notice carrying its cards). Its
+    cancellation commits in this admission's own transaction, so neither lands without the other.
+    ``fold``: ``replaces`` is a completion this batch absorbs (``_fold_queued``), given the tick
+    admission ids it may sit behind."""
     authority._require_admission_open()
     payload, entry = snapshot_automation(authority, adapter, event, identity)
     from gateway.session_authority import LiveSession
@@ -640,12 +736,17 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
             if replaced:  # the guard ran in the committed write; an exact replay runs no guard
                 authority._settle_cancelled(ref, replaces)
             return admitted(row)
+    guard = None
+    if replaces is not None:
+        if fold is not None:
+            guard = _fold_queued(replaces, ref.session_id, replaced, fold)
+        else:
+            replace = _join_queued if 'card_notice' in event.metadata else _replace_queued
+            guard = replace(replaces, ref.session_id, replaced)
     return await tracked_write(authority, partial(
         admit_session_input, authority.db, epoch=authority.epoch, principal_id='automation:' + entry.session_key,
         session_id=ref.session_id, request_id=identity, payload=deepcopy(payload),
-        _authorize_write=authority._admission_gate(replaces and (
-            _replace_queued(replaces, ref.session_id, replaced) if fold is None
-            else _fold_queued(replaces, ref.session_id, replaced, fold)))),
+        _authorize_write=authority._admission_gate(guard)),
         then=admitted, ordered=True, after=partial(authority._schedule_admitted, ref))
 
 
@@ -860,7 +961,7 @@ async def admit_route_wake(runner, adapter, source, text, producer, metadata=Non
                              message_id=identity, metadata={'gateway_session_key': key,
                                                             'gateway_session_id': entry.session_id,
                                                             **(metadata or {})})
-        await authority.admit_automation(adapter, event, identity)
+        await _admit_wake(authority, adapter, event, identity)
         return True
     from gateway.session_envelope import restore_native
     envelope = committed_route_envelope(authority, entry)
@@ -873,5 +974,5 @@ async def admit_route_wake(runner, adapter, source, text, producer, metadata=Non
                          message_id=identity, metadata={'gateway_session_key': key,
                                                         'gateway_session_id': entry.session_id,
                                                         **(metadata or {})})
-    await authority.admit_automation(adapter, event, identity)
+    await _admit_wake(authority, adapter, event, identity)
     return True

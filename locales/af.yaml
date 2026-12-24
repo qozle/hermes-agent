@@ -3220,6 +3220,7 @@ cli:
     server_error: "{provider} het 'n interne fout gehad. Stuur netnou /retry, of gebruik /model om oor te skakel."
     timeout: "{provider} het nie betyds geantwoord nie. Stuur /retry, of gebruik /model om oor te skakel."
     unknown: "Die modelversoek het misluk. Voer /model uit om oor te skakel of `hermes doctor` om die opstelling na te gaan."
+    queue_full: "Jou boodskap is nie gestuur nie: {limit} boodskappe wag reeds. `/queue list` wys hulle en `/queue clear` verwyder hulle."
     the_provider: "die verskaffer"
     the_current_model: "die huidige model"
     with_details: "{lead}\nBesonderhede: {details}"

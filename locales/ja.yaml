@@ -3220,6 +3220,7 @@ cli:
     server_error: "{provider} で内部エラーが発生しました。しばらくしてから /retry を送るか、/model で切り替えてください。"
     timeout: "{provider} が時間内に応答しませんでした。/retry を送るか、/model で切り替えてください。"
     unknown: "モデルへのリクエストに失敗しました。/model で切り替えるか、`hermes doctor` で設定を確認してください。"
+    queue_full: "メッセージは送信されていません: すでに {limit} 件のメッセージが待機しています。`/queue list` で一覧を表示し、`/queue clear` で削除できます。"
     the_provider: "プロバイダー"
     the_current_model: "現在のモデル"
     with_details: "{lead}\n詳細: {details}"

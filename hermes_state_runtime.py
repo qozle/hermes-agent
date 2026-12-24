@@ -123,7 +123,9 @@ def begin_runtime_epoch(db, *, instance_id: str) -> int:
     return db._execute_write(write)
 
 
-# Main's busy-queue cap (GatewayRunner._BUSY_QUEUE_MAX_PENDING): queued inputs one session holds.
+# Main's busy-queue cap (GatewayRunner._BUSY_QUEUE_MAX_PENDING) for one session's queued inputs.
+# LOCAL COMMIT: waiting producer wakes (``deferred_wake``) never turn away other input. A wake is
+# refused at this many queued inputs of any kind; any other input only at this many that are not wakes.
 ADMISSION_QUEUE_MAX = 32
 
 
@@ -160,8 +162,10 @@ def admit_session_input(db, *, epoch: int, principal_id: str, session_id: str,
             if _replay_guard is not None:
                 _replay_guard(conn)
             return _row(old)
-        queued = conn.execute('''SELECT COUNT(*) FROM session_admissions WHERE target_session_id=?
-            AND status='queued' ''', (session_id,)).fetchone()[0]
+        count = "SELECT COUNT(*) FROM session_admissions WHERE target_session_id=? AND status='queued'"
+        if not deferred_wake({'principal_id': principal_id, 'request_id': request_id}):
+            count += f' AND NOT {_DEFERRED_SQL}'
+        queued = conn.execute(count, (session_id,)).fetchone()[0]
         # Main's cap holds in both states: a FIFO paused behind an unknown turn runs every accepted
         # input after Discard, so it must not grow without bound while nobody resolves it.
         if queued >= ADMISSION_QUEUE_MAX:

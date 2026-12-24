@@ -629,7 +629,8 @@ class GatewaySessionCommandsMixin:
             return None
         rows = hermes_state_runtime.list_session_admissions(
             authority.db, session_id=authority.logical_owner(entry.session_id))
-        if sum(row["status"] == "queued" for row in rows) >= hermes_state_runtime.ADMISSION_QUEUE_MAX:
+        waiting = sum(row["status"] == "queued" and not hermes_state_runtime.deferred_wake(row) for row in rows)
+        if waiting >= hermes_state_runtime.ADMISSION_QUEUE_MAX:  # card notices never refuse a person
             from gateway.session_ingress import QUEUE_FULL_REPLY
             return QUEUE_FULL_REPLY
         return None

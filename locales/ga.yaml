@@ -3220,6 +3220,7 @@ cli:
     server_error: "Bhí earráid inmheánach ag {provider}. Seol /retry i gceann nóiméid, nó /model chun athrú."
     timeout: "Níor fhreagair {provider} in am. Seol /retry, nó /model chun athrú."
     unknown: "Theip ar iarratas na samhla. Rith /model chun athrú nó `hermes doctor` chun an socrú a sheiceáil."
+    queue_full: "Níor seoladh do theachtaireacht: tá {limit} teachtaireacht ag fanacht cheana. Taispeánann `/queue list` iad agus baineann `/queue clear` iad."
     the_provider: "an soláthraí"
     the_current_model: "an tsamhail reatha"
     with_details: "{lead}\nSonraí: {details}"

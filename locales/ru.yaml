@@ -3220,6 +3220,7 @@ cli:
     server_error: "У {provider} произошла внутренняя ошибка. Отправьте /retry чуть позже или переключитесь через /model."
     timeout: "{provider} не ответил вовремя. Отправьте /retry или переключитесь через /model."
     unknown: "Запрос к модели не удался. Выполните /model для переключения или `hermes doctor` для проверки настройки."
+    queue_full: "Ваше сообщение не отправлено: в очереди уже {limit} сообщения. `/queue list` покажет их, а `/queue clear` удалит."
     the_provider: "провайдер"
     the_current_model: "текущая модель"
     with_details: "{lead}\nПодробности: {details}"

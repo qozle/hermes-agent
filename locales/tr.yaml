@@ -3220,6 +3220,7 @@ cli:
     server_error: "{provider} dahili bir hata verdi. Kısa süre sonra /retry gönderin veya geçiş için /model kullanın."
     timeout: "{provider} zamanında yanıt vermedi. /retry gönderin veya geçiş için /model kullanın."
     unknown: "Model isteği başarısız oldu. Geçiş için /model çalıştırın veya kurulumu denetlemek için `hermes doctor` kullanın."
+    queue_full: "Mesajınız gönderilmedi: zaten {limit} mesaj bekliyor. `/queue list` onları gösterir, `/queue clear` kaldırır."
     the_provider: "sağlayıcı"
     the_current_model: "geçerli model"
     with_details: "{lead}\nAyrıntılar: {details}"
