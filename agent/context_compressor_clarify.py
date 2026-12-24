@@ -10,6 +10,12 @@ from __future__ import annotations
 import json
 import re
 
+from agent.compression_marker import ELISION_MARKER_MAX_LEN, elide
+
+CLARIFY_SUMMARY_PREFIX = "[clarify] user responded: "
+# Answer characters a summary keeps whole, JSON quoting and escapes not counted; above it, equal shares.
+_CLARIFY_ANSWER_CHARS = 2_000
+
 # Runtime notices that clarify producers persisted as user_response before per-response
 # status existed. Only status-less (legacy) entries are checked; explicit status wins.
 _CLARIFY_NON_RESPONSE_PREFIXES = (
@@ -73,14 +79,27 @@ def _filter_legacy_clarify_answers(values):
     return answers
 
 
-def _sum_clarify(name, args, content, content_len, line_count):
-    from agent.compression_marker import elide
-    from agent.context_compressor import _PRUNE_MIN_CHARS, _json_dict
+def is_clarify_summary(tool_name: str, content: str) -> bool:
+    """True for a ``clarify`` row already summarised. It can be longer than the prune floor, so a pass
+    has to leave it alone by name: its length no longer protects it."""
+    return tool_name == "clarify" and content.startswith(CLARIFY_SUMMARY_PREFIX)
 
-    response_prefix = "[clarify] user responded: "
-    # Strictly below _PRUNE_MIN_CHARS so the summary survives later prune passes via the
-    # min_prune_chars guard and skips the >=200-char dedup.
-    max_summary_chars = _PRUNE_MIN_CHARS - 1
+
+def kept_clarify_answers(call_id_to_tool: dict, msg: dict) -> str | None:
+    """What a pass about to clear or stub a tool row writes instead when the row answers a ``clarify``
+    call: its summary, or the row as it is when it already is one. None for any other tool."""
+    from agent.context_compressor import _summarize_tool_result
+
+    tool_name, tool_args = call_id_to_tool.get(msg.get("tool_call_id", ""), ("unknown", ""))
+    if tool_name != "clarify":
+        return None
+    content = msg["content"]
+    return content if is_clarify_summary(tool_name, content) else _summarize_tool_result(tool_name, tool_args, content)
+
+
+def _sum_clarify(name, args, content, content_len, line_count):
+    from agent.context_compressor import _json_dict
+
     payload = _json_dict(content)
     responses = payload.get("responses")
     if not isinstance(responses, list) and "user_response" in payload:
@@ -106,7 +125,11 @@ def _sum_clarify(name, args, content, content_len, line_count):
     answers = [answer for answer in answers if isinstance(answer, str) and answer]
     if not answers:
         return "[clarify] asked user a question"
+    if sum(map(len, answers)) > _CLARIFY_ANSWER_CHARS:
+        # The marker's room comes on top of the share, so a small share never cuts an answer to nothing.
+        share = _CLARIFY_ANSWER_CHARS // len(answers)
+        answers = [elide(answer, share + ELISION_MARKER_MAX_LEN) for answer in answers]
     # Escape lone UTF-16 surrogates so the message stays UTF-8/SQLite safe.
     serialized = json.dumps(answers[0] if len(answers) == 1 else answers,
                             ensure_ascii=False).encode("utf-8", errors="backslashreplace")
-    return elide(response_prefix + serialized.decode("utf-8"), max_summary_chars)
+    return CLARIFY_SUMMARY_PREFIX + serialized.decode("utf-8")
