@@ -86,14 +86,14 @@ def is_clarify_summary(tool_name: str, content: str) -> bool:
 
 
 def kept_clarify_answers(call_id_to_tool: dict, msg: dict) -> str | None:
-    """What a pass about to clear or stub a tool row writes instead when the row answers a ``clarify``
-    call: its summary, or the row as it is when it already is one. None for any other tool."""
+    """What a pass about to rewrite a tool row writes instead when the row answers a ``clarify``
+    call: its summary, or the row as it is when it already is one. None for any other row."""
     from agent.context_compressor import _summarize_tool_result
 
     tool_name, tool_args = call_id_to_tool.get(msg.get("tool_call_id", ""), ("unknown", ""))
-    if tool_name != "clarify":
+    content = msg.get("content")
+    if tool_name != "clarify" or not isinstance(content, str):
         return None
-    content = msg["content"]
     return content if is_clarify_summary(tool_name, content) else _summarize_tool_result(tool_name, tool_args, content)
 
 

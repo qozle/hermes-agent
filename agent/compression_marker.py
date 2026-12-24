@@ -45,7 +45,7 @@ _COMPRESSION_MARKER_ARTIFACT_RE = re.compile(
 
 # #121548 — every OTHER model-visible elision (turn text, summaries, skill bodies, diagnostics)
 # mints the args marker's first sentence only (so the dispatch-boundary artifact
-# matcher catches a copy from any renderer) and fits small caps like clarify's 199.
+# matcher catches a copy from any renderer) and fits small caps.
 _ELISION_MARKER_TEMPLATE = _COMPRESSION_MARKER_TEMPLATE.split(". ", 1)[0] + ".⟫"
 
 

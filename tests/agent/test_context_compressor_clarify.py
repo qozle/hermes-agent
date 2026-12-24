@@ -109,6 +109,15 @@ def test_grown_transcript_salvage_keeps_the_answers():
         _summary(_MEASURED), _summary(other), "[Old tool output cleared to save context space]", "ok", "ok"]
 
 
+@pytest.mark.parametrize("already_summarised", [False, True])
+def test_fallback_summary_lists_the_answers(compressor, already_summarised):
+    """The handoff written when the summariser call fails. Later rounds push the poll out of its "Last Dropped
+    Turns", so only the "Completed Actions" line can carry it."""
+    result = _summary(_MEASURED) if already_summarised else _poll(_FIRST, _SECOND, _PICKS, question="q" * 700)
+    handoff = compressor._build_static_fallback_summary(_history(("clarify", result), *[("terminal", "ok")] * 9))
+    assert _summary(_MEASURED) in handoff
+
+
 def test_another_tool_whose_output_starts_like_a_summary_is_still_cut(compressor):
     forged = _PREFIX + "v" * 3000
     messages = _history(("terminal", forged), ("terminal", "ok"), ("terminal", "ok"))
