@@ -118,6 +118,34 @@ def test_fallback_summary_lists_the_answers(compressor, already_summarised):
     assert _summary(_MEASURED) in handoff
 
 
+def _made_up_key(lines: int) -> str:
+    """A made-up private key block. BEGIN and END are built from pieces so secret scanners stay quiet."""
+    label, dashes = "PRIVATE " + "KEY", "-" * 5
+    body = [f"MadeUpKeyLine{n:03d}" + "Qz" * 24 for n in range(lines)]
+    return "\n".join([f"{dashes}BEGIN {label}{dashes}", *body, f"{dashes}END {label}{dashes}"])
+
+
+@pytest.mark.parametrize("answers", [
+    pytest.param([_made_up_key(40)], id="one-answer-over-the-limit"),
+    pytest.param([_made_up_key(20), "o" * 1500], id="shorter-key-cut-to-its-share"),
+])
+def test_a_private_key_in_an_answer_is_redacted_before_it_is_cut(compressor, answers):
+    """The redactor knows a key by its BEGIN and END lines, so a cut made first would leave the rest readable."""
+    assert sum(map(len, answers)) > 2000
+    raw = _history(("clarify", _poll(*answers)), ("terminal", "z" * 2000), *[("terminal", "ok")] * 8)
+    pruned = _prune(compressor, raw)
+    outputs = {
+        "pruned row": _rows(pruned)[0],
+        "salvaged row": _rows(salvage_grown_transcript(raw, raw, budget=10**9))[0],
+        "demoted row": _rows(demote_stale_tail_tools(raw, 0, "session-1")[0])[0],
+        "fallback summary of the raw row": compressor._build_static_fallback_summary(raw),
+        "fallback summary of the pruned row": compressor._build_static_fallback_summary(pruned),
+        "summariser input": compressor._serialize_for_summary(pruned),
+    }
+    assert [name for name, text in outputs.items() if "MadeUpKeyLine" in text] == []
+    assert [name for name, text in outputs.items() if "REDACTED PRIVATE KEY" not in text] == []
+
+
 def test_another_tool_whose_output_starts_like_a_summary_is_still_cut(compressor):
     """GATE: no-fail-at-base -- deliberate control: another tool's output is cut as before."""
     forged = _PREFIX + "v" * 3000

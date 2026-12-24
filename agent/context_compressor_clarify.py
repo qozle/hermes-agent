@@ -98,7 +98,7 @@ def kept_clarify_answers(call_id_to_tool: dict, msg: dict) -> str | None:
 
 
 def _sum_clarify(name, args, content, content_len, line_count):
-    from agent.context_compressor import _json_dict
+    from agent.context_compressor import _json_dict, _redact_compaction_text
 
     payload = _json_dict(content)
     responses = payload.get("responses")
@@ -128,7 +128,8 @@ def _sum_clarify(name, args, content, content_len, line_count):
     if sum(map(len, answers)) > _CLARIFY_ANSWER_CHARS:
         # The marker's room comes on top of the share, so a small share never cuts an answer to nothing.
         share = _CLARIFY_ANSWER_CHARS // len(answers)
-        answers = [elide(answer, share + ELISION_MARKER_MAX_LEN) for answer in answers]
+        # Redact before cutting: a private key is only recognised with both its BEGIN and END lines.
+        answers = [elide(_redact_compaction_text(answer), share + ELISION_MARKER_MAX_LEN) for answer in answers]
     # Escape lone UTF-16 surrogates so the message stays UTF-8/SQLite safe.
     serialized = json.dumps(answers[0] if len(answers) == 1 else answers,
                             ensure_ascii=False).encode("utf-8", errors="backslashreplace")
