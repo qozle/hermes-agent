@@ -3220,6 +3220,7 @@ cli:
     server_error: "حدث خطأ داخلي لدى {provider}. أرسل /retry بعد قليل، أو /model للتبديل."
     timeout: "لم يجب {provider} في الوقت المحدد. أرسل /retry، أو /model للتبديل."
     unknown: "فشل طلب النموذج. شغّل /model للتبديل أو `hermes doctor` لفحص الإعداد."
+    queue_full: "لم تُرسل رسالتك: هناك {limit} رسالة في الانتظار بالفعل. يعرضها `/queue list` ويزيلها `/queue clear`."
     the_provider: "المزوّد"
     the_current_model: "النموذج الحالي"
     with_details: "{lead}\nالتفاصيل: {details}"

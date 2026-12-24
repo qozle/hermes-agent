@@ -525,15 +525,19 @@ def test_a_queue_submit_the_owner_refused_still_says_nothing_was_queued():
         cli._expand_paste_references = lambda text: text
         real = client.rpc
 
+        refusals = iter(["runtime_draining", "queue_full"])
+
         async def rpc(method, **params):
             if method == "prompt.submit":
                 client.calls.append((method, params))
-                raise GatewayRPCError("queue_full")
+                raise GatewayRPCError(next(refusals))
             return await real(method, **params)
         client.rpc = rpc
         out = _queue_command(cli, cli._queue_enqueue, TEXT)
-        assert "Nothing was queued" in out and "queue_full" in out
-        assert [m for m, _ in client.calls].count("prompt.submit") == 1  # a verdict is never retried
+        assert "Nothing was queued" in out and "runtime_draining" in out
+        out = _queue_command(cli, cli._queue_enqueue, TEXT)
+        assert "was not sent" in out and "queue_full" not in out  # a full queue has its own copy
+        assert [m for m, _ in client.calls].count("prompt.submit") == 2  # a verdict is never retried
     finally:
         conn.close()
 

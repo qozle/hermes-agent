@@ -3220,6 +3220,7 @@ cli:
     server_error: "{provider} 发生内部错误。请稍后发送 /retry，或用 /model 切换。"
     timeout: "{provider} 未及时响应。请发送 /retry，或用 /model 切换。"
     unknown: "模型请求失败。运行 /model 切换，或运行 `hermes doctor` 检查配置。"
+    queue_full: "你的消息未发送：已有 {limit} 条消息在排队。`/queue list` 可查看，`/queue clear` 可清除。"
     the_provider: "提供方"
     the_current_model: "当前模型"
     with_details: "{lead}\n详情：{details}"

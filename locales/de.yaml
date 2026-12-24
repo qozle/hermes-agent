@@ -3220,6 +3220,7 @@ cli:
     server_error: "{provider} hatte einen internen Fehler. Senden Sie gleich /retry oder wechseln Sie mit /model."
     timeout: "{provider} hat nicht rechtzeitig geantwortet. Senden Sie /retry oder wechseln Sie mit /model."
     unknown: "Die Modellanfrage ist fehlgeschlagen. Führen Sie /model aus, um zu wechseln, oder `hermes doctor`, um die Einrichtung zu prüfen."
+    queue_full: "Ihre Nachricht wurde nicht gesendet: {limit} Nachrichten warten bereits. `/queue list` zeigt sie und `/queue clear` entfernt sie."
     the_provider: "der Anbieter"
     the_current_model: "das aktuelle Modell"
     with_details: "{lead}\nDetails: {details}"

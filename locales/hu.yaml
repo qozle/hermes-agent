@@ -3237,6 +3237,7 @@ cli:
     server_error: "A {provider} belső hibába futott. Küldj /retry parancsot egy kicsit később, vagy válts a /model paranccsal."
     timeout: "A {provider} nem válaszolt időben. Küldj /retry parancsot, vagy válts a /model paranccsal."
     unknown: "A modellkérés nem sikerült. Válts a /model paranccsal, vagy ellenőrizd a beállítást a `hermes doctor` paranccsal."
+    queue_full: "Az üzeneted nem ment el: már {limit} üzenet várakozik. A `/queue list` megmutatja, a `/queue clear` törli őket."
     the_provider: "a szolgáltató"
     the_current_model: "a jelenlegi modell"
     with_details: "{lead}\nRészletek: {details}"

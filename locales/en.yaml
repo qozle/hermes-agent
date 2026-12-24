@@ -3324,6 +3324,7 @@ cli:
     server_error: "{provider} had an internal error. Send /retry in a moment, or /model to switch."
     timeout: "{provider} did not answer in time. Send /retry, or /model to switch."
     unknown: "The model request failed. Run /model to switch or `hermes doctor` to check the setup."
+    queue_full: "Your message was not sent: {limit} messages are already waiting. `/queue list` shows them and `/queue clear` removes them."
     the_provider: "the provider"
     the_current_model: "the current model"
     with_details: "{lead}\nDetails: {details}"

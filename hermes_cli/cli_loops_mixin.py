@@ -388,7 +388,11 @@ class CLILoopsMixin:
                 _cprint(f"  {t('cli.queue.submit_unknown', error=exc)}")
                 return
             except GatewayClientError as exc:  # the owner refused, or it was never sent: nothing is held here
-                _cprint(f"  {t('cli.queue.gateway_refused', error=exc)}")
+                if str(exc) == "queue_full":
+                    from hermes_cli.cli_chat_error_copy import chat_error_response
+                    _cprint(f"  {chat_error_response(exc)}")
+                else:
+                    _cprint(f"  {t('cli.queue.gateway_refused', error=exc)}")
                 return
         else:
             self._pending_input.put(payload)

@@ -784,6 +784,8 @@ class GatewayAgent:
             except GatewayRPCError as exc:
                 # The owner answered and refused: not a lost connection. Only its own site code
                 # (session_busy: send again) is a verdict; any other refusal stays unclassified.
+                if str(exc) == "queue_full":  # nothing was admitted: the CLI keeps its state for the resend
+                    return self._unadmitted(history, user_message, str(exc))
                 busy = str(exc) == "session_busy"
                 if busy:
                     # Nothing was admitted: the resend carries the pick (the CLI keeps its restore).
@@ -1274,8 +1276,9 @@ class GatewayAgent:
         return {**_RESULT_DEFAULTS, "messages": list(history), "voice_stopped": True, "session_id": self.session_id}
 
     def _unadmitted(self, history, user_message, error):
-        """A turn the owner never saw (a pre-submit notice, or a submit that was never sent): the CLI
-        keeps its local state (no history row, the ``/model --once`` pick and notes) for the resend."""
+        """A turn the owner did not admit (a pre-submit notice, a submit that was never sent, or a full
+        queue): the CLI keeps its local state (no history row, the ``/model --once`` pick and notes)
+        for the resend."""
         self._give_back_turn_route()
         return {**self._failed(history, user_message, error, failure_reason="gateway_connection"),
                 "messages": history, "admitted": False}

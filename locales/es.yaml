@@ -3220,6 +3220,7 @@ cli:
     server_error: "{provider} tuvo un error interno. Envía /retry en un momento, o /model para cambiar."
     timeout: "{provider} no respondió a tiempo. Envía /retry, o /model para cambiar."
     unknown: "La solicitud al modelo falló. Ejecuta /model para cambiar o `hermes doctor` para revisar la configuración."
+    queue_full: "Tu mensaje no se envió: ya hay {limit} mensajes en espera. `/queue list` los muestra y `/queue clear` los elimina."
     the_provider: "el proveedor"
     the_current_model: "el modelo actual"
     with_details: "{lead}\nDetalles: {details}"

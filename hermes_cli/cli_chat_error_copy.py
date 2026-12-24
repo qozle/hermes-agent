@@ -63,7 +63,13 @@ def chat_error_response(
     (``agent/turn_failure_copy.stamp_failure``). When present it is used as-is instead of
     re-classifying a summarised string (which has no status code and almost always lands on
     'unknown'); for the loop's own site codes the ``error`` text is already the user-facing copy,
-    so it is returned verbatim rather than wrapped and demoted to a Details line."""
+    so it is returned verbatim rather than wrapped and demoted to a Details line.
+
+    ``queue_full`` is the gateway refusing the message, not a model failure: it says so."""
+    if str(error) == "queue_full":
+        from hermes_state_runtime import ADMISSION_QUEUE_MAX
+
+        return t("cli.error.queue_full", limit=ADMISSION_QUEUE_MAX)
     reason = str(failure_reason or "").strip()
     if reason:
         from agent.turn_failure_copy import SITE_FAILURE_CODES

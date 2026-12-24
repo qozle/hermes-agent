@@ -126,7 +126,7 @@ def _runner_draining(adapter: Any) -> bool:
 
 async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source: Any = None,
                        notification_category: str = "result", profile: Optional[str] = None,
-                       card_wake: bool = False) -> None:
+                       card_wake: bool = False, card_notice: Optional[dict] = None) -> None:
     """Deliver a wake turn to the session behind ``adapter``. ``session_id`` is the RAW session id
     (``X-Hermes-Session-Id`` / state.db key) — required for non-push adapters. ``source`` is the
     ``SessionSource`` for the synthetic event — required for push-capable adapters. ``profile``
@@ -135,6 +135,8 @@ async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source:
     ``card_wake`` is the kanban notifier's own trusted mark (never derived from ``text``): it rides
     the synthetic event's metadata so ``agent.turn_context.build_turn_context`` can tell its own
     wake apart from an ordinary chat message that happens to start with the same words.
+    ``card_notice`` is that notice in parts (``cards``: ``[card, text]`` pairs; ``closing``), so a
+    later one can join it while it waits in the session FIFO; ``text`` is the parts put together.
     Raises on failure so the caller can rewind/retry."""
     if adapter_supports_push(adapter):
         if source is None:
@@ -156,6 +158,8 @@ async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source:
             )
             if card_wake:
                 category["card_wake"] = True
+            if card_notice:
+                category["card_notice"] = card_notice
             try:
                 if await admit_route_wake(runner, adapter, source, text, "kanban-wake", category):
                     return  # committed to the session FIFO: never interrupts the admitted turn
