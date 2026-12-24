@@ -77,6 +77,26 @@ def test_only_inputs_that_are_not_wakes_count_against_a_person(rt_db):
     assert _refused(_admit, rt, db, epoch, 'uid:app', 'one-more') == 'queue_full'
 
 
+def _card(title, session_key, *, platform, chat_id, user_id):
+    with closing(kbc.connect()) as conn:
+        tid = kb.create_task(conn, title=title, assignee='worker', session_id=session_key)
+        kbn.add_notify_sub(conn, task_id=tid, platform=platform, chat_id=chat_id, user_id=user_id,
+                           chat_type='dm', delivery_mode='wake')
+    return tid
+
+
+async def _happens(runner, change, *args, **kwargs):
+    """Change a card on the board, then run one notifier tick."""
+    from gateway.config import Platform
+    from gateway.kanban_watchers_notifier import _KanbanNotification, _notifier_collect
+    with closing(kbc.connect()) as conn:
+        change(conn, *args, **kwargs)
+    deliveries = await asyncio.to_thread(_notifier_collect, runner, kb, notifier_profile=None,
+                                         gc_due=False, gc_retention_days=30)
+    for delivery in deliveries:
+        await _KanbanNotification(runner, delivery, platform_cls=Platform, sub_fail_counts={}).deliver()
+
+
 class _Chat:
     """A Discord DM whose human turn ``A`` is running, so every later input waits in the FIFO."""
 
@@ -97,22 +117,10 @@ class _Chat:
         return self
 
     def card(self, title):
-        with closing(kbc.connect()) as conn:
-            tid = kb.create_task(conn, title=title, assignee='worker', session_id=self.key)
-            kbn.add_notify_sub(conn, task_id=tid, platform='discord', chat_id='42', user_id='42',
-                               chat_type='dm', delivery_mode='wake')
-        return tid
+        return _card(title, self.key, platform='discord', chat_id='42', user_id='42')
 
     async def happens(self, change, *args, **kwargs):
-        """Change a card on the board, then run one notifier tick."""
-        from gateway.config import Platform
-        from gateway.kanban_watchers_notifier import _KanbanNotification, _notifier_collect
-        with closing(kbc.connect()) as conn:
-            change(conn, *args, **kwargs)
-        deliveries = await asyncio.to_thread(_notifier_collect, self.runner, kb, notifier_profile=None,
-                                             gc_due=False, gc_retention_days=30)
-        for delivery in deliveries:
-            await _KanbanNotification(self.runner, delivery, platform_cls=Platform, sub_fail_counts={}).deliver()
+        await _happens(self.runner, change, *args, **kwargs)
 
     async def wake(self, text, card=None, category='result'):
         from gateway.wake import deliver_wake
@@ -194,6 +202,29 @@ async def test_a_notice_joins_from_any_place_and_other_inputs_stay(chat):
 
 
 @pytest.mark.asyncio
+async def test_a_notice_waiting_for_another_chat_on_the_session_is_left_alone(chat):
+    from hermes_state_runtime import admit_session_input
+    notice = {'cards': [['b/t_x', '[kanban] Task t_x completed.']], 'closing': 'closing'}
+    admit_session_input(chat.authority.db, epoch=chat.authority.epoch, principal_id='automation:another-chat',
+                        session_id=chat.owner, request_id='["kanban-wake","another-chat","1"]',
+                        payload={'text': 'theirs', 'local_automation_v1': {'card_notice': notice}})
+    await chat.wake('[kanban] Task t_a completed.', card='b/t_a')
+    assert chat.waiting() == ['theirs', '[kanban] Task t_a completed.\n\nclosing']
+    chat.authority._schedule = lambda ref: None  # the made-up row is never run
+
+
+@pytest.mark.parametrize('notice', [
+    'text', {'cards': [], 'closing': 'c'}, {'cards': [['only-a-card']], 'closing': 'c'},
+    {'cards': [['card', 'text']]}, {'cards': [['card', 7]], 'closing': 'c'},
+])
+def test_a_malformed_card_notice_is_refused(notice):
+    from gateway.session_automation import automation_card_notice_metadata
+    with pytest.raises(RuntimeStoreError) as refused:
+        automation_card_notice_metadata({'card_notice': notice})
+    assert refused.value.reason == 'invalid_params'
+
+
+@pytest.mark.asyncio
 async def test_only_notices_of_one_category_join(chat):
     await chat.wake('[kanban] Task t_a completed.', card='b/t_a')
     await chat.wake('[kanban] Task t_b crashed.', card='b/t_b', category='diagnostic')
@@ -213,44 +244,48 @@ async def test_two_notices_arriving_together_still_leave_one_row(chat):
 
 @pytest.mark.asyncio
 async def test_a_notice_that_starts_as_another_arrives_loses_and_repeats_nothing(chat, monkeypatch):
-    await chat.wake('[kanban] Task t_a completed.', card='b/t_a')
-    admit = chat.authority.admit_automation
+    alpha, beta = chat.card('made-up card alpha'), chat.card('made-up card beta')
+    await chat.happens(kb.complete_task, alpha, summary='alpha is finished')
+    admit, raced = chat.authority.admit_automation, []
 
     async def claimed_first(adapter, event, identity, replaces=None, fold=None):
         if replaces is not None:  # the drain claims the waiting notice between the check and the write
+            raced.append(replaces)
             chat.hold.finish.set()
             await async_wait_until(lambda: get_session_admission(chat.authority.db, admission_id=replaces)
                                    ['status'] != 'queued', timeout=15, what='the waiting notice to start')
         return await admit(adapter, event, identity, replaces, fold)
     monkeypatch.setattr(chat.authority, 'admit_automation', claimed_first)
 
-    await chat.wake('[kanban] Task t_b completed.', card='b/t_b')
-    turns = await chat.finish()
-    assert [turn.text for turn in turns] == ['[kanban] Task t_a completed.\n\nclosing',
-                                             '[kanban] Task t_b completed.\n\nclosing']
+    await chat.happens(kb.complete_task, beta, summary='beta is finished')
+    assert len(raced) == 1
+    first, second = [turn.text for turn in await chat.finish()]
+    assert f'Task {alpha} ' in first and f'Task {beta} ' not in first
+    assert f'Task {beta} ' in second and f'Task {alpha} ' not in second
     assert [row['outcome'] for row in chat.rows()] == ['completed', 'completed']
 
 
 @pytest.mark.asyncio
 async def test_a_joined_notice_waiting_across_a_restart_runs_once(tmp_path, monkeypatch):
-    """The terminal chat: a local session, its owner restarted over the same state.db."""
+    """The terminal chat: a local session subscribed to two cards, its owner restarted over the same
+    state.db while the joined notice waits."""
     from gateway.session_authorities import owner_scope
     from gateway.session_local_recovery import recover_local_sessions
-    from gateway.wake import deliver_wake
+    monkeypatch.setenv('HERMES_KANBAN_DB', str(tmp_path / 'board.db'))
     gateway = _Gateway(tmp_path, monkeypatch)
     await gateway.start()
     try:
         sid = gateway.launch.session_id
         gateway.primary._schedule = lambda ref: None  # a turn is running: nothing drains
-        source = gateway.primary.sessions[sid].source
-        for card in ('t_a', 't_b'):
-            text = f'[kanban] Task {card} completed.'
-            await deliver_wake(gateway.runner._delivery_adapter_for(source), text=text + '\n\nclosing',
-                               source=source, card_wake=True,
-                               card_notice={'cards': [[card, text]], 'closing': 'closing'})
-        joined = '[kanban] Task t_a completed.\n\n[kanban] Task t_b completed.\n\nclosing'
-        assert [row['payload']['text'] for row in gateway.rows(gateway.primary, sid)
-                if row['status'] == 'queued'] == [joined]
+        live = gateway.primary.sessions[sid]
+        gateway.runner._kanban_dispatcher_lock_handle = object()
+        cards = [_card(f'made-up card {name}', live.route, platform='local', chat_id=sid,
+                       user_id=live.source.user_id) for name in ('alpha', 'beta')]
+        for card in cards:
+            await _happens(gateway.runner, kb.complete_task, card, summary='finished')
+        [joined] = [row['payload']['text'] for row in gateway.rows(gateway.primary, sid)
+                    if row['status'] == 'queued']
+        assert all(f'Task {card} ' in joined for card in cards) and joined.startswith('[kanban] Task ')
         assert gateway.turns == []
         await gateway.stop()
 
