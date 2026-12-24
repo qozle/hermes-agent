@@ -50,21 +50,17 @@ def _refused(admit, *args):
     return refused.value.reason
 
 
-def test_waiting_card_notices_never_refuse_a_person_and_the_message_runs_first(rt_db):
+def test_card_notices_never_refuse_a_person_whose_own_messages_still_fill_the_queue(rt_db):
     rt, db, epoch = rt_db
     for n in range(rt.ADMISSION_QUEUE_MAX):
         _notice_row(rt, db, epoch, n)
-    assert _refused(_notice_row, rt, db, epoch, 99) == 'queue_full'  # one more notice still is refused
+    assert _refused(_notice_row, rt, db, epoch, 98) == 'queue_full'  # one more notice still is refused
     _admit(rt, db, epoch, 'uid:app', 'typed')
-    assert rt.claim_session_input(db, epoch=epoch, session_id='s')['payload']['text'] == 'typed'
-
-
-def test_waiting_messages_from_a_person_still_fill_the_queue(rt_db):
-    rt, db, epoch = rt_db
-    for n in range(rt.ADMISSION_QUEUE_MAX):
+    for n in range(rt.ADMISSION_QUEUE_MAX - 1):
         _admit(rt, db, epoch, 'uid:app', f'typed{n}')
     assert _refused(_admit, rt, db, epoch, 'uid:app', 'one-more') == 'queue_full'
-    assert _refused(_notice_row, rt, db, epoch, 0) == 'queue_full'
+    assert _refused(_notice_row, rt, db, epoch, 99) == 'queue_full'
+    assert rt.claim_session_input(db, epoch=epoch, session_id='s')['payload']['text'] == 'typed'
 
 
 def test_only_inputs_that_are_not_wakes_count_against_a_person(rt_db):
