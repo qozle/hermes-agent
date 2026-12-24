@@ -119,6 +119,7 @@ def test_fallback_summary_lists_the_answers(compressor, already_summarised):
 
 
 def test_another_tool_whose_output_starts_like_a_summary_is_still_cut(compressor):
+    """GATE: no-fail-at-base -- deliberate control: another tool's output is cut as before."""
     forged = _PREFIX + "v" * 3000
     messages = _history(("terminal", forged), ("terminal", "ok"), ("terminal", "ok"))
     assert _rows(_prune(compressor, messages))[0].startswith("[terminal] ran")

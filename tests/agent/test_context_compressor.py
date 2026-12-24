@@ -97,6 +97,7 @@ class TestLegacyClarifyResults:
 
         if shape == "current":
             expected = answer  # Explicit status wins even for notice-like answer text.
+        # GATE: no-fail-at-base -- re-pin only: a short answer was never cut, so those cases pass either way.
         expected_summary = ("[clarify] asked user a question" if expected is None else
                             "[clarify] user responded: " + json.dumps(expected, ensure_ascii=False))
         entry = {"question": "Which environment? " + "q" * question_size,
