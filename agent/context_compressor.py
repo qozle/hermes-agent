@@ -35,7 +35,7 @@ from agent.context_compressor_window import CompactionWindowMixin
 from agent.context_compressor_prune import ProactivePruneMixin
 from agent.context_compressor_summary import SummaryDispatchMixin
 from agent.context_compressor_prompt_rules import EPISTEMIC_STANCE_RULE, UNVERIFIED_HYPOTHESES_SECTION, _display_text, _quote_safe_focus_topic, _today_for_prompt
-from agent.context_compressor_clarify import _sum_clarify
+from agent.context_compressor_clarify import CLARIFY_SUMMARY_PREFIX, _sum_clarify, is_clarify_summary, kept_clarify_answers
 from agent.context_compressor_retry import retryable_user_text, typed_prompt_content
 from agent.context_compressor_tail import (
     demote_stale_tail_tools, lean_tail_budget, is_demoted_stub, skill_view_names_by_call_id, tail_cut_pricer,
@@ -577,15 +577,15 @@ def salvage_grown_transcript(
         return None
 
     out = [dict(msg) if isinstance(msg, dict) else msg for msg in candidate]
-    tool_indices = [i for i, msg in enumerate(out) if isinstance(msg, dict) and msg.get("role") == "tool"]
-    keep_tools = set(tool_indices[-_SALVAGE_KEEP_RECENT_TOOLS:])
+    keep_tools = set([i for i, msg in enumerate(out) if isinstance(msg, dict) and msg.get("role") == "tool"][-_SALVAGE_KEEP_RECENT_TOOLS:])
+    calls = _tool_calls_by_id([msg for msg in out if isinstance(msg, dict)])
     for index, msg in enumerate(out):
         if not isinstance(msg, dict):
             continue
         if msg.get("role") == "tool" and index not in keep_tools:
             content = msg.get("content")
             if isinstance(content, str) and len(content) > _PRUNE_MIN_CHARS:
-                msg["content"] = _PRUNED_TOOL_PLACEHOLDER
+                msg["content"] = kept_clarify_answers(calls, msg) or _PRUNED_TOOL_PLACEHOLDER
         content = msg.get("content")
         if (
             isinstance(content, str)
@@ -843,8 +843,8 @@ def _is_summary_stub(content: str) -> bool:
     return (s := without_skill_safety_rule(content)).startswith("[") and " chars)" in s and len(s) < 400 or is_demoted_stub(s)
 
 
-# Shared floor; the clarify summary cap must stay strictly BELOW it so a preserved
-# user answer is never re-summarized away on a later prune pass.
+# Shared floor. A clarify summary may run past it (a user's answers stay whole), so length does not
+# protect it: each pass that rewrites a tool row has its own test that leaves one alone.
 _PRUNE_MIN_CHARS = 200
 
 # Ghost-skill defense: the ONE canonical prune marker; emit sites and presence
@@ -1921,8 +1921,8 @@ def _summarize_refused_tool_result(tool_name: str, args: dict, content: str) -> 
     """Summary for a call an approval or write guard refused (``BLOCKED: ...`` / ``status``
     ``blocked``/``pending_approval``), else None. The per-tool summarizers describe the call as done
     ("ran ...", "wrote to ..."), which would turn a user's denial into a record of the action and
-    drop the "do not retry" instruction. Strictly below _PRUNE_MIN_CHARS, like the clarify summary,
-    so later prune passes keep it."""
+    drop the "do not retry" instruction. Strictly below _PRUNE_MIN_CHARS, so later prune passes
+    keep it."""
     payload = _json_dict(content)
     status = payload.get("status")
     error = payload.get("error") if isinstance(payload.get("error"), str) else ""
@@ -3093,7 +3093,7 @@ class ContextCompressor(
             msg = result[i]
             content = msg.get("content") or ""
             # Non-string/multimodal-envelope shapes can't be hashed by text.
-            if msg.get("role") != "tool" or not isinstance(content, str) or len(content) < _PRUNE_MIN_CHARS:
+            if msg.get("role") != "tool" or not isinstance(content, str) or len(content) < _PRUNE_MIN_CHARS or content.startswith(CLARIFY_SUMMARY_PREFIX):
                 continue
             h = hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()  # full digest, no truncation: tool output is attacker-reachable and this key decides whether a result is dropped from context
             if h in content_hashes:
@@ -3119,13 +3119,13 @@ class ContextCompressor(
             if new_msg is not None:
                 result[idx] = new_msg
             return new_msg is not None
+        tool_name, tool_args = call_id_to_tool.get(msg.get("tool_call_id", ""), ("unknown", ""))
         if (
             not isinstance(content, str) or not content or content == _PRUNED_TOOL_PLACEHOLDER
             or content.startswith(("[Duplicate tool output", "[screenshot removed"))
-            or _is_summary_stub(content) or len(content) <= min_prune_chars
+            or _is_summary_stub(content) or len(content) <= min_prune_chars or is_clarify_summary(tool_name, content)
         ):
             return False
-        tool_name, tool_args = call_id_to_tool.get(msg.get("tool_call_id", ""), ("unknown", ""))
         if protected_skills and tool_name == "skill_view":
             _skill = _json_dict(tool_args).get("name", "")
             if isinstance(_skill, str) and _skill.lower() in protected_skills:
@@ -3421,7 +3421,7 @@ class ContextCompressor(
                     assistant_actions.append(text)
             elif role == "tool":
                 tool_name, tool_args = call_id_to_tool.get(str(msg.get("tool_call_id") or ""), ("unknown", ""))
-                tool_actions.append(_summarize_tool_result(tool_name, tool_args, text or ""))
+                tool_actions.append(kept_clarify_answers(call_id_to_tool, msg) or _summarize_tool_result(tool_name, tool_args, text or ""))
                 if re.search(r"\b(error|failed|exception|traceback|timeout|timed out|fatal)\b", text, re.IGNORECASE):
                     blockers.append(text[:500])
         return {

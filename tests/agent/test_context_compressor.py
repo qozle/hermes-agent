@@ -97,9 +97,9 @@ class TestLegacyClarifyResults:
 
         if shape == "current":
             expected = answer  # Explicit status wins even for notice-like answer text.
+        # GATE: no-fail-at-base -- re-pin only: a short answer was never cut, so those cases pass either way.
         expected_summary = ("[clarify] asked user a question" if expected is None else
-                            module.elide("[clarify] user responded: " + json.dumps(expected, ensure_ascii=False),
-                                         _PRUNE_MIN_CHARS - 1))
+                            "[clarify] user responded: " + json.dumps(expected, ensure_ascii=False))
         entry = {"question": "Which environment? " + "q" * question_size,
                  "choices_offered": ["staging", "production"], "user_response": answer}
         if shape == "current":
@@ -317,18 +317,16 @@ class TestSummarizeToolResultClarify:
             "question": "Describe the deployment constraints",
             "choices_offered": None,
             "status": "answered",
-            "user_response": "A" * 1_000,
+            "user_response": "A" * 5_000,
         }], "outcome": "submitted"})
 
         summary = _summarize_tool_result("clarify", "{}", content)
 
-        # Strictly below the prune floor so a later prune pass can never
-        # re-summarize the preserved answer away (idempotency below). The exact
-        # length varies with the digit width of the elision marker's counts.
-        assert len(summary) <= _PRUNE_MIN_CHARS - 1
+        # One answer keeps the whole 2,000-character allowance, then the marker.
+        assert 2_000 < len(summary) < 2_200
         assert summary.startswith('[clarify] user responded: "AAA')
         assert _COMPRESSION_MARKER_PREFIX in summary
-        assert summary.endswith("⟫")
+        assert summary.endswith('⟫"')
         assert (
             _summarize_tool_result("clarify", "{}", summary)
             == "[clarify] asked user a question"
@@ -380,7 +378,7 @@ class TestSummarizeToolResultClarify:
         summary = pruned_messages[1]["content"]
 
         assert pruned_count == 1
-        assert len(summary) <= _PRUNE_MIN_CHARS
+        assert summary.count("\\ud83d") == 1_000
         assert summary.encode("utf-8")
         assert "Привет 😀" in summary
         assert "\\ud83d" in summary
