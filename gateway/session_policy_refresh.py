@@ -1,7 +1,8 @@
 """A resumed local session re-reads its config-derived settings (CFG-2); its MCP servers change the same way (CFG-3).
 
-Main's ``hermes -c`` was a new process: toolsets, MCP servers, ``terminal.backend``, ``max_turns``, checkpoints
-and the reasoning default came from the config it started with, while the stored session kept its model/provider.
+Main's ``hermes -c`` was a new process: toolsets, MCP servers, ``terminal.backend``, ``max_turns``, checkpoints,
+compression and the reasoning default came from the config it started with, while the stored session kept its
+model/provider.
 The owner keeps that line on ``session.resume``: it re-derives exactly those fields from the session profile's
 current config and commits them as a new policy generation. ``reload.mcp`` commits the MCP part alone for the
 calling session. The creation flags (request_json), the model route and a committed ``/reasoning`` or workspace
@@ -41,7 +42,8 @@ def refreshed_policy(policy, live, terminal, *, picked=(), mcp_only=False):
         toolsets = _settings(policy, config, live, picked)
         terminal = _terminal(policy, terminal, picked)
         _extract_config_secrets(terminal, secrets, (None,))
-        replaced.add(None)
+        _extract_config_secrets(config.get('compression'), secrets, ('compression',))
+        replaced.update((None, 'compression'))
     toolsets = _mcp_servers(policy, config, live, toolsets, secrets, replaced)
     if (config == old and toolsets == policy.toolsets and terminal == json.loads(policy.terminal_json)
             and not secrets_moved(policy.config_secret_ref, secrets, replaced)):
@@ -71,6 +73,7 @@ def _settings(policy, config, live, picked):
         config['agent'] = agent
     if 'max_turns' not in request:
         _follow(config, live, 'max_turns')
+    _follow(config, live, 'compression')
     _follow(config, live, 'checkpoints')
     if request.get('checkpoints') is True:
         section = config.get('checkpoints')
