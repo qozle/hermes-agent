@@ -265,7 +265,7 @@ def test_find_no_test_marker():
 def test_extract_pr_reference_prose_and_url_forms():
     assert gate.extract_pr_reference("PR #45 (qozle/hermes-agent) landed", None) == ("qozle/hermes-agent", 45)
     assert gate.extract_pr_reference(
-        "see https://github.com/qozle/resume-site/pull/108", None) == ("qozle/resume-site", 108)
+        "see https://github.com/qozle/maxflanagan.com/pull/108", None) == ("qozle/maxflanagan.com", 108)
     assert gate.extract_pr_reference(
         "x", {"pr_url": "https://github.com/qozle/kanban-view/pull/90"}) == ("qozle/kanban-view", 90)
 
@@ -347,7 +347,7 @@ def test_render_results_block_shows_fail_for_a_red_report():
 # `no-test:` reason, a test-file path, a runner's output tail) must not be
 # able to plant a fake gate-results block that survives later rewrites.
 
-def _report_with_detail(no_test_reason: str) -> "gate.GateReport":
+def _report_with_detail(no_test_reason: str) -> gate.GateReport:
     """A green no-test-marker report whose check1.detail embeds *no_test_reason*
     verbatim, the same way ``run_gate`` builds one from the PR body."""
     c1 = gate.Check1Result(mode="no-test-marker", tested_files=[], passed_at_base=[],
@@ -667,8 +667,8 @@ def test_extract_pr_reference_prefers_url_over_a_bracketed_branch_name_same_numb
     branch name in brackets for the SAME PR number (not a second repo) must
     resolve to the URL's repo, not read as ambiguous."""
     summary = ("Pushed to PR #48 (feat/buy-steps-next-on-fill) -- see "
-               "https://github.com/qozle/resume-site/pull/48")
-    assert gate.extract_pr_reference(summary, None) == ("qozle/resume-site", 48)
+               "https://github.com/qozle/maxflanagan.com/pull/48")
+    assert gate.extract_pr_reference(summary, None) == ("qozle/maxflanagan.com", 48)
 
 
 PY_CFG_WITH_OTHER = RepoGateConfig(
@@ -982,7 +982,7 @@ def _write_leaking_interpreter(tmp_path: Path) -> str:
         python_exe = str(venv_dir / "bin" / "python")
         probe = subprocess.run(
             [python_exe, "-c", "import fakepkg.newmod"],
-            capture_output=True, text=True, timeout=30, env=_clean_env())
+            capture_output=True, text=True, timeout=30, env=_clean_env(), check=False)
         if probe.returncode == 0:
             return python_exe
         last_err = probe.stderr
@@ -1003,7 +1003,7 @@ def test_leaking_interpreter_fixture_actually_leaks_without_isolation(tmp_path):
     for _ in range(5):
         result = subprocess.run(
             [leaking, "-c", "import fakepkg.newmod as m; print(m.VALUE)"],
-            cwd=worktree, capture_output=True, text=True, timeout=30, env=_clean_env())
+            cwd=worktree, capture_output=True, text=True, timeout=30, env=_clean_env(), check=False)
         if result.returncode == 0:
             break
         last = result
@@ -1040,7 +1040,7 @@ def test_isolated_python_exe_blocks_the_leak_through_a_deeper_respawned_subproce
         "print('CHILD_STDERR', r.stderr)\n"
     )
     result = subprocess.run([isolated, "-c", child_script], cwd=worktree,
-                            capture_output=True, text=True, timeout=30)
+                            capture_output=True, text=True, timeout=30, check=False)
     assert "CHILD_RC 1" in result.stdout, result.stdout + result.stderr
     assert "ModuleNotFoundError: No module named 'fakepkg'" in result.stdout
 
