@@ -26,7 +26,7 @@ catch in like the first session." Two checks, both run here, no model calls:
 
 Repo coverage: only the repos listed in
 ``hermes_cli.kanban_handoff_gate_repos.GATE_REPOS`` are enforced
-(``qozle/hermes-agent``, ``qozle/kanban-view`` backend, ``qozle/resume-site``).
+(``qozle/hermes-agent``, ``qozle/kanban-view`` backend, ``qozle/maxflanagan.com``).
 Every other repo's hand-offs pass through unenforced (``GateReport.covered
 is False``) -- add a ``RepoGateConfig`` entry to bring one under the gate;
 no code change is needed in this module. Likewise, a hand-off whose summary
@@ -567,7 +567,7 @@ def _check2(cfg: RepoGateConfig, clone_dir: Path, scratch: Path, python_exe: str
     (when a repo defines one) discovers the repo's whole canonical test set
     from the HEAD worktree, unioned with the PR's own touched files, so a PR
     that touches no test files at all (a dependency bump, card t_fd92767d's
-    resume-site #110) still gets real coverage instead of a vacuous
+    maxflanagan.com #110) still gets real coverage instead of a vacuous
     "0 passed, 0 failed". A repo with no ``standard_test_files`` keeps the
     old shape (the PR's own touched files are its own standard -- see each
     such repo's own notes for why)."""
@@ -683,8 +683,8 @@ def run_gate(repo: str, number: int, *, python_exe: Optional[str] = None,
     cfg = GATE_REPOS.get(repo)
     if cfg is None:
         # The literal name the hand-off named may be stale (a rename/org
-        # transfer -- card t_fd92767d finding 3: 48/54 resume-site hand-offs
-        # named the pre-transfer ETCLCC/resume-site). Resolve once and
+        # transfer -- card t_fd92767d finding 3: 48/54 maxflanagan.com hand-offs
+        # named its older ETCLCC address). Resolve once and
         # retry the lookup before giving up as uncovered.
         canonical = _canonical_repo_name(repo)
         if canonical and canonical != repo:

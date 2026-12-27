@@ -222,21 +222,21 @@ def _bun_test_file(path: str) -> bool:
     return path.endswith((".test.ts", ".test.tsx", ".test.js"))
 
 
-def _resume_site_build_cmd(ctx: GateRunContext, relpath: str, junit_path: Path) -> list:
+def _maxflanagan_com_build_cmd(ctx: GateRunContext, relpath: str, junit_path: Path) -> list:
     return ["bun", "test", relpath, "--reporter=junit", f"--reporter-outfile={junit_path}"]
 
 
-def _resume_site_prepare(ctx: GateRunContext) -> None:
+def _maxflanagan_com_prepare(ctx: GateRunContext) -> None:
     # The repo's own dev checkout already has node_modules installed; a fresh
     # worktree for the gate's base/head checkouts borrows it the same way the
     # repo's worker skill does for a builder's own worktree.
-    node_modules_src = Path.home() / "resume-site-dev" / "node_modules"
+    node_modules_src = Path.home() / "maxflanagan.com-dev" / "node_modules"
     dest = ctx.worktree / "node_modules"
     if node_modules_src.is_dir() and not dest.exists():
         dest.symlink_to(node_modules_src)
 
 
-def _resume_site_env(ctx: GateRunContext) -> dict:
+def _maxflanagan_com_env(ctx: GateRunContext) -> dict:
     bun_bin = str(Path.home() / ".bun" / "bin")
     return {"PATH": f"{bun_bin}:{os.environ.get('PATH', '')}"}
 
@@ -332,17 +332,17 @@ GATE_REPOS: dict[str, RepoGateConfig] = {
               "the worker skill's own env bootstrap first -- a follow-up, not built here; "
               "check 2 keeps running the PR's own touched files for this repo.",
     ),
-    "qozle/resume-site": RepoGateConfig(
-        repo="qozle/resume-site", language="bun/typescript",
-        is_test_file=_bun_test_file, build_cmd=_resume_site_build_cmd,
-        prepare=_resume_site_prepare, env_overrides=_resume_site_env,
+    "qozle/maxflanagan.com": RepoGateConfig(
+        repo="qozle/maxflanagan.com", language="bun/typescript",
+        is_test_file=_bun_test_file, build_cmd=_maxflanagan_com_build_cmd,
+        prepare=_maxflanagan_com_prepare, env_overrides=_maxflanagan_com_env,
         extract_new_test_names=_ts_new_test_names,
         notes="bun test per file via its junit reporter; node_modules symlinked from the "
               "dev checkout the same way a builder's own worktree does. check 2 has no "
               "`standard_test_files` here (round 2 finding 2): this repo's own worker "
               "skill runs `bun test <files that cover your edit>`, never the whole tree -- "
               "the full suite runs once on GitHub per PR instead, so a PR touching no test "
-              "files (card t_fd92767d finding 8's resume-site #110 example) correctly has "
+              "files (card t_fd92767d finding 8's maxflanagan.com #110 example) correctly has "
               "nothing of this repo's own standard to run either.",
     ),
     "qozle/new-wall-of-cats": RepoGateConfig(
@@ -351,9 +351,9 @@ GATE_REPOS: dict[str, RepoGateConfig] = {
         prepare=_wall_of_cats_prepare, env_overrides=_wall_of_cats_env,
         extract_new_test_names=_ts_new_test_names,
         standard_test_files=_wall_of_cats_standard_files,
-        notes="bun test per file via its junit reporter, the same shape as resume-site; "
+        notes="bun test per file via its junit reporter, the same shape as maxflanagan.com; "
               "node_modules symlinked from ~/wall-of-cats-dev. check 2 DOES run a "
-              "`standard_test_files` here (round 2 finding 2): unlike resume-site, a whole "
+              "`standard_test_files` here (round 2 finding 2): unlike maxflanagan.com, a whole "
               "`bun test` run over test/*.test.ts is cheap and green (measured: 109 tests, "
               "about 1.4s, no fixed ports -- app.listen() picks an ephemeral one), so every "
               "hand-off gets real coverage even when the PR touches no test file.",
@@ -392,9 +392,9 @@ UNCOVERED_REPOS_REASONS: dict[str, str] = {
         "are a two-tree root-set comparison (dev vs the branch, ~15-20 minutes), not a "
         "per-file JUnit-producing command this gate could run inside one hand-off."
     ),
-    "qozle/studio-site": (
+    "qozle/MFstudio": (
         "its test suite binds a FIXED port (8299) for a fake ComfyUI for the whole pytest "
-        "session (the worker skill: 'two studio-site test runs at once ... make every test "
+        "session (the worker skill: 'two MFstudio test runs at once ... make every test "
         "ERROR'); a gate run sharing the host with a live builder's own test run would "
         "intermittently break both."
     ),
