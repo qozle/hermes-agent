@@ -1,7 +1,7 @@
 """Words quoted inside a tool result never come back as the user's request after a compaction.
 
-A tool result can hold any text: a search of past chats, a web page, a file. When that text quotes a
-steer marker or a whole compaction handoff, only the quoting row holds it, so it must stay tool output.
+A tool result can hold any text (a search of past chats, a web page, a file), including a steer
+marker or a whole compaction handoff.
 """
 
 from unittest.mock import MagicMock, patch

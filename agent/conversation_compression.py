@@ -2333,7 +2333,7 @@ def _insert_real_user_anchor(messages: list, anchor: dict) -> CompressedUserTurn
 
 def _ensure_compressed_has_user_turn(original_messages: list, compressed: list) -> CompressedUserTurnOutcome:
     """Preserve human intent, not merely a synthetic user-role placeholder.
-    Only user rows carry it (a /steer is its own user row). A tool result never does, whatever it quotes."""
+    Intent is a real user row (a /steer is one) or a request restated on a handoff, never a tool result's text."""
     if any(_is_real_user_message(message) for message in compressed):
         return "already_present"
     # Post-commit contract (#98450, mirrors _sync_micro_compact_to_db): archive_and_compact just durably
