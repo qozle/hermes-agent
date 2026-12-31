@@ -4206,9 +4206,9 @@ Write only the summary body. Do not include any preamble or prefix."""
 
     @classmethod
     def _is_context_summary_message(cls, message: Any) -> bool:
-        """Return True for summary handoff messages by metadata or content."""
-        if not isinstance(message, dict):
-            return False
+        """True for a handoff by metadata or content; a tool row by metadata only, since its result can quote one."""
+        if not isinstance(message, dict) or message.get("role") == "tool":
+            return cls._has_compressed_summary_metadata(message)
         return cls._has_compressed_summary_metadata(message) or cls._is_context_summary_content(message.get("content"))
 
     @classmethod
