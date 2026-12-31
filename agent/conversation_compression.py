@@ -2173,17 +2173,6 @@ def _steer_markers() -> tuple[str, str]:
         return _STEER_FALLBACK_OPEN, _STEER_FALLBACK_CLOSE
 
 
-def _message_contains_busy_steer(message: Any) -> bool:
-    """Return whether *message* carries a busy-steer marker.
-    Steer follow-ups are now their own ``role=user`` rows (caught by ``_is_real_user_message``); in
-    transcripts persisted before that they ride inside ``role=tool`` results, so those still count."""
-    text = _message_text(message)
-    if not text:
-        return False
-    open_marker, close_marker = _steer_markers()
-    return open_marker in text and close_marker in text
-
-
 def _extract_steer_text_from_message(message: Any) -> Optional[str]:
     """Extract the inner user text from a steer marker, or None."""
     text = _message_text(message)
@@ -2206,14 +2195,6 @@ def _extract_steer_text_from_message(message: Any) -> Optional[str]:
         if end == -1:
             return None
     return text[start:end].strip() or None
-
-
-def _compressed_has_busy_steer(messages: list) -> bool:
-    """Whether *messages* already carries a steer marker in a ``role=tool`` row.
-    Only tool rows count, so a summary merely quoting the marker text is not mistaken for live intent."""
-    return any(
-        isinstance(msg, dict) and msg.get("role") == "tool" and _message_contains_busy_steer(msg) for msg in messages
-    )
 
 
 def _strip_stale_todo_snapshot(content: Any) -> Any:
@@ -2351,8 +2332,9 @@ def _insert_real_user_anchor(messages: list, anchor: dict) -> CompressedUserTurn
 
 
 def _ensure_compressed_has_user_turn(original_messages: list, compressed: list) -> CompressedUserTurnOutcome:
-    """Preserve human intent, not merely a synthetic user-role placeholder."""
-    if any(_is_real_user_message(message) for message in compressed) or _compressed_has_busy_steer(compressed):
+    """Preserve human intent, not merely a synthetic user-role placeholder.
+    Intent is a real user row (a /steer is one) or a request restated on a handoff, never a tool result's text."""
+    if any(_is_real_user_message(message) for message in compressed):
         return "already_present"
     # Post-commit contract (#98450, mirrors _sync_micro_compact_to_db): archive_and_compact just durably
     # wrote every dict in `compressed` as the new active set, but compress() returned marker-swept COPIES
@@ -2366,19 +2348,11 @@ def _ensure_compressed_has_user_turn(original_messages: list, compressed: list) 
     if any(ContextCompressor._has_merged_inflight_replay(message) for message in compressed):
         # The in-flight request was restated onto the summary carrier (#100818); an anchor would duplicate it.
         return "already_present"
-    # One reversed scan over BOTH kinds: scanning steer then user would let an older
-    # consumed steer outrank a newer real user request and replay it.
-    # One reversed positional scan: the anchor is whichever intent-bearing row is LAST in the original
-    # transcript — a real ``role=user`` turn or a steer marker riding inside a ``role=tool`` result. See
-    # #100053.
+    # The anchor is the LAST real user row, a /steer row included, so an older steer never outranks a
+    # newer request (#100053).
     for message in reversed(original_messages):
         if _is_real_user_message(message):
             return _insert_real_user_anchor(compressed, _fresh_compaction_message_copy(message))
-        if not isinstance(message, dict) or message.get("role") != "tool":
-            continue
-        steer_text = _extract_steer_text_from_message(message)
-        if steer_text:
-            return _insert_real_user_anchor(compressed, {"role": "user", "content": steer_text})
     from agent.message_metadata import append_message
     append_message(compressed, {"role": "user", "content": COMPRESSION_CONTINUATION_USER_CONTENT})
     return "placeholder_appended"
