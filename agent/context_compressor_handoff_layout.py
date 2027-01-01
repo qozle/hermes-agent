@@ -5,7 +5,7 @@ The runtime writes each marker at one place; the same strings can be quoted anyw
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from agent.context_compressor_user_text import _content_text_for_contains, _part_text
 from agent.conversation_compression_scaffolding import (
@@ -48,6 +48,67 @@ def split_at_handoff_end(content: Any) -> tuple[str, str, str]:
     if text.lstrip().startswith(_MERGED_PRIOR_CONTEXT_HEADER):
         return text.rpartition(_SUMMARY_END_MARKER)
     return text.partition("\n" + _SUMMARY_END_MARKER)
+
+
+def cut_outside_summary(content: Any, cut: Callable[[Any], Any]) -> Any:
+    """``content`` with ``cut`` run on what surrounds a handoff's summary, never on the summary itself.
+
+    ``cut`` drops the tail of a text, or of the text parts of a list. A prior-context handoff shows it the text
+    ahead of the delimiter and the text behind the end marker; a summary-first one only the text behind the
+    marker. A row of neither layout is cut whole.
+    """
+    from agent.context_compressor import ContextCompressor
+
+    parts = content if isinstance(content, list) else [content]
+    texts = [text if isinstance(text, str) else "" for text in map(_part_text, parts)]
+    opening = _content_text_for_contains(content).lstrip()
+    prior = opening.startswith(_MERGED_PRIOR_CONTEXT_HEADER)
+    if prior:
+        # Text moved or merged ahead of a handoff has its delimiters quoted, so the first one is the handoff's own.
+        first = next((i for i, text in enumerate(texts) if _MERGED_SUMMARY_DELIMITER in text), None)
+    else:
+        first = 0 if ContextCompressor._starts_with_summary_prefix(opening) else None
+    if first is None:
+        return cut(content)
+    # The runtime writes the summary and its end marker into one part. Inside it the marker is found as
+    # ``split_at_handoff_end`` finds it: the last behind prior context, else the first. With none, all is summary.
+    marker = _SUMMARY_END_MARKER if prior else "\n" + _SUMMARY_END_MARKER
+    starts = [text.find(_MERGED_SUMMARY_DELIMITER) if prior and i == first else 0 for i, text in enumerate(texts)]
+    ends = [(text.rfind if prior else text.find)(marker, start) for text, start in zip(texts, starts)]
+    last = next((i for i in range(first, len(parts)) if ends[i] >= 0), len(parts) - 1)
+
+    def around(i: int) -> str:
+        """Part ``i``'s text, one of ``first`` to ``last``, cut only outside the summary."""
+        text, start = texts[i], starts[i]
+        stop = ends[i] + len(marker) if i == last and ends[i] >= 0 else len(text)
+        ahead = text[:start]
+        kept = cut(ahead)
+        if kept != ahead:
+            kept += "\n\n"
+        return kept + text[start:stop] + cut(text[stop:])
+
+    if not isinstance(content, list):
+        return around(0)
+    result: list = []
+    for i, part in enumerate(parts):
+        if not first <= i <= last:
+            result += cut([part])
+        elif (text := around(i)) == texts[i]:
+            result.append(part)
+        else:
+            result.append({**part, "text": text} if isinstance(part, dict) else text)
+    return result
+
+
+def quote_delimiter(content: Any) -> Any:
+    """``content`` with each summary delimiter in it replaced, for text a summary is merged behind."""
+    if isinstance(content, str):
+        return content.replace(_MERGED_SUMMARY_DELIMITER, _QUOTED_DELIMITER)
+    if not isinstance(content, list):
+        return content
+    return [quote_delimiter(part) if not isinstance(part, dict)
+            else {**part, "text": quote_delimiter(part["text"])} if "text" in part else part
+            for part in content]
 
 
 def _drop_restatement(content: Any) -> Any:

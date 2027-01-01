@@ -39,7 +39,7 @@ from agent.context_compressor_clarify import CLARIFY_SUMMARY_PREFIX, _sum_clarif
 from agent.context_compressor_retry import retryable_user_text, typed_prompt_content
 from agent.context_compressor_handoff_layout import (
     _INFLIGHT_TASK_REPLAY_HEADER, _MERGED_PRIOR_CONTEXT_HEADER, _MERGED_SUMMARY_DELIMITER, _SUMMARY_END_MARKER,
-    handoff_as_prior_context, kept_row_is_users, split_at_handoff_end)
+    handoff_as_prior_context, kept_row_is_users, quote_delimiter, split_at_handoff_end)
 from agent.context_compressor_tail import (
     demote_stale_tail_tools, lean_tail_budget, is_demoted_stub, skill_view_names_by_call_id, tail_cut_pricer,
     elide_keeping_skill_safety_rule, with_skill_safety_rule, without_skill_safety_rule, tail_cut_progress_floor,
@@ -5234,7 +5234,7 @@ Write only the summary body. Do not include any preamble or prefix."""
             # Old tail content is kept as delimited reference BEFORE the summary; the end marker goes last.
             suffix = "\n\n" + _MERGED_SUMMARY_DELIMITER + "\n\n" + summary + "\n\n" + _SUMMARY_END_MARKER
             msg["content"] = _append_text_to_content(
-                _append_text_to_content(old_content, suffix, prepend=False),
+                _append_text_to_content(quote_delimiter(old_content), suffix, prepend=False),
                 _MERGED_PRIOR_CONTEXT_HEADER + "\n", prepend=True,
             )
         # Frontends use this to detect a summary-prefixed message.

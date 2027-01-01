@@ -2190,7 +2190,13 @@ def _extract_steer_text_from_message(message: Any) -> Optional[str]:
 def _strip_stale_todo_snapshot(content: Any) -> Any:
     """Remove a previously merged todo-snapshot block from message content.
     Snapshots are appended to the trailing user turn, so a surviving header is stale; stripping before
-    re-injection prevents accumulation across boundaries."""
+    re-injection prevents accumulation across boundaries. A handoff's summary is not cut: it can quote the header."""
+    from agent.context_compressor_handoff_layout import cut_outside_summary
+    return cut_outside_summary(content, _cut_at_todo_header)
+
+
+def _cut_at_todo_header(content: Any) -> Any:
+    """``content``, a text or a part list, cut from the first todo-snapshot header on."""
     from tools.todo_tool import TODO_INJECTION_HEADER
     if isinstance(content, str):
         idx = content.find(TODO_INJECTION_HEADER)
