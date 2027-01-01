@@ -35,7 +35,7 @@ def test_post_tool_compression_reanchors_the_active_user_boundary(monkeypatch):
     )
     monkeypatch.setattr(
         "agent.conversation_loop._should_skip_model_call_for_reference_handoff",
-        lambda *_: False,
+        lambda *_: False,  # GATE: no-fail-at-base (stub takes any arity)
     )
 
     verdict = compress_after_tool_results(

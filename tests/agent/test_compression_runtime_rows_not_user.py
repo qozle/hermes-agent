@@ -94,19 +94,22 @@ def _notice(kind: str = "process_complete", body: str = OTHER) -> dict:
     return _user(f"a helper reported:\n{body}", display_kind=kind)
 
 
-_RUNTIME_ROWS = {
-    "lsp-note": _note_row,
+_TYPED_NOTICES = {
     "delegation-notice": lambda: _notice("async_delegation_complete"),
     "process-notice": lambda: _notice("process_complete"),
     "internal-notice": lambda: _notice("internal_notification"),
 }
-_THREE_FAULTS = {
-    **_RUNTIME_ROWS,
+_QUOTING_REPLIES = {
     "reply-quoting-mid-text": lambda: {"role": "assistant", "content": _QUOTE_MID},
     "reply-quoting-at-start": lambda: {"role": "assistant", "content": _QUOTE_START},
 }
+_RUNTIME_ROWS = {"lsp-note": _note_row, **_TYPED_NOTICES}
+_THREE_FAULTS = {**_RUNTIME_ROWS, **_QUOTING_REPLIES}
+_UNTYPED_FAULTS = {"lsp-note": _note_row, **_QUOTING_REPLIES}
 _EACH_FAULT = pytest.mark.parametrize("row", _THREE_FAULTS.values(), ids=_THREE_FAULTS)
 _EACH_RUNTIME_ROW = pytest.mark.parametrize("row", _RUNTIME_ROWS.values(), ids=_RUNTIME_ROWS)
+_EACH_UNTYPED_FAULT = pytest.mark.parametrize("row", _UNTYPED_FAULTS.values(), ids=_UNTYPED_FAULTS)
+_EACH_TYPED_NOTICE = pytest.mark.parametrize("row", _TYPED_NOTICES.values(), ids=_TYPED_NOTICES)
 
 
 def _compressor() -> ContextCompressor:
@@ -152,11 +155,19 @@ def test_the_request_stays_the_users(row):
         assert inserted["role"] == "user" and OTHER not in inserted["content"]
 
 
-@_EACH_FAULT
-def test_a_whole_compaction_restates_the_users_request(row):
-    transcript = [{"role": "system", "content": "sys"}, _user(REQUEST), *_long_run(), row(), *_round(99)]
+def _restated_after_a_whole_compaction(row) -> str:
+    return _restated(_compress([{"role": "system", "content": "sys"}, _user(REQUEST), *_long_run(), row(), *_round(99)]))
 
-    assert _restated(_compress(transcript)) == REQUEST
+
+@_EACH_UNTYPED_FAULT
+def test_a_whole_compaction_restates_the_users_request(row):
+    assert _restated_after_a_whole_compaction(row) == REQUEST
+
+
+@_EACH_TYPED_NOTICE
+def test_a_whole_compaction_still_passes_over_a_typed_notice(row):
+    # GATE: no-fail-at-base -- this path already passed over typed notices.
+    assert _restated_after_a_whole_compaction(row) == REQUEST
 
 
 # --- what must still anchor ------------------------------------------------------------------
@@ -174,6 +185,7 @@ def _assistant_handoff_holding_the_request(compressor: ContextCompressor) -> dic
 
 @pytest.mark.parametrize("reload", [False, True], ids=["straight", "saved-and-loaded"])
 def test_an_assistant_handoff_carries_the_request_through_two_compactions(reload, tmp_path):
+    # GATE: no-fail-at-base -- a real handoff must keep working under the narrower assistant rule.
     db = SessionDB(tmp_path / "state.db")
     db.create_session("s", source="cli")
     compressor = _compressor()
@@ -190,6 +202,7 @@ def test_an_assistant_handoff_carries_the_request_through_two_compactions(reload
 
 
 def test_a_steer_row_still_anchors():
+    # GATE: no-fail-at-base -- a steer is the user's own words, before and after.
     original = [_user("an older request"), *_round(0), steer_user_row(REQUEST), *_round(1)]
     compressed = [{"role": "assistant", "content": "Earlier work."}, *_round(2)]
 
@@ -200,6 +213,7 @@ def test_a_steer_row_still_anchors():
 
 
 def test_a_request_inside_a_hidden_wrapper_still_anchors():
+    # GATE: no-fail-at-base -- old wrappers must keep working.
     wrapper = _user(f"{_HANDOFF}\n\n{REQUEST}", display_kind="hidden")
 
     compressed = _compress([{"role": "system", "content": "sys"}, wrapper, *_long_run()])
@@ -248,14 +262,23 @@ def test_fallback_verbatim_and_auto_focus_never_quote_a_runtime_row(row):
         assert REQUEST in quoted and OTHER not in quoted
 
 
-@_EACH_RUNTIME_ROW
-def test_a_runtime_row_after_the_summary_does_not_stop_the_restatement(row):
+def _assert_restated_past(row) -> None:
     handoff = {"role": "assistant", "content": _HANDOFF, MARK: True}
 
     compressed = _compressor()._reappend_inflight_user_task([handoff, row(), *_round(1)], _user(REQUEST))
 
     assert _restated(compressed) == REQUEST
     assert ContextCompressor._has_merged_inflight_replay(compressed[0])
+
+
+def test_the_note_after_the_summary_does_not_stop_the_restatement():
+    _assert_restated_past(_note_row)
+
+
+@_EACH_TYPED_NOTICE
+def test_a_typed_notice_after_the_summary_does_not_stop_the_restatement(row):
+    # GATE: no-fail-at-base -- typed notices did not stop it before; the note did.
+    _assert_restated_past(row)
 
 
 @pytest.mark.parametrize("row", [
@@ -275,6 +298,7 @@ def test_a_runtime_row_that_quotes_a_handoff_is_not_one(row):
 
 @pytest.mark.parametrize("content", [_HANDOFF, _MERGED_HANDOFF], ids=["summary-leads", "summary-follows"])
 def test_an_unmarked_hidden_row_that_opens_as_a_handoff_is_still_one(content):
+    # GATE: no-fail-at-base -- the narrower rule must not lose a real hidden handoff.
     assert ContextCompressor._is_context_summary_message(_user(content, display_kind="hidden"))
 
 
@@ -314,6 +338,7 @@ def test_the_request_merged_into_a_trailing_notice_becomes_the_users(body):
 
 @pytest.mark.parametrize("content", [_HANDOFF, _MERGED_HANDOFF], ids=["summary-leads", "summary-follows"])
 def test_the_request_is_never_merged_into_a_real_handoff(content):
+    # GATE: no-fail-at-base -- guards the handoff check this change swapped.
     compressed = [_user(content)]
 
     assert _ensure_compressed_has_user_turn([_user(REQUEST)], compressed) == "inserted"
@@ -335,11 +360,19 @@ def test_a_notice_joined_with_runtime_text_stays_typed(join, follower):
     assert joined["display_kind"] == "process_complete" and not _is_real_user_message(joined)
 
 
-@_EACH_JOIN
-def test_a_notice_joined_with_the_users_message_is_no_longer_typed(join):
+def _assert_joined_row_is_the_users(join) -> None:
     [joined] = join([_notice(), _user(REQUEST)])
 
     assert "display_kind" not in joined and _is_real_user_message(joined)
+
+
+def test_micro_compaction_drops_the_type_when_the_users_message_joins_a_notice():
+    _assert_joined_row_is_the_users(_JOINS["micro-compaction"])
+
+
+def test_alternation_repair_drops_the_type_when_the_users_message_joins_a_notice():
+    # GATE: no-fail-at-base -- this join already dropped the type; only micro compaction kept it.
+    _assert_joined_row_is_the_users(_JOINS["alternation-repair"])
 
 
 @_EACH_JOIN
@@ -355,6 +388,7 @@ def test_a_request_joined_with_a_quoting_notice_stays_whole(join, users_first):
 
 @_EACH_JOIN
 def test_a_real_handoff_joined_behind_the_users_message_is_still_read(join):
+    # GATE: no-fail-at-base -- the joined-row rule must not lose a real handoff.
     [joined] = join([_user(REQUEST), _user(_MERGED_HANDOFF)])
 
     assert ContextCompressor._is_context_summary_message(joined)
@@ -382,6 +416,7 @@ def test_only_a_leading_replay_header_is_stripped():
 
 @pytest.mark.parametrize("tail", [_notice, _note_row], ids=["notice", "lsp-note"])
 def test_the_todo_snapshot_joins_a_runtime_turn_and_no_placeholder_is_added(tail):
+    # GATE: no-fail-at-base -- the narrower real-user rule must not change this.
     store = SimpleNamespace(format_for_injection=lambda: TODO, has_items=lambda: True)
     compressed = [{"role": "assistant", "content": "Earlier work."}, tail()]
 
@@ -393,12 +428,14 @@ def test_the_todo_snapshot_joins_a_runtime_turn_and_no_placeholder_is_added(tail
 
 
 def test_a_hidden_handoff_is_not_a_runtime_turn():
+    # GATE: no-fail-at-base -- the new runtime-turn rule must not take a handoff.
     compressed = [_user(_HANDOFF, display_kind="hidden")]
 
     assert _ensure_compressed_has_user_turn([], compressed) == "placeholder_appended"
 
 
 def test_the_reply_goes_in_front_of_a_notice_tail():
+    # GATE: no-fail-at-base -- the narrower real-user rule must not move the reply.
     notice = _notice()
     compressed = [_user(_HANDOFF, **{MARK: True}), _user(f"{notice['content']}\n\n{TODO}", display_kind="process_complete")]
 
@@ -488,6 +525,7 @@ def test_the_kanban_stop_nudge_is_not_the_users_words(monkeypatch):
 
 
 def test_compress_that_changes_nothing_on_a_compacted_session_reports_no_change(tmp_path, monkeypatch):
+    # GATE: no-fail-at-base -- loads now carry the old mark; /compress must not count it.
     db = SessionDB(tmp_path / "state.db")
     db.create_session("s", source="cli")
     db.append_message("s", "user", _HANDOFF, _compressed_summary=True)
