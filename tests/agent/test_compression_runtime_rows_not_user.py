@@ -312,6 +312,14 @@ def test_the_request_merged_into_a_trailing_notice_becomes_the_users(body):
         [{"role": "assistant", "content": _HANDOFF, MARK: True}], row)[-1]]).startswith(REQUEST)
 
 
+@pytest.mark.parametrize("content", [_HANDOFF, _MERGED_HANDOFF], ids=["summary-leads", "summary-follows"])
+def test_the_request_is_never_merged_into_a_real_handoff(content):
+    compressed = [_user(content)]
+
+    assert _ensure_compressed_has_user_turn([_user(REQUEST)], compressed) == "inserted"
+    assert [row["content"] for row in compressed] == [content, REQUEST]
+
+
 _JOINS = {
     "alternation-repair": lambda rows: _merge_consecutive_users(rows)[0],
     "micro-compaction": lambda rows: _compressor()._merge_adjacent_user_turns(rows),

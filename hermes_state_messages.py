@@ -1670,7 +1670,8 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin, 
 
     def get_resume_conversations(self, session_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """``(model_history, display_history)`` for a resume from ONE SELECT; byte-identical to the separate
-        reads. model: the tip's active rows, alternation-repaired, display: the full lineage (``/branch`` stands alone), compaction-archived rows deduped.
+        reads. model: the tip's active rows, alternation-repaired. display: the full lineage (``/branch``
+        stands alone), compaction-archived rows deduped.
 
         The display projection also includes rows preserved by IN-PLACE compaction (``active=0,
         compacted=1``), deduped by :meth:`_dedupe_display_generations`. Without them a compacted
