@@ -664,6 +664,7 @@ def _merge_consecutive_users(messages: list[dict]) -> tuple[list[dict], int]:
     """Pass 3: merge consecutive plain-text user messages (no user input lost)."""
     from agent.context_compressor import _DB_PERSISTED_MARKER, split_user_originated_turn
     from agent.conversation_compression_archive import MERGED_DURABLE_ROWS
+    from agent.conversation_compression_scaffolding import note_folded_user_row
     from hermes_state import SessionDB
 
     def _plain_text(content: Any) -> bool:
@@ -687,6 +688,7 @@ def _merge_consecutive_users(messages: list[dict]) -> tuple[list[dict], int]:
             and _plain_text(prev.get("content", "")) and _plain_text(msg.get("content", ""))
         ):
             prev_content, new_content = prev.get("content", ""), msg.get("content", "")
+            retype = note_folded_user_row(prev, msg)  # before the join: reads the two rows apart
             merged_content = (
                 (prev_content + "\n\n" + new_content) if prev_content and new_content else (prev_content or new_content)
             )
@@ -713,11 +715,12 @@ def _merge_consecutive_users(messages: list[dict]) -> tuple[list[dict], int]:
             # the pair addressable instead: drop the display classification and carry the
             # plain row's id, retiring the marker's own id onto the absorbed list. display_kind
             # never reaches providers (stripped from every outgoing copy), so the merged
-            # turn's wire payload is unchanged. Deliberate scope: when BOTH rows carry
-            # display_kind (two consecutive model-switch markers) the pair keeps the first
-            # marker's classification and id — no plain row is swallowed there, so no
-            # addressable turn is lost.
-            if prev.get("display_kind") and not msg.get("display_kind"):
+            # turn's wire payload is unchanged. Deliberate scope: when the absorbed row holds
+            # none of the person's words (another typed row, a todo snapshot, a nudge) the pair
+            # keeps the first row's classification and id: no plain row is swallowed there, so
+            # no addressable turn is lost, and dropping the type would turn runtime text into a
+            # request.
+            if retype:
                 marker_row_id = prev.get("_row_id")
                 prev.pop("display_kind", None)
                 if msg.get("_row_id") is not None:

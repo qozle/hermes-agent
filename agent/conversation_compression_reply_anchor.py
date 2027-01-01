@@ -206,6 +206,7 @@ def _reply_insertion_index(followers: list, compressed: list, *, reused_ids: fro
     ``compressed``, the placement is unknown and ``None`` is returned (skip).
     """
     from agent.conversation_compression import _is_real_user_message, _message_text
+    from agent.conversation_compression_scaffolding import is_runtime_turn_row
 
     def _row_ids(message: dict) -> frozenset:
         return _tool_call_ids(message) | frozenset(filter(None, (_tool_result_id(message),)))
@@ -243,9 +244,9 @@ def _reply_insertion_index(followers: list, compressed: list, *, reused_ids: fro
         return None
     if (
         followers
-        and any(_is_real_user_message(f) for f in followers)
+        and any(_is_real_user_message(f) or is_runtime_turn_row(f) for f in followers)
         and compressed
-        and _is_real_user_message(compressed[-1])
+        and (_is_real_user_message(compressed[-1]) or is_runtime_turn_row(compressed[-1]))
     ):
         return len(compressed) - 1
     return len(compressed)

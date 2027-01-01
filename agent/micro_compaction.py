@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional
 
 from agent.compaction_events import publish_micro
 from agent.context_compressor_telemetry import _safe_int
+from agent.conversation_compression_scaffolding import note_folded_user_row
 from agent.message_metadata import record_absorbed_message
 from agent.model_metadata import estimate_messages_tokens_rough, estimate_tokens_rough
 
@@ -510,6 +511,8 @@ class MicroCompactionMixin:
         for msg in result:
             prev = merged[-1] if merged else None
             if _plain_user(msg) and _plain_user(prev):
+                if note_folded_user_row(prev, msg):
+                    prev.pop("display_kind", None)  # it now holds the person's words
                 prev["content"] = "\n\n".join(c for c in (prev["content"], msg["content"]) if c)
                 drop_stale_api_content(prev)  # merged content invalidates the api_content sidecar
                 # The originals stay in display history as compacted rows; showing the join too

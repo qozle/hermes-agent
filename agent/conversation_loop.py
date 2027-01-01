@@ -160,10 +160,10 @@ def _maybe_inject_run_budget_wrapup(agent: Any, messages: list[dict[str, Any]]) 
 
 
 def _restore_user_after_reference_handoff(
-    messages: list[dict[str, Any]], user_message: Any
+    messages: list[dict[str, Any]], user_message: Any, display_kind: Optional[str] = None
 ) -> bool:
-    """Re-append this turn's real user ask when compaction left only a handoff (#80622).
-    Returns True when a restore append happened."""
+    """Re-append this turn's user row when compaction left only a handoff (#80622), typed as the turn was
+    (a notice stays a notice). Returns True when the turn's row now drives the call."""
     if isinstance(user_message, str):
         restorable = bool(user_message.strip())
     else:
@@ -172,20 +172,24 @@ def _restore_user_after_reference_handoff(
         return False
     last = messages[-1] if messages else None
     if isinstance(last, dict) and last.get("role") == "user" and last.get("content") == user_message:
-        return False
-    append_message(messages, {"role": "user", "content": user_message})
+        # A typed row is no "real user turn" to the caller's check, yet it is this turn's and is in place.
+        return bool(display_kind)
+    row = {"role": "user", "content": user_message}
+    if display_kind:
+        row["display_kind"] = display_kind
+    append_message(messages, row)
     return True
 
 
 def _should_skip_model_call_for_reference_handoff(
-    messages: list[dict[str, Any]], user_message: Any
+    messages: list[dict[str, Any]], user_message: Any, display_kind: Optional[str] = None
 ) -> bool:
     """Guard post-compaction continues against sole-handoff active turns (#80622)."""
     from agent.context_compressor import reference_handoff_would_drive_next_model_call
     # A restored ask is an actionable non-synthetic user row appended after the
     # handoff — by construction the handoff no longer drives.
     return reference_handoff_would_drive_next_model_call(messages) and not (
-        _restore_user_after_reference_handoff(messages, user_message)
+        _restore_user_after_reference_handoff(messages, user_message, display_kind)
     )
 
 

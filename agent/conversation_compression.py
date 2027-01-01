@@ -33,7 +33,8 @@ from agent.context_compressor_summary import _accepts_keyword_argument
 from agent.context_engine import automatic_compaction_status_message, sanitize_memory_context
 from agent.conversation_compression_codex import _compress_context_via_codex_app_server
 from agent.conversation_compression_deadline import resolve_context_compression_timeouts
-from agent.conversation_compression_scaffolding import _SYNTHETIC_USER_FLAGS, _message_text, is_user_role_scaffolding
+from agent.conversation_compression_scaffolding import (
+    _SYNTHETIC_USER_FLAGS, _message_text, is_runtime_turn_row, is_typed_runtime_row, is_user_role_scaffolding)
 from agent.conversation_compression_telemetry import (
     _emit_aborted_attempt_telemetry, _emit_blocked_attempt_telemetry, _emit_bypassed_attempt_telemetry,
     _emit_compression_attempt_telemetry, _record_committed_attempt_effect, _snapshot_compression_effect_input,
@@ -2150,11 +2151,11 @@ def conversation_history_after_compression(
 
 def _is_real_user_message(message: Any) -> bool:
     """Distinguish human intent from user-role runtime scaffolding.
-    A compaction summary flipped to ``role="user"`` for alternation is scaffolding and must not short-circuit
-    anchor restoration."""
+    A row the runtime typed (a notice, a hidden wake) is not intent; a /steer is. A compaction summary flipped to
+    ``role="user"`` for alternation is scaffolding and must not short-circuit anchor restoration."""
     if not isinstance(message, dict) or message.get("role") != "user":
         return False
-    if is_user_role_scaffolding(message) or not _message_text(message).strip():
+    if is_typed_runtime_row(message) or is_user_role_scaffolding(message) or not _message_text(message).strip():
         return False
     from agent.context_compressor import ContextCompressor
     return not ContextCompressor._is_synthetic_compression_user_turn(message)
@@ -2288,6 +2289,9 @@ def _merge_anchor_into_user_message(target: dict, anchor: dict) -> None:
         _replace_message_content(target, merged)
     for flag in _SYNTHETIC_USER_FLAGS:
         target.pop(flag, None)
+    # A typed notice that takes the anchor in now holds the person's words: left typed, they would be
+    # skipped at the next compaction.
+    target.pop("display_kind", None)
     # The anchor's text leads the composite, so the fold keeps the anchor's uid and records the
     # scaffolding turn's (merge witness).
     from agent.message_metadata import record_absorbed_message
@@ -2321,7 +2325,7 @@ def _insert_real_user_anchor(messages: list, anchor: dict) -> CompressedUserTurn
     if (
         not messages
         or _role(messages[-1]) != "user"
-        or ContextCompressor._is_context_summary_content(_message_text(messages[-1]))
+        or ContextCompressor._is_context_summary_message(messages[-1])
     ):
         return _place(len(messages))
     # Trailing user-role scaffolding (e.g. the todo snapshot): merge instead
@@ -2353,6 +2357,8 @@ def _ensure_compressed_has_user_turn(original_messages: list, compressed: list) 
     for message in reversed(original_messages):
         if _is_real_user_message(message):
             return _insert_real_user_anchor(compressed, _fresh_compaction_message_copy(message))
+    if any(is_runtime_turn_row(message) for message in compressed):
+        return "already_present"  # no words of the person's to restore, and the runtime's turn row is live
     from agent.message_metadata import append_message
     append_message(compressed, {"role": "user", "content": COMPRESSION_CONTINUATION_USER_CONTENT})
     return "placeholder_appended"
@@ -3009,7 +3015,7 @@ def _fold_todo_snapshot(agent: Any, compressed: list) -> None:
             _stripped = _strip_stale_todo_snapshot(_tail.get("content"))
             _probe = {key: value for key, value in _tail.items() if key != "content"}
             _probe["content"] = _stripped
-            if _is_real_user_message(_probe):
+            if _is_real_user_message(_probe) or is_runtime_turn_row(_probe):
                 _snapshot_text = f"\n\n{todo_snapshot}" if isinstance(_stripped, str) and _stripped else todo_snapshot
                 _replace_message_content(_tail, _append_text_to_content(_stripped, _snapshot_text))
                 merged = True

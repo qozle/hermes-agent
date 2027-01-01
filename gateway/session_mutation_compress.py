@@ -86,7 +86,8 @@ async def prepare_compress(authority, live, payload, prepared):
                 custom_providers=config.get('custom_providers'))
             compressed = compressor.compress(json.loads(json.dumps(head)), force=True,
                                                focus_topic=request.focus_topic, memory_context=memory_context)
-            if not any(m.get('_compressed_summary') for m in compressed):
+            # A mark already on an input row is an earlier compaction's: only a new one means this pass summarized.
+            if not any(m.get('_compressed_summary') and m not in head for m in compressed):
                 return None, compressor
             return rejoin_compressed_head_and_tail(compressed, tail), compressor
     compressed, compressor = await asyncio.to_thread(summarize)

@@ -4,10 +4,17 @@ from __future__ import annotations
 
 from typing import Any
 
+from agent.message_metadata import holds_owner_text, mark_holds_owner_text
+from agent.prompt_builder import STEER_DISPLAY_KIND
+
+# Opening of the note ``agent.turn_stop_gates`` appends for late language-server verdicts. The row is durable
+# and unflagged (a flag is lost on reload), so it is known by these words.
+LSP_LATE_VERDICT_PREFIX = "[System note: the language server reported problems in files you edited this turn, after "
+
 _SYNTHETIC_USER_PREFIXES = (
     "[System: Your previous response was truncated", "[System: The previous response was cut off",
     "[System: Your previous tool call", "[Your active task list was preserved across context compression]",
-    "[IMPORTANT: Background process ",
+    "[IMPORTANT: Background process ", LSP_LATE_VERDICT_PREFIX,
 )
 
 
@@ -22,9 +29,19 @@ def _message_text(message: Any) -> str:
     return ""
 
 
+def _opening_text(message: Any) -> str:
+    """The row's text as the opening checks read it: without the timestamp a gateway replay may put first."""
+    text = _message_text(message).strip()
+    if not text.startswith("["):
+        return text
+    from gateway.message_timestamps import strip_leading_message_timestamps
+
+    return strip_leading_message_timestamps(text)[0].strip()
+
+
 _SYNTHETIC_USER_FLAGS = (
     "_todo_snapshot_synthetic", "_empty_recovery_synthetic", "_verification_stop_synthetic", "_pre_verify_synthetic",
-    "_dropped_toolcall_nudge",
+    "_dropped_toolcall_nudge", "_kanban_stop_synthetic",
 )
 
 
@@ -33,6 +50,58 @@ def has_scaffolding_flag(message: dict) -> bool:
     return any(message.get(f) for f in _SYNTHETIC_USER_FLAGS)
 
 
+def is_typed_runtime_row(message: dict) -> bool:
+    """A row the runtime gave a ``display_kind`` (notices, wakes, hidden rows). A /steer row has one too but is
+    the person's own words."""
+    kind = message.get("display_kind")
+    return bool(kind) and kind != STEER_DISPLAY_KIND
+
+
+def opens_as_scaffolding(message: dict) -> bool:
+    """A flagged row, or one that opens with a runtime row's words (whatever may follow them)."""
+    return has_scaffolding_flag(message) or _opening_text(message).startswith(_SYNTHETIC_USER_PREFIXES)
+
+
+def is_late_lsp_note(message: Any) -> bool:
+    return (isinstance(message, dict) and message.get("role") == "user"
+            and _opening_text(message).startswith(LSP_LATE_VERDICT_PREFIX))
+
+
 def is_user_role_scaffolding(message: dict) -> bool:
-    """A runtime row in the user role, by flag or opening text (nudges, task-list snapshots, single background-process completion and watch-match notices)."""
-    return has_scaffolding_flag(message) or _message_text(message).strip().startswith(_SYNTHETIC_USER_PREFIXES)
+    """A runtime row in the user role, by flag or opening text (nudges, task-list snapshots, the late
+    language-server note, single background-process completion and watch-match notices). A language-server
+    note the person's next message was merged behind is not one: it holds their words."""
+    if is_late_lsp_note(message) and holds_owner_text(message):
+        return has_scaffolding_flag(message)
+    return opens_as_scaffolding(message)
+
+
+def _is_runtime_user_text(message: dict) -> bool:
+    """A user row with none of the person's words: typed by the runtime, scaffolding, or compaction's own."""
+    from agent.context_compressor import ContextCompressor
+
+    return (is_typed_runtime_row(message) or is_user_role_scaffolding(message)
+            or ContextCompressor._is_synthetic_compression_user_turn(message))
+
+
+def is_runtime_turn_row(message: Any) -> bool:
+    """A user row the runtime wrote to drive a turn (a typed notice, the late language-server note): not the
+    person's words, but a live turn, so runtime context may be folded into it."""
+    if not isinstance(message, dict) or message.get("role") != "user":
+        return False
+    from agent.context_compressor import ContextCompressor
+
+    if ContextCompressor._is_context_summary_message(message):
+        return False
+    return is_typed_runtime_row(message) or (is_late_lsp_note(message) and not holds_owner_text(message))
+
+
+def note_folded_user_row(survivor: dict, folded: dict) -> bool:
+    """Call when the ``folded`` user row is merged behind ``survivor``. True when ``folded`` brings the person's
+    words into a typed row, whose ``display_kind`` must then go; a language-server note is marked as holding
+    them."""
+    if _is_runtime_user_text(folded):
+        return False
+    if _message_text(folded).strip() and is_late_lsp_note(survivor):
+        mark_holds_owner_text(survivor)
+    return is_typed_runtime_row(survivor)

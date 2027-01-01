@@ -42,7 +42,9 @@ from agent.context_compressor_tail import (
     elide_keeping_skill_safety_rule, with_skill_safety_rule, without_skill_safety_rule, tail_cut_progress_floor,
 )
 from agent.context_compressor_telemetry import CompressionTelemetryMixin
+from agent.conversation_compression_scaffolding import is_typed_runtime_row, is_user_role_scaffolding, opens_as_scaffolding
 from agent.error_classifier import ClassifiedError, FailoverReason, classify_api_error
+from agent.message_metadata import hidden_before_summary_merge, mark_hidden_before_summary_merge
 from agent.micro_compaction import MicroCompactionMixin
 from agent.prompt_builder import STEER_DISPLAY_KIND
 from agent.model_metadata import (
@@ -961,10 +963,12 @@ def _typed_user_text(content: str) -> str:
 
 def _build_verbatim_user_section(turns: list[dict[str, Any]]) -> str:
     """Compacted region's REAL user messages verbatim, newest-first under a char budget (straddler truncated); "" if none."""
+    from agent.conversation_compression import _is_real_user_message
+
     collected: list[str] = []
     used = 0
     for msg in reversed(turns):
-        if msg.get("role") != "user":
+        if not _is_real_user_message(msg):
             continue
         content = _typed_user_text(_content_text_for_contains(msg.get("content")))
         if _synthetic_user_row(content):
@@ -3395,12 +3399,16 @@ class ContextCompressor(
                     except Exception:
                         parsed = args
                     _collect_paths_from_jsonish(parsed, relevant_files)
+        from agent.conversation_compression import _is_real_user_message
+
         for msg in turns_to_summarize:
             role = msg.get("role", "unknown")
             content = msg.get("content")
             text = _compact_fallback_turn(_typed_user_text(content) if role == "user" and isinstance(content, str) else content)
             _collect_path_mentions(text, relevant_files)
-            synthetic_user = role == "user" and self._is_synthetic_compression_user_turn(msg)
+            # An image-only row has no words to test and stays the person's.
+            synthetic_user = (role == "user" and bool(_content_text_for_contains(content).strip())
+                              and not _is_real_user_message(msg))
             tool_names = [_extract_tool_call_name_and_args(tc)[0] for tc in (msg.get("tool_calls") or [])] if role == "assistant" else []
             turn_text = text
             if tool_names:
@@ -4206,10 +4214,23 @@ Write only the summary body. Do not include any preamble or prefix."""
 
     @classmethod
     def _is_context_summary_message(cls, message: Any) -> bool:
-        """True for a handoff by metadata or content; a tool row by metadata only, since its result can quote one."""
+        """True for a handoff: by the runtime's mark, else by its text. A tool row counts by the mark only (its
+        result can quote one). An assistant, typed or scaffolding row without the mark must also open as a
+        handoff does, since each can quote one further down."""
+        if cls._has_compressed_summary_metadata(message):
+            return True
         if not isinstance(message, dict) or message.get("role") == "tool":
-            return cls._has_compressed_summary_metadata(message)
-        return cls._has_compressed_summary_metadata(message) or cls._is_context_summary_content(message.get("content"))
+            return False
+        content = message.get("content")
+        if message.get("role") == "assistant":
+            # Rows from before the mark: a full prefix at the very start only, never the short old label.
+            return _content_text_for_contains(content).lstrip().startswith((SUMMARY_PREFIX, *_HISTORICAL_SUMMARY_PREFIXES))
+        if not cls._is_context_summary_content(content):
+            return False
+        if message.get("role") != "user" or not (is_typed_runtime_row(message) or opens_as_scaffolding(message)):
+            return True
+        text = _content_text_for_contains(content).lstrip()
+        return cls._starts_with_summary_prefix(text) or text.startswith(_MERGED_PRIOR_CONTEXT_HEADER)
 
     @classmethod
     def _is_blank_user_turn(cls, message: Any) -> bool:
@@ -4263,8 +4284,9 @@ Write only the summary body. Do not include any preamble or prefix."""
         """Infer a compact focus hint from the most recent real user turns."""
         candidates: list[str] = []
         for msg in reversed(messages):
-            # display_kind notices are operational traffic, not user intent.
-            if msg.get("role") != "user" or cls._is_synthetic_compression_user_turn(msg) or msg.get("display_kind"):
+            # display_kind notices and runtime rows are operational traffic, not user intent.
+            if (msg.get("role") != "user" or cls._is_synthetic_compression_user_turn(msg) or msg.get("display_kind")
+                    or is_user_role_scaffolding(msg)):
                 continue
             text = _redact_compaction_text(_typed_user_text(_content_text_for_contains(msg.get("content"))).strip())
             if not text:
@@ -4373,6 +4395,10 @@ Write only the summary body. Do not include any preamble or prefix."""
         def _unwrapped(new_content: Any) -> dict[str, Any]:
             unwrapped = {**message, "content": new_content}
             unwrapped.pop(COMPRESSED_SUMMARY_METADATA_KEY, None)
+            # ``hidden`` went on with the summary, not with the kept row, unless the row had it before the merge.
+            if (unwrapped.get("role") == "user" and unwrapped.get("display_kind") == "hidden"
+                    and not hidden_before_summary_merge(unwrapped)):
+                unwrapped.pop("display_kind")
             return unwrapped
 
         if isinstance(content, str):
@@ -4614,17 +4640,20 @@ Write only the summary body. Do not include any preamble or prefix."""
     def _has_merged_inflight_replay(cls, message: Any) -> bool:
         """Recognize the active request on a handoff, including after DB reload.
 
-        Detection is content-only, anchored on the last summary end marker: the
-        explicit replay after it is authoritative; a request quoted inside the
-        historical summary is not.
+        The replay header counts only right behind the handoff's own end marker;
+        a request quoted inside the historical summary or a kept row does not.
         """
         if not cls._is_context_summary_message(message):
             return False
         text = _content_text_for_contains(message.get("content"))
-        # The LAST end marker is the real handoff boundary: a merged-into-tail
-        # carrier can embed an older carrier (marker + replay) in its prior
-        # context, ahead of the new summary's own marker.
-        _, boundary, remainder = text.rpartition(_SUMMARY_END_MARKER)
+        if text.lstrip().startswith(_MERGED_PRIOR_CONTEXT_HEADER):
+            # A merged-into-tail carrier can embed an older carrier (marker + replay) in its prior
+            # context, ahead of the new summary's own marker: the LAST marker is the boundary.
+            _, boundary, remainder = text.rpartition(_SUMMARY_END_MARKER)
+        else:
+            # The summary leads, so a kept row's text follows its marker and may quote a whole handoff:
+            # only the header directly behind that first marker is the runtime's.
+            _, boundary, remainder = text.partition("\n" + _SUMMARY_END_MARKER)
         rest = remainder.lstrip()
         return bool(
             boundary
@@ -4728,8 +4757,10 @@ Write only the summary body. Do not include any preamble or prefix."""
             # No handoff was emitted — nothing reordered the instruction.
             return compressed
 
+        from agent.conversation_compression import _is_real_user_message
+
         for msg in compressed[carrier_idx + 1:]:
-            if self._is_real_user_turn(msg):
+            if self._is_actionable_user_turn(msg) and _is_real_user_message(msg):
                 # A real request already follows the summary.
                 return compressed
 
@@ -5279,6 +5310,8 @@ Write only the summary body. Do not include any preamble or prefix."""
     ) -> None:
         """Fold the summary into a carried tail row (in place) when no standalone role alternates."""
         old_content = msg.get("content", "")
+        if msg.get("display_kind") == "hidden":
+            mark_hidden_before_summary_merge(msg)  # unwrapping must not show it later
         if force_user_leading and summary_role == "user":
             # Anthropic/Bedrock: summary must lead the first visible message; the real request
             # follows the end marker.
@@ -5572,7 +5605,8 @@ def split_user_originated_turn(message: Any) -> tuple[Optional[dict[str, Any]], 
         # Hidden is the legacy compaction wrapper and doesn't hide an unwrapped human payload; other
         # kinds are synthetic.
         display_kind = message.get("display_kind")
-        candidate = None if display_kind and display_kind != "hidden" else ContextCompressor._strip_context_summary_handoff_message(message)
+        synthetic = display_kind and (display_kind != "hidden" or hidden_before_summary_merge(message))
+        candidate = None if synthetic else ContextCompressor._strip_context_summary_handoff_message(message)
         if candidate is None:
             return handoff, None
     elif message.get("display_kind") and message.get("display_kind") != STEER_DISPLAY_KIND:
