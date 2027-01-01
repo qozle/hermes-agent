@@ -33,7 +33,7 @@ from agent.conversation_compression import (
     _is_real_user_message,
 )
 from agent.conversation_compression_reply_anchor import _reply_insertion_index
-from agent.conversation_compression_scaffolding import is_runtime_turn_row, is_user_role_scaffolding
+from agent.conversation_compression_scaffolding import is_user_role_scaffolding
 from agent.conversation_loop import _should_skip_model_call_for_reference_handoff
 from agent.prompt_builder import steer_user_row
 from agent.turn_context import build_api_messages
@@ -354,6 +354,8 @@ def test_a_real_handoff_joined_behind_the_users_message_is_still_read(join):
 
 @_EACH_JOIN
 def test_a_note_the_users_next_message_was_merged_into_counts_as_theirs(join):
+    from agent.conversation_compression_scaffolding import is_runtime_turn_row
+
     [joined] = join([_note_row(), _user(REQUEST)])
 
     assert not is_user_role_scaffolding(joined) and not is_runtime_turn_row(joined)
