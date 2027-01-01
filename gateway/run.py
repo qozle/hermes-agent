@@ -1149,10 +1149,6 @@ def _build_replay_entry(
             entry[_rkey] = _rval
     if preserve_timestamp and msg.get("timestamp"):
         entry["timestamp"] = msg["timestamp"]
-    # What the runtime typed stays typed: compaction after this replay must not take a notice for the
-    # person's request. Outgoing copies drop the key.
-    if role == "user" and msg.get("display_kind"):
-        entry["display_kind"] = msg["display_kind"]
     entry.update(replay_metadata_fields(msg))  # a proactive prune re-persists this view: keep flags and stamp
     # Replay rebuilds the SAME conversation: every role keeps its uid and merge witness, so a context engine sees the
     # uids the store holds. Tool-call uid maps stay on rows that still carry their calls (those pass through whole).

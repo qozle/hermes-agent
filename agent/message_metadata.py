@@ -266,8 +266,12 @@ def typed_ask_fields(msg: Mapping[str, Any]) -> Optional[dict]:
 
 def replay_metadata_fields(msg: Mapping[str, Any]) -> dict:
     """``scaffolding_replay_fields`` plus the typed-ask stamp (``previous_message`` must not read a
-    multimodal turn's flattened injected context back) and the provenance flags compaction reads."""
+    multimodal turn's flattened injected context back) and what compaction reads: the provenance flags, and a
+    user row's ``display_kind``, so a notice is not taken for the person's request after a replay. Outgoing
+    copies drop the key."""
     fields = scaffolding_replay_fields(msg)
+    if msg.get("role") == "user" and msg.get("display_kind"):
+        fields["display_kind"] = msg["display_kind"]
     if flags := {key: True for key in _PROVENANCE_FLAGS if _display_metadata_flag(msg, key)}:
         fields["display_metadata"] = {**fields.get("display_metadata", {}), **flags}
     if (typed := typed_ask_text(msg)) is not None:

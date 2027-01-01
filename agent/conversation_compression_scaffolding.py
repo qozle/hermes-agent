@@ -88,6 +88,18 @@ def _is_runtime_user_text(message: dict) -> bool:
             or ContextCompressor._is_synthetic_compression_user_turn(message))
 
 
+def _is_real_user_message(message: Any) -> bool:
+    """Distinguish human intent from user-role runtime scaffolding.
+    A row the runtime typed (a notice, a hidden wake) is not intent; a /steer is. A compaction summary flipped to
+    ``role="user"`` for alternation is scaffolding and must not short-circuit anchor restoration."""
+    if not isinstance(message, dict) or message.get("role") != "user":
+        return False
+    if is_typed_runtime_row(message) or is_user_role_scaffolding(message) or not _message_text(message).strip():
+        return False
+    from agent.context_compressor import ContextCompressor
+    return not ContextCompressor._is_synthetic_compression_user_turn(message)
+
+
 def is_runtime_turn_row(message: Any) -> bool:
     """A user row the runtime wrote to drive a turn (a typed notice, the late language-server note): not the
     person's words, but a live turn, so runtime context may be folded into it."""

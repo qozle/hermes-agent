@@ -706,20 +706,14 @@ def _merge_consecutive_users(messages: list[dict]) -> tuple[list[dict], int]:
                 prev[MERGED_TURN_PREFIX] = prev_content
             # Merged content invalidates the api_content sidecar; drop it so replay cannot use stale bytes.
             drop_stale_api_content(prev)
-            # A display-marker row (e.g. a model-switch marker persisted as role=user on
-            # purpose, #48338) merging with a plain user row must not bury the plain row's
-            # addressable identity: keeping the marker's display_kind hides the merged pair
-            # from every user-turn index used for rewind/submit addressing (display rows are
-            # excluded), so the plain row's durable id becomes unresolvable and the client's
-            # next prompt.submit fails closed with the input silently dropped (#94486). Keep
-            # the pair addressable instead: drop the display classification and carry the
-            # plain row's id, retiring the marker's own id onto the absorbed list. display_kind
-            # never reaches providers (stripped from every outgoing copy), so the merged
-            # turn's wire payload is unchanged. Deliberate scope: when the absorbed row holds
-            # none of the person's words (another typed row, a todo snapshot, a nudge) the pair
-            # keeps the first row's classification and id: no plain row is swallowed there, so
-            # no addressable turn is lost, and dropping the type would turn runtime text into a
-            # request.
+            # A display-marker row (a model-switch marker persisted as role=user, #48338) merging with a plain
+            # user row must not bury that row's addressable identity: display rows are excluded from every
+            # user-turn index used for rewind/submit addressing, so keeping the marker's display_kind makes the
+            # client's next prompt.submit fail closed and drop the input (#94486). So drop the classification
+            # and carry the plain row's id, retiring the marker's own onto the absorbed list (display_kind never
+            # reaches providers: the wire payload is unchanged). Only when the absorbed row holds the person's
+            # words: merging another typed row, a todo snapshot or a nudge keeps the first row's type and id,
+            # since dropping the type would turn runtime text into a request.
             if retype:
                 marker_row_id = prev.get("_row_id")
                 prev.pop("display_kind", None)

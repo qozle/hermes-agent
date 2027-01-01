@@ -42,8 +42,11 @@ from agent.context_compressor_tail import (
     elide_keeping_skill_safety_rule, with_skill_safety_rule, without_skill_safety_rule, tail_cut_progress_floor,
 )
 from agent.context_compressor_telemetry import CompressionTelemetryMixin
+from agent.context_compressor_user_text import (
+    _LEAN_USER_MESSAGES_HEADING, _build_verbatim_user_section, _content_text_for_contains, _part_text, _typed_user_text)
 from agent.conversation_compression_scaffolding import (
-    is_typed_runtime_row, is_user_role_scaffolding, opens_as_scaffolding, without_leading_timestamp)
+    _is_real_user_message, is_typed_runtime_row, is_user_role_scaffolding, opens_as_scaffolding,
+    without_leading_timestamp)
 from agent.error_classifier import ClassifiedError, FailoverReason, classify_api_error
 from agent.message_metadata import hidden_before_summary_merge, holds_owner_text, mark_hidden_before_summary_merge
 from agent.micro_compaction import MicroCompactionMixin
@@ -937,63 +940,7 @@ LEAN_TAIL_CAP_TOKENS = 25_000
 # floor alone is 61% of a 16K window and 122% of an 8K one, so on a local 27B the "protected"
 # tail WAS the whole request and every compaction pass summarised six rows and reclaimed nothing.
 TAIL_MAX_CONTEXT_FRACTION = 0.20
-# Newest-first budget, straddler truncated; lives inside the single summary message.
-_LEAN_USER_MESSAGES_BUDGET_CHARS = 24_000  # ~6K tokens
-_LEAN_USER_MESSAGE_MAX_CHARS = 4_000
-_LEAN_USER_MESSAGES_HEADING = "## User Messages (verbatim, newest first)"
 _LEAN_RECOVERY_HEADING = "## Context Recovery"
-_SYNTHETIC_USER_ROW_PREFIXES = (
-    "[System:", "[CONTEXT", "[PRIOR CONTEXT", "[IMPORTANT: Background", "[Your active task list",
-    "[Planning state preserved", "[ASYNC DELEGATION", "[OUT-OF-BAND", "Cronjob Response:",
-)
-
-
-def _synthetic_user_row(content: str) -> bool:
-    """True for scaffolding user rows that carry no real user words."""
-    if not isinstance(content, str) or not content.strip():
-        return True
-    return content.lstrip().startswith(_SYNTHETIC_USER_ROW_PREFIXES)
-
-
-def _typed_user_text(content: str) -> str:
-    """A ``/skill``, bundle or auto-load turn as the user typed it (``/skill do X``); other text unchanged.
-    Its inline skill body is not the user's words — it is carried by a ``[SKILL_PRUNED: ...]`` marker instead."""
-    from agent.skill_commands import describe_skill_invocation, skills_loaded_by_scaffold
-    return (describe_skill_invocation(content, separator=" ") or "") if skills_loaded_by_scaffold(content) else content
-
-
-def _build_verbatim_user_section(turns: list[dict[str, Any]]) -> str:
-    """Compacted region's REAL user messages verbatim, newest-first under a char budget (straddler truncated); "" if none."""
-    from agent.conversation_compression import _is_real_user_message
-
-    collected: list[str] = []
-    used = 0
-    for msg in reversed(turns):
-        if not _is_real_user_message(msg):
-            continue
-        content = _typed_user_text(_content_text_for_contains(msg.get("content")))
-        if _synthetic_user_row(content):
-            continue
-        remaining = _LEAN_USER_MESSAGES_BUDGET_CHARS - used
-        if remaining <= 0:
-            break
-        text = content.strip()
-        if len(text) > remaining and remaining <= ELISION_MARKER_MAX_LEN:
-            break  # no room for marker + content: a marker-only quote would overshoot the budget
-        text = elide(text, min(_LEAN_USER_MESSAGE_MAX_CHARS, remaining))
-        collected.append("> " + text.replace("\n", "\n> "))
-        used += len(text)
-    if not collected:
-        return ""
-    return (
-        "\n\n" + _LEAN_USER_MESSAGES_HEADING + "\n"
-        + "\n\n".join(collected)
-        + "\n(Every real user message from the compacted region, quoted "
-        "verbatim. These are the user's actual words and override any "
-        "paraphrase of them above.)"
-    )
-
-
 def _build_recovery_footer(session_id: str, region_len: int) -> str:
     """Deterministic pointer to the compacted region in session history.
     state.db keeps every pre-compaction message; naming the session_search re-access path lets the model
@@ -1373,21 +1320,9 @@ def _pending_tool_round(messages: list[dict[str, Any]]) -> range:
     return range(start, end)
 
 
-def _part_text(item: Any) -> Optional[str]:
-    """Text of a content part: the string itself, a dict's ``text``, else None."""
-    return item if isinstance(item, str) else item.get("text") if isinstance(item, dict) else None
-
-
 def _with_part_text(item: Any, text: str) -> Any:
     """Copy of a content part carrying ``text`` (string parts become the text itself)."""
     return {**item, "text": text} if isinstance(item, dict) else text
-
-
-def _content_text_for_contains(content: Any) -> str:
-    """Return a best-effort text view of message content (for substring checks only)."""
-    if isinstance(content, list):
-        return "\n".join(t for t in map(_part_text, content) if isinstance(t, str) and t)
-    return "" if content is None else content if isinstance(content, str) else str(content)
 
 
 # Gateway reply pointer prepended to a user turn (gateway/run_inbound.py
@@ -3400,8 +3335,6 @@ class ContextCompressor(
                     except Exception:
                         parsed = args
                     _collect_paths_from_jsonish(parsed, relevant_files)
-        from agent.conversation_compression import _is_real_user_message
-
         for msg in turns_to_summarize:
             role = msg.get("role", "unknown")
             content = msg.get("content")
@@ -4759,8 +4692,6 @@ Write only the summary body. Do not include any preamble or prefix."""
         if carrier_idx < 0:
             # No handoff was emitted — nothing reordered the instruction.
             return compressed
-
-        from agent.conversation_compression import _is_real_user_message
 
         for msg in compressed[carrier_idx + 1:]:
             if self._is_actionable_user_turn(msg) and _is_real_user_message(msg):
