@@ -37,6 +37,9 @@ from agent.context_compressor_summary import SummaryDispatchMixin
 from agent.context_compressor_prompt_rules import EPISTEMIC_STANCE_RULE, UNVERIFIED_HYPOTHESES_SECTION, _display_text, _quote_safe_focus_topic, _today_for_prompt
 from agent.context_compressor_clarify import CLARIFY_SUMMARY_PREFIX, _sum_clarify, is_clarify_summary, kept_clarify_answers
 from agent.context_compressor_retry import retryable_user_text, typed_prompt_content
+from agent.context_compressor_handoff_layout import (
+    _INFLIGHT_TASK_REPLAY_HEADER, _MERGED_PRIOR_CONTEXT_HEADER, _MERGED_SUMMARY_DELIMITER, _SUMMARY_END_MARKER,
+    handoff_as_prior_context, kept_row_is_users, split_at_handoff_end)
 from agent.context_compressor_tail import (
     demote_stale_tail_tools, lean_tail_budget, is_demoted_stub, skill_view_names_by_call_id, tail_cut_pricer,
     elide_keeping_skill_safety_rule, with_skill_safety_rule, without_skill_safety_rule, tail_cut_progress_floor,
@@ -510,29 +513,6 @@ def _prune_stale_reasoning_replay(messages: list[dict[str, Any]]) -> int:
         pruned.update(drop_shadowed_checkpoints(messages, key, before=last_user_idx))
     return len(pruned)
 
-
-# Explicit end boundary: weak models otherwise read quoted headers as fresh
-# user input or replay an assistant-role summary as their own output.
-_SUMMARY_END_MARKER = "--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---"
-
-# Merged-into-tail case: prior tail content is kept BEFORE the summary inside
-# these delimiters, so the summary prefix is not at content start.
-_MERGED_PRIOR_CONTEXT_HEADER = "[PRIOR CONTEXT — for reference only; not a new message]"
-_MERGED_SUMMARY_DELIMITER = "[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]"
-
-# Prefixes the copy of a still-running user task that compaction re-states after
-# the handoff boundary (#100818). A cron run's only user turn is the job prompt
-# in the protected head, so compaction leaves it BEFORE the summary — and
-# SUMMARY_PREFIX tells the model to do nothing when no user message follows.
-# When the task is merged onto a carrier (the carrier ends the list, so a
-# standalone user row would break alternation), the header right after the
-# summary end marker is what ContextCompressor._has_merged_inflight_replay
-# detects -- from content alone, so it survives SessionDB reload.
-_INFLIGHT_TASK_REPLAY_HEADER = (
-    "[STILL IN PROGRESS — this is the active request, restated after the "
-    "compaction boundary because it was not finished yet. Continue it; do not "
-    "start over.]"
-)
 
 _SALVAGE_SUMMARY_MAX_CHARS = 8_000
 _SALVAGE_KEEP_RECENT_TOOLS = 2
@@ -4482,7 +4462,7 @@ Write only the summary body. Do not include any preamble or prefix."""
 
     @classmethod
     def _is_real_user_turn(cls, message: dict[str, Any]) -> bool:
-        """Actionable user turn that is not synthetic scaffolding — the row test both index scans share.
+        """Actionable user turn that is not synthetic scaffolding.
 
         Weaker than ``agent.conversation_compression._is_real_user_message``, which also rejects
         metadata-flagged scaffolding this pair cannot see; use that one when the question is
@@ -4491,11 +4471,17 @@ Write only the summary body. Do not include any preamble or prefix."""
         return cls._is_actionable_user_turn(message) and not cls._is_synthetic_compression_user_turn(message)
 
     @classmethod
+    def _is_anchor_turn(cls, message: dict[str, Any]) -> bool:
+        """The row test both index scans share: ``_is_real_user_turn`` without the runtime rows it lets through
+        (the late language-server note, a flagged row)."""
+        return cls._is_real_user_turn(message) and not is_user_role_scaffolding(message)
+
+    @classmethod
     def _real_user_indices_desc(cls, messages: list[dict[str, Any]], head_end: int) -> list[int]:
         """Newest-first indices of actionable, non-synthetic user turns at or after *head_end* (no handoffs/blank echoes)."""
         return [
             i for i in range(len(messages) - 1, head_end - 1, -1)
-            if cls._is_real_user_turn(messages[i])
+            if cls._is_anchor_turn(messages[i])
         ]
 
     def _find_last_user_message_idx(self, messages: list[dict[str, Any]], head_end: int) -> int:
@@ -4503,7 +4489,7 @@ Write only the summary body. Do not include any preamble or prefix."""
         # Early-exit generator: callers want the newest hit only, and collecting every index
         # (``_real_user_indices_desc``) costs a full backward scan per call.
         return next(
-            (i for i in range(len(messages) - 1, head_end - 1, -1) if self._is_real_user_turn(messages[i])),
+            (i for i in range(len(messages) - 1, head_end - 1, -1) if self._is_anchor_turn(messages[i])),
             -1,
         )
 
@@ -4583,15 +4569,7 @@ Write only the summary body. Do not include any preamble or prefix."""
         """
         if not cls._is_context_summary_message(message):
             return ""
-        text = _content_text_for_contains(message.get("content"))
-        if text.lstrip().startswith(_MERGED_PRIOR_CONTEXT_HEADER):
-            # A merged-into-tail carrier can embed an older carrier (marker + replay) in its prior
-            # context, ahead of the new summary's own marker: the LAST marker is the boundary.
-            _, boundary, remainder = text.rpartition(_SUMMARY_END_MARKER)
-        else:
-            # The summary leads, so a kept row's text follows its marker and may quote a whole handoff:
-            # only the header directly behind that first marker is the runtime's.
-            _, boundary, remainder = text.partition("\n" + _SUMMARY_END_MARKER)
+        _, boundary, remainder = split_at_handoff_end(message.get("content"))
         rest = remainder.lstrip()
         if not boundary or not rest.startswith(_INFLIGHT_TASK_REPLAY_HEADER):
             return ""
@@ -4614,8 +4592,7 @@ Write only the summary body. Do not include any preamble or prefix."""
         message that still has ``tool_calls`` outstanding means the run was
         interrupted mid-task and the instruction is still owed an answer.
 
-        Handoff carriers and synthetic scaffolding rows are excluded via the
-        same filter pair as ``_find_last_user_message_idx``, so an idle session
+        Handoff carriers and runtime rows are excluded, so an idle session
         whose only user-role row is an inherited summary yields ``None`` and is
         never re-animated (#80622).
         """
@@ -4699,10 +4676,10 @@ Write only the summary body. Do not include any preamble or prefix."""
                 return compressed
 
         carrier = compressed[carrier_idx]
-        carrier_text = _content_text_for_contains(carrier.get("content"))
-        if _SUMMARY_END_MARKER not in carrier_text:
+        _, boundary, behind = split_at_handoff_end(carrier.get("content"))
+        if not boundary:
             return compressed
-        if carrier_text.split(_SUMMARY_END_MARKER, 1)[1].strip():
+        if behind.strip() and kept_row_is_users(carrier, behind.strip()):
             # The _force_user_leading layout keeps the live request on the
             # carrier itself, after the marker. Already actionable.
             return compressed
@@ -4793,6 +4770,8 @@ Write only the summary body. Do not include any preamble or prefix."""
             # header after its end marker lets _has_merged_inflight_replay
             # (used by _ensure_compressed_has_user_turn) see intent as present
             # instead of inserting a second copy of the same request.
+            if behind.strip():  # a runtime row's text there: a header behind it would not be read
+                carrier["content"] = handoff_as_prior_context(carrier.get("content"))
             carrier["content"] = _append_text_to_content(
                 carrier.get("content"),
                 "\n\n" + _INFLIGHT_TASK_REPLAY_HEADER + "\n" + task_text,
@@ -4810,10 +4789,9 @@ Write only the summary body. Do not include any preamble or prefix."""
     ) -> int:
         """Keep the last N actionable user messages in the tail; n <= 1 delegates to the single-message method.
 
-        Only REAL actionable user turns count toward N — the collector uses the same
-        ``_is_actionable_user_turn`` / ``_is_synthetic_compression_user_turn`` pair as
+        Only REAL actionable user turns count toward N — the collector uses the same ``_is_anchor_turn`` as
         ``_find_last_user_message_idx``, so blank platform echoes, compaction handoffs, continuation
-        markers, and todo-snapshot rows never consume a slot (#69291 bug class).
+        markers, runtime notes and todo-snapshot rows never consume a slot (#69291 bug class).
         A user message is already a clean boundary — there is no tool_call/result group that spans across
         it, so ``_align_boundary_backward`` is intentionally NOT called. Calling it can pull the cut past
         the user message into the preceding assistant(tool_calls)→tool group and split it (#22566).

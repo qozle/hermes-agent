@@ -388,6 +388,7 @@ def _merge_assistant_into(prev: dict, msg: dict) -> bool:
     """Fold consecutive assistant *msg* into *prev* (union tool_calls, concat text). Returns whether *msg*'s
     text survives: multimodal (list) content is never joined."""
     from agent.context_compressor import _DB_PERSISTED_MARKER
+    from agent.context_compressor_handoff_layout import join_handoff_reply
 
     prev_calls = list(prev.get("tool_calls") or [])
     new_calls = list(msg.get("tool_calls") or [])
@@ -422,7 +423,9 @@ def _merge_assistant_into(prev: dict, msg: dict) -> bool:
     new_content = msg.get("content")
     content_rewritten = False
     text_kept = not new_content  # nothing to lose
-    if isinstance(prev_content, str) and isinstance(new_content, str):
+    if (joined := join_handoff_reply(prev, msg)) is not None:  # keeps a handoff readable as one
+        prev["content"], content_rewritten, text_kept = joined, joined != prev_content, True
+    elif isinstance(prev_content, str) and isinstance(new_content, str):
         text_kept = True
         joined = "\n".join(p for p in (prev_content.strip(), new_content.strip()) if p)
         prev["content"] = joined
@@ -662,7 +665,7 @@ def _prune_unanswered_tool_calls(messages: list[dict]) -> tuple[list[dict], int]
 
 def _merge_consecutive_users(messages: list[dict]) -> tuple[list[dict], int]:
     """Pass 3: merge consecutive plain-text user messages (no user input lost)."""
-    from agent.context_compressor import _DB_PERSISTED_MARKER, split_user_originated_turn
+    from agent.context_compressor import _DB_PERSISTED_MARKER, COMPRESSED_SUMMARY_METADATA_KEY, split_user_originated_turn
     from agent.conversation_compression_archive import MERGED_DURABLE_ROWS
     from agent.conversation_compression_scaffolding import note_folded_user_row
     from hermes_state import SessionDB
@@ -679,8 +682,8 @@ def _merge_consecutive_users(messages: list[dict]) -> tuple[list[dict], int]:
             prev is not None and prev.get("role") == "user"
             and isinstance(msg, dict) and msg.get("role") == "user"
             # A summary carrier followed by a new user row is a deliberate durable shape after
-            # retry/rewind; never mutate the persisted carrier (sanitizers merge copies later).
-            and split_user_originated_turn(prev)[0] is None
+            # retry/rewind; never mutate the persisted carrier. A marked handoff is not folded in either: its mark is lost.
+            and split_user_originated_turn(prev)[0] is None and not msg.get(COMPRESSED_SUMMARY_METADATA_KEY)
             # A /steer row that ended the previous run is already persisted; merging the next
             # prompt into it would rewrite it in place and re-break replay parity.
             and prev.get("display_kind") != STEER_DISPLAY_KIND

@@ -13,17 +13,22 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from agent.agent_runtime_helpers import _merge_consecutive_users
+from agent.agent_runtime_helpers import (
+    _merge_consecutive_assistants, _merge_consecutive_users, repair_message_sequence)
 from agent.context_compressor import (
     _INFLIGHT_TASK_REPLAY_HEADER,
     _MERGED_PRIOR_CONTEXT_HEADER,
     _MERGED_SUMMARY_DELIMITER,
     _SUMMARY_END_MARKER,
+    COMPRESSED_SUMMARY_HAS_USER_TURN_KEY,
     COMPRESSED_SUMMARY_METADATA_KEY,
     LEGACY_SUMMARY_PREFIX,
+    MAX_ITERATIONS_SUMMARY_REQUEST,
     SUMMARY_PREFIX,
     ContextCompressor,
+    _append_text_to_content,
     _build_verbatim_user_section,
+    _content_text_for_contains,
     _restated_request_text,
     split_user_originated_turn,
 )
@@ -52,6 +57,7 @@ REQUEST = "please sort the walnut ledger"
 OTHER = "please feed the copper ferret"
 TODO = f"{TODO_INJECTION_HEADER}\n- [ ] sort"
 MARK = COMPRESSED_SUMMARY_METADATA_KEY
+HAS_TURN = COMPRESSED_SUMMARY_HAS_USER_TURN_KEY
 
 _HANDOFF = f"{SUMMARY_PREFIX}\nolder work\n\n{_SUMMARY_END_MARKER}"
 _MERGED_HANDOFF = (
@@ -566,3 +572,236 @@ def test_every_load_carries_the_mark_and_no_provider_sees_it(agent_db):
         moa_config=None, active_system_prompt="SYSTEM")
     for transport in (ChatCompletionsTransport, AnthropicTransport, BedrockTransport, ResponsesApiTransport):
         assert MARK not in json.dumps(transport().convert_messages(sent), default=str), transport.__name__
+
+
+# --- an older, finished request never comes back ---------------------------------------------
+
+OLD_REQUEST = "please water the tin fern"
+_PAST = f"{SUMMARY_PREFIX}\nolder work"
+
+
+def _session_with_a_finished_request(*rows) -> list[dict]:
+    return [
+        {"role": "system", "content": "sys"}, _user(OLD_REQUEST), {"role": "assistant", "content": "Done."},
+        *_long_run()[:20], _user(REQUEST), *_long_run(40), *rows,
+    ]
+
+
+def _compressor_at(first: int, last: int, tail: int) -> ContextCompressor:
+    with patch("agent.context_compressor.get_model_context_length", return_value=100_000):
+        compressor = ContextCompressor(model="test", quiet_mode=True, protect_first_n=first, protect_last_n=last)
+    compressor.tail_token_budget = tail
+    return compressor
+
+
+def _compacted(history: list[dict], compressor: ContextCompressor) -> list[dict]:
+    compressed = _compress([dict(row) for row in history], compressor)
+    _ensure_compressed_has_user_turn(history, compressed)
+    return compressed
+
+
+def _active(messages: list[dict]) -> str:
+    """The request the next compaction takes as unfinished."""
+    task = ContextCompressor._find_inflight_user_task(messages)
+    return ContextCompressor._merged_inflight_replay_text(task) or _restated_request_text(task["content"])
+
+
+@pytest.mark.parametrize("load", [False, True], ids=["repaired-in-place", "repaired-on-load"])
+@pytest.mark.parametrize("row", [_notice, _note_row], ids=["notice", "lsp-note"])
+def test_the_alternation_repair_keeps_the_handoff_it_joins_behind_a_reply(row, load, tmp_path):
+    compressor = _compressor_at(2, 2, 100)
+    compressed = _compacted(_session_with_a_finished_request(row(), *_round(99)), compressor)
+
+    if load:
+        db = SessionDB(tmp_path / "state.db")
+        db.create_session("s", source="cli")
+        db.replace_messages("s", compressed)
+        repaired = db.get_messages_as_conversation("s", repair_alternation=True)
+        db.close()
+    else:
+        repaired = [{k: v for k, v in message.items() if k != "_db_persisted"} for message in compressed]
+        repair_message_sequence(None, repaired)
+
+    [handoff] = [m for m in repaired if ContextCompressor._is_context_summary_message(m)]
+    assert "Done." in handoff["content"]  # the repair did join the reply and the handoff
+    assert _active(repaired) == REQUEST
+    assert _active(_compacted([*repaired, *_long_run(300)], compressor)) == REQUEST
+
+
+def test_two_compactions_with_the_note_keep_the_live_request():
+    compressor = _compressor_at(1, 1, 2000)
+    first = _compacted(_session_with_a_finished_request(_note_row()), compressor)
+
+    assert _active(first) == REQUEST
+    assert _active(_compacted([*first, *_long_run(300)], compressor)) == REQUEST
+
+
+@pytest.mark.parametrize("body", [
+    f"Here is the example:\n{_BLOCK}", f"The marker is {_SUMMARY_END_MARKER} ok",
+], ids=["quoted-block", "bare-end-marker"])
+def test_a_reply_that_quotes_an_end_marker_does_not_stop_the_restatement(body):
+    compressor = _compressor_at(2, 1, 50)
+    reply = _round(900)
+    reply[0]["content"] = body
+
+    first = _compacted(_session_with_a_finished_request(*reply, _notice()), compressor)
+
+    assert any(m.get(MARK) and body in m["content"] for m in first)  # the summary was merged into the reply
+    assert _active(first) == REQUEST
+    assert _active(_compacted([*first, *_long_run(300)], compressor)) == REQUEST
+
+
+def test_the_tail_is_not_anchored_on_the_note():
+    messages = [{"role": "system", "content": "sys"}, _user(REQUEST), *_round(0), _note_row(), *_round(1)]
+
+    assert _compressor()._find_last_user_message_idx(messages, 1) == 1
+    assert ContextCompressor._real_user_indices_desc(messages, 1) == [1]
+
+
+def _leading_carrier(kept: dict) -> dict:
+    """``kept`` with the summary merged in front of it."""
+    row = dict(kept)
+    _compressor()._merge_summary_into_tail_row(row, _PAST, "user", True)
+    return row
+
+
+def _restated_onto(carrier: dict) -> dict:
+    [row] = _compressor()._reappend_inflight_user_task([carrier], _user(REQUEST))
+    return row
+
+
+@pytest.mark.parametrize("kept", [
+    _note_row, _notice, lambda: _user(MAX_ITERATIONS_SUMMARY_REQUEST), lambda: _user(OTHER, display_kind="hidden"),
+    lambda: _notice(body=_QUOTE_MID), lambda: _user(f"[IMPORTANT: Background process 1 finished]\n{_QUOTE_MID}"),
+], ids=["lsp-note", "typed-notice", "runtime-nudge", "hidden-before-the-merge", "typed-notice-quoting",
+        "process-notice-quoting"])
+def test_runtime_text_behind_the_marker_does_not_stop_the_restatement(kept):
+    text = kept()["content"]
+
+    row = _restated_onto(_leading_carrier(kept()))
+
+    assert ContextCompressor._merged_inflight_replay_text(row) == REQUEST
+    moved = text.strip().replace(_MERGED_SUMMARY_DELIMITER, "[quoted: end of prior context]")
+    assert moved in row["content"] and row["role"] == "user"
+    unwrapped = ContextCompressor._strip_context_summary_handoff_message(row)
+    assert unwrapped["content"] == moved and unwrapped.get("display_kind") == kept().get("display_kind")
+
+
+def test_parts_behind_the_marker_are_kept_when_the_request_follows_them():
+    picture = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+    note = {"role": "user", "content": [{"type": "text", "text": _note()}, picture]}
+
+    row = _restated_onto(_leading_carrier(note))
+
+    assert picture in row["content"]
+    assert ContextCompressor._merged_inflight_replay_text(row) == REQUEST
+    assert ContextCompressor._strip_summary_prefix(_content_text_for_contains(row["content"])) == "older work"
+
+
+def _hidden_by_the_summary() -> dict:
+    return {**_leading_carrier(_user(OTHER)), "display_kind": "hidden"}
+
+
+@pytest.mark.parametrize("carrier", [
+    lambda: _leading_carrier(_user(OTHER)), lambda: _leading_carrier(_user(f"what is this?\n{_BLOCK}")),
+    _hidden_by_the_summary,
+], ids=["their-message", "their-pasted-block", "typed-hidden-with-the-summary"])
+def test_the_users_own_message_behind_the_marker_is_left_as_the_request(carrier):
+    # GATE: no-fail-at-base -- the layout that already holds their message must stay untouched.
+    before = carrier()
+
+    assert _restated_onto(dict(before))["content"] == before["content"]
+
+
+def test_a_marker_quoted_in_the_prior_context_does_not_stop_the_restatement():
+    row = _user(f"the marker is {_SUMMARY_END_MARKER} ok")
+    _compressor()._merge_summary_into_tail_row(row, _PAST, "user", False)
+
+    assert ContextCompressor._merged_inflight_replay_text(_restated_onto(row)) == REQUEST
+
+
+def _standalone_handoff() -> dict:
+    return {"role": "assistant", "content": f"{_PAST}\n\n{_SUMMARY_END_MARKER}", MARK: True, HAS_TURN: True}
+
+
+def _merged_handoff(content="Working.") -> dict:
+    row = {"role": "assistant", "content": content}
+    _compressor()._merge_summary_into_tail_row(row, _PAST, "assistant", False)
+    row[HAS_TURN] = True
+    return row
+
+
+def _holding_the_request(row: dict) -> dict:
+    row["content"] = _append_text_to_content(row["content"], f"\n\n{_INFLIGHT_TASK_REPLAY_HEADER}\n{REQUEST}")
+    return row
+
+
+_HANDOFF_SHAPES = {
+    "summary-leads": _standalone_handoff,
+    "summary-follows": _merged_handoff,
+    "parts": lambda: _merged_handoff([{"type": "text", "text": "Working."}]),
+}
+
+
+@pytest.mark.parametrize("reply_first", [True, False], ids=["reply-first", "handoff-first"])
+@pytest.mark.parametrize("shape", _HANDOFF_SHAPES.values(), ids=_HANDOFF_SHAPES)
+def test_a_reply_joined_with_a_handoff_leaves_it_one(shape, reply_first):
+    rows = [{"role": "assistant", "content": _QUOTE_MID}, _holding_the_request(shape())]
+
+    [joined] = _merge_consecutive_assistants(rows if reply_first else rows[::-1])[0]
+
+    text = _content_text_for_contains(joined["content"])
+    assert joined[MARK] and joined[HAS_TURN] is True
+    assert ContextCompressor._merged_inflight_replay_text(joined) == REQUEST
+    assert ContextCompressor._strip_summary_prefix(text) == "older work"  # not the summary the reply quotes
+    assert "Here is the format example you asked for:" in text
+    assert ("Working." in text) == (shape is not _standalone_handoff)
+
+
+@pytest.mark.parametrize("reply_first", [True, False], ids=["reply-first", "handoff-first"])
+def test_a_joined_reply_cannot_plant_a_request_on_a_handoff_that_holds_none(reply_first):
+    rows = [{"role": "assistant", "content": _QUOTED_TAIL}, _merged_handoff()]
+
+    [joined] = _merge_consecutive_assistants(rows if reply_first else rows[::-1])[0]
+
+    assert ContextCompressor._is_context_summary_message(joined)
+    assert not ContextCompressor._has_merged_inflight_replay(joined)
+
+
+def test_a_reply_with_parts_is_kept_beside_a_handoff_with_text():
+    picture = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+    rows = [_holding_the_request(_standalone_handoff()), {"role": "assistant", "content": [picture]}]
+
+    [joined] = _merge_consecutive_assistants(rows)[0]
+
+    assert picture in joined["content"]
+    assert ContextCompressor._merged_inflight_replay_text(joined) == REQUEST
+
+
+@pytest.mark.parametrize("shape", _HANDOFF_SHAPES.values(), ids=_HANDOFF_SHAPES)
+def test_a_tool_call_joined_ahead_of_a_handoff_leaves_it_one(shape):
+    call = _round(1)[0]
+    call["content"] = None
+    handoff = _holding_the_request(shape())
+
+    [joined] = _merge_consecutive_assistants([call, dict(handoff)])[0]
+
+    assert joined["content"] == handoff["content"] and joined["tool_calls"] == call["tool_calls"]
+    assert ContextCompressor._merged_inflight_replay_text(joined) == REQUEST
+
+
+def test_the_request_survives_a_join_of_two_handoffs():
+    rows = [_holding_the_request(_standalone_handoff()), _standalone_handoff()]
+
+    [joined] = _merge_consecutive_assistants(rows)[0]
+
+    assert ContextCompressor._merged_inflight_replay_text(joined) == REQUEST
+
+
+@pytest.mark.parametrize("ahead", [_notice, lambda: _user(REQUEST)], ids=["notice", "their-message"])
+def test_the_alternation_repair_never_folds_a_marked_handoff_into_a_user_row(ahead):
+    rows = [ahead(), _user(_MERGED_HANDOFF, **{MARK: True})]
+
+    joined = _merge_consecutive_users(rows)[0]
+
+    assert len(joined) == 2 and ContextCompressor._is_context_summary_message(joined[-1])
