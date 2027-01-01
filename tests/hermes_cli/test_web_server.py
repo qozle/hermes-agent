@@ -2311,7 +2311,7 @@ CONFIG_SCHEMA = ProviderConfigSchema(
                 "compacted-carrier-display",
                 "assistant",
                 assistant_carrier,
-                timestamp=125.0,
+                timestamp=125.0, _compressed_summary=True,
             )
             active_id = db.get_messages("compacted-carrier-display")[0]["id"]
         finally:

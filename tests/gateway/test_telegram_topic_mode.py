@@ -267,7 +267,7 @@ async def test_topic_restore_quote_unwraps_merged_assistant_carrier(tmp_path):
         f"{HISTORICAL_TASK_HEADING}\nold work\n\n"
         f"{_SUMMARY_END_MARKER}"
     )
-    db.append_message("restorable", "assistant", carrier)
+    db.append_message("restorable", "assistant", carrier, _compressed_summary=True)
     runner = _make_runner(session_db=db)
 
     result = await runner._restore_telegram_topic_session(

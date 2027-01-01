@@ -49,7 +49,7 @@ class TestIsSummaryItemCanonical:
         assert _is_summary_item({"role": "assistant", "content": _standalone_summary_content()}) is True
 
     def test_merged_content_detected_without_metadata(self):
-        assert _is_summary_item({"role": "assistant", "content": _merged_summary_content()}) is True
+        assert _is_summary_item({"role": "user", "content": _merged_summary_content()}) is True
 
     def test_malformed_inputs_are_not_summaries(self):
         assert _is_summary_item(None) is False

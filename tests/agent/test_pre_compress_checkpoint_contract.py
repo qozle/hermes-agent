@@ -306,11 +306,11 @@ def test_checkpoint_blocked_error_is_prefixed_and_typed():
 
 
 def test_compressed_summary_marker_survives_restart_via_resume_history(tmp_path):
-    """The persistent marker reaches the resumed model history — and only it.
+    """The persistent marker reaches every reloaded history, on the marked row only.
 
-    ``get_messages_as_conversation`` keeps its existing marker-free contract;
-    the resume path carries ``_compressed_summary`` so checkpoint providers
-    keep excluding derivative summaries after a process restart.
+    The resume path and ``get_messages_as_conversation`` both carry
+    ``_compressed_summary``, so checkpoint providers keep excluding derivative
+    summaries after a process restart.
     """
     from hermes_state import SessionDB
 
@@ -328,7 +328,7 @@ def test_compressed_summary_marker_survives_restart_via_resume_history(tmp_path)
     assert "_compressed_summary" not in by_content["durable user evidence"]
 
     plain = reopened.get_messages_as_conversation("s1")
-    assert all("_compressed_summary" not in m for m in plain)
+    assert [m.get("_compressed_summary") for m in plain] == [None, True]
 
 
 def test_live_replay_preserves_summary_boundary_without_changing_display(tmp_path):
@@ -353,7 +353,7 @@ def test_live_replay_preserves_summary_boundary_without_changing_display(tmp_pat
     assert replay[0].get("_compressed_summary") is True
     assert all("_compressed_summary" not in m for m in replay[1:])
     assert reopened.get_messages_as_conversation("summary-replay") == display_before
-    assert all("_compressed_summary" not in m for m in display_before)
+    assert [m.get("_compressed_summary") for m in display_before] == [True, None, None]
     plain = reopened.get_messages_as_conversation("plain-replay", repair_alternation=True)
     assert [m["content"] for m in plain] == ["First request\n\nSecond request"]
     assert all("_compressed_summary" not in m for m in plain)

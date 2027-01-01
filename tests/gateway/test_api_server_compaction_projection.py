@@ -100,7 +100,7 @@ class TestMessageProjection:
         projected = APIServerAdapter._message_response(
             _row(
                 "assistant",
-                MERGED_CARRIER,
+                MERGED_CARRIER, _compressed_summary=True,
                 tool_calls=[{"id": "prior-call"}],
                 finish_reason="tool_calls",
             )
@@ -154,7 +154,7 @@ class TestSummaryRecognizer:
         "message",
         [
             _row("user", STANDALONE_SUMMARY),
-            _row("assistant", MERGED_CARRIER),
+            _row("assistant", MERGED_CARRIER, _compressed_summary=True),
             _row("assistant", "metadata-only", **{COMPRESSED_SUMMARY_METADATA_KEY: True}),
         ],
     )
@@ -172,7 +172,7 @@ class TestTurnTranscriptProjection:
                 {"role": "user", "content": REAL_USER},
                 {"role": "assistant", "content": "checking the controller"},
                 _row("user", STANDALONE_SUMMARY),
-                _row("assistant", MERGED_CARRIER),
+                _row("assistant", MERGED_CARRIER, _compressed_summary=True),
                 {"role": "assistant", "content": "the controller is ready"},
             ],
             "final_response": "the controller is ready",
@@ -223,7 +223,7 @@ class TestMessagesEndpointProjection:
             session_id,
             [
                 _row("user", STANDALONE_SUMMARY),
-                _row("assistant", MERGED_CARRIER),
+                _row("assistant", MERGED_CARRIER, _compressed_summary=True),
                 _row("user", REAL_USER),
             ],
         )

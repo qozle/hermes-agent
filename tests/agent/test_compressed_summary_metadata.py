@@ -130,15 +130,15 @@ class TestClassifyAgreesWithPredicatesOnLiveEmissions:
             message.get("content")
         )
         assert (kind is not None) == detected
-        # is_compaction_summary_message also honors the metadata flag, so it
-        # must detect every message classify flags — and on a flag-stripped
-        # copy (the DB-reload shape) content classification alone must carry.
+        # is_compaction_summary_message also honors the metadata flag, so it must detect every
+        # message classify flags. Without the flag an assistant row counts only when it opens as
+        # a handoff does, since a reply can quote one further down.
         assert is_compaction_summary_message(message) is True
         stripped = {
             k: v for k, v in message.items()
             if k != COMPRESSED_SUMMARY_METADATA_KEY
         }
-        assert is_compaction_summary_message(stripped) == (kind is not None)
+        assert is_compaction_summary_message(stripped) == (kind == "standalone" or message["role"] != "assistant")
         return kind
 
     def test_merged_emission_classifies_merged_and_predicates_agree(self):
