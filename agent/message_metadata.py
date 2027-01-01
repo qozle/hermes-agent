@@ -218,7 +218,8 @@ def mark_inflight_restatement(msg: MutableMapping[str, Any]) -> None:
     _set_display_metadata_key(msg, INFLIGHT_TASK_RESTATEMENT, True)
 
 
-# The late language-server note with the person's next message merged behind it: it opens as the note does.
+# The person's words and runtime text joined into one row: neither a language-server note it may open with
+# nor a handoff the runtime text quotes speaks for the row.
 HOLDS_OWNER_TEXT = "holds_owner_text"
 # A row already typed ``hidden`` when a summary was merged into it: unwrapping the summary keeps it hidden.
 HIDDEN_BEFORE_SUMMARY_MERGE = "hidden_before_summary_merge"

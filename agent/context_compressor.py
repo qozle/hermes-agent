@@ -42,9 +42,10 @@ from agent.context_compressor_tail import (
     elide_keeping_skill_safety_rule, with_skill_safety_rule, without_skill_safety_rule, tail_cut_progress_floor,
 )
 from agent.context_compressor_telemetry import CompressionTelemetryMixin
-from agent.conversation_compression_scaffolding import is_typed_runtime_row, is_user_role_scaffolding, opens_as_scaffolding
+from agent.conversation_compression_scaffolding import (
+    is_typed_runtime_row, is_user_role_scaffolding, opens_as_scaffolding, without_leading_timestamp)
 from agent.error_classifier import ClassifiedError, FailoverReason, classify_api_error
-from agent.message_metadata import hidden_before_summary_merge, mark_hidden_before_summary_merge
+from agent.message_metadata import hidden_before_summary_merge, holds_owner_text, mark_hidden_before_summary_merge
 from agent.micro_compaction import MicroCompactionMixin
 from agent.prompt_builder import STEER_DISPLAY_KIND
 from agent.model_metadata import (
@@ -1401,15 +1402,15 @@ _GATEWAY_REPLY_POINTER_RE = re.compile(
 
 
 def _restated_request_text(content: Any) -> str:
-    """A user turn's text, stripped, after the last in-flight replay header if present.
+    """A user turn's text, stripped, without the in-flight replay header it opens with.
 
-    A request restated by an earlier compaction carries the replay header (and possibly the
-    old summary) before it; the text after the last header is the request itself, so a task
-    that survives several cycles never stacks headers or drags an old summary along.
+    A row restated by an earlier compaction opens with the header, so a task that survives several
+    cycles never stacks headers. A header further down is quoted text; a handoff's own is read by
+    ``ContextCompressor._merged_inflight_replay_text``.
     """
     text = _content_text_for_contains(content).strip()
-    if _INFLIGHT_TASK_REPLAY_HEADER in text:
-        text = text.rsplit(_INFLIGHT_TASK_REPLAY_HEADER, 1)[1].strip()
+    while (bare := without_leading_timestamp(text)).startswith(_INFLIGHT_TASK_REPLAY_HEADER):
+        text = bare.removeprefix(_INFLIGHT_TASK_REPLAY_HEADER).strip()
     return text
 
 
@@ -3406,9 +3407,7 @@ class ContextCompressor(
             content = msg.get("content")
             text = _compact_fallback_turn(_typed_user_text(content) if role == "user" and isinstance(content, str) else content)
             _collect_path_mentions(text, relevant_files)
-            # An image-only row has no words to test and stays the person's.
-            synthetic_user = (role == "user" and bool(_content_text_for_contains(content).strip())
-                              and not _is_real_user_message(msg))
+            synthetic_user = role == "user" and not _is_real_user_message(msg)
             tool_names = [_extract_tool_call_name_and_args(tc)[0] for tc in (msg.get("tool_calls") or [])] if role == "assistant" else []
             turn_text = text
             if tool_names:
@@ -4215,8 +4214,8 @@ Write only the summary body. Do not include any preamble or prefix."""
     @classmethod
     def _is_context_summary_message(cls, message: Any) -> bool:
         """True for a handoff: by the runtime's mark, else by its text. A tool row counts by the mark only (its
-        result can quote one). An assistant, typed or scaffolding row without the mark must also open as a
-        handoff does, since each can quote one further down."""
+        result can quote one). An assistant, typed, scaffolding or joined row without the mark must also open
+        as a handoff does, since each can quote one further down."""
         if cls._has_compressed_summary_metadata(message):
             return True
         if not isinstance(message, dict) or message.get("role") == "tool":
@@ -4227,7 +4226,8 @@ Write only the summary body. Do not include any preamble or prefix."""
             return _content_text_for_contains(content).lstrip().startswith((SUMMARY_PREFIX, *_HISTORICAL_SUMMARY_PREFIXES))
         if not cls._is_context_summary_content(content):
             return False
-        if message.get("role") != "user" or not (is_typed_runtime_row(message) or opens_as_scaffolding(message)):
+        if message.get("role") != "user" or not (
+                is_typed_runtime_row(message) or holds_owner_text(message) or opens_as_scaffolding(message)):
             return True
         text = _content_text_for_contains(content).lstrip()
         return cls._starts_with_summary_prefix(text) or text.startswith(_MERGED_PRIOR_CONTEXT_HEADER)
@@ -4638,13 +4638,18 @@ Write only the summary body. Do not include any preamble or prefix."""
 
     @classmethod
     def _has_merged_inflight_replay(cls, message: Any) -> bool:
-        """Recognize the active request on a handoff, including after DB reload.
+        """Recognize the active request on a handoff, including after DB reload."""
+        return bool(cls._merged_inflight_replay_text(message))
+
+    @classmethod
+    def _merged_inflight_replay_text(cls, message: Any) -> str:
+        """The request restated on a handoff, or ``""``.
 
         The replay header counts only right behind the handoff's own end marker;
         a request quoted inside the historical summary or a kept row does not.
         """
         if not cls._is_context_summary_message(message):
-            return False
+            return ""
         text = _content_text_for_contains(message.get("content"))
         if text.lstrip().startswith(_MERGED_PRIOR_CONTEXT_HEADER):
             # A merged-into-tail carrier can embed an older carrier (marker + replay) in its prior
@@ -4655,11 +4660,9 @@ Write only the summary body. Do not include any preamble or prefix."""
             # only the header directly behind that first marker is the runtime's.
             _, boundary, remainder = text.partition("\n" + _SUMMARY_END_MARKER)
         rest = remainder.lstrip()
-        return bool(
-            boundary
-            and rest.startswith(_INFLIGHT_TASK_REPLAY_HEADER)
-            and rest.removeprefix(_INFLIGHT_TASK_REPLAY_HEADER).strip()
-        )
+        if not boundary or not rest.startswith(_INFLIGHT_TASK_REPLAY_HEADER):
+            return ""
+        return _restated_request_text(rest)
 
     @classmethod
     def _find_inflight_user_task(
@@ -4774,7 +4777,7 @@ Write only the summary body. Do not include any preamble or prefix."""
             return compressed
 
         # Keep any reply pointer: the restated task still needs its disambiguation.
-        task_text = _restated_request_text(inflight.get("content"))
+        task_text = self._merged_inflight_replay_text(inflight) or _restated_request_text(inflight.get("content"))
         if not task_text:
             return compressed
 

@@ -2290,12 +2290,13 @@ def _merge_anchor_into_user_message(target: dict, anchor: dict) -> None:
     for flag in _SYNTHETIC_USER_FLAGS:
         target.pop(flag, None)
     # A typed notice that takes the anchor in now holds the person's words: left typed, they would be
-    # skipped at the next compaction.
+    # skipped at the next compaction; left unmarked, a handoff the notice quotes would speak for the row.
     target.pop("display_kind", None)
     # The anchor's text leads the composite, so the fold keeps the anchor's uid and records the
     # scaffolding turn's (merge witness).
-    from agent.message_metadata import record_absorbed_message
+    from agent.message_metadata import mark_holds_owner_text, record_absorbed_message
 
+    mark_holds_owner_text(target)
     record_absorbed_message(target, anchor, dropped_leads=True)
 
 

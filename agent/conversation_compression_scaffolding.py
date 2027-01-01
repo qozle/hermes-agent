@@ -31,7 +31,11 @@ def _message_text(message: Any) -> str:
 
 def _opening_text(message: Any) -> str:
     """The row's text as the opening checks read it: without the timestamp a gateway replay may put first."""
-    text = _message_text(message).strip()
+    return without_leading_timestamp(_message_text(message).strip())
+
+
+def without_leading_timestamp(text: str) -> str:
+    """``text`` without the ``[time]`` prefix a gateway replay may put before a user row."""
     if not text.startswith("["):
         return text
     from gateway.message_timestamps import strip_leading_message_timestamps
@@ -97,11 +101,15 @@ def is_runtime_turn_row(message: Any) -> bool:
 
 
 def note_folded_user_row(survivor: dict, folded: dict) -> bool:
-    """Call when the ``folded`` user row is merged behind ``survivor``. True when ``folded`` brings the person's
-    words into a typed row, whose ``display_kind`` must then go; a language-server note is marked as holding
-    them."""
-    if _is_runtime_user_text(folded):
+    """Call when the ``folded`` user row is merged behind ``survivor``. A join of the person's words with
+    runtime text is marked as holding them. True when ``folded`` brings their words into a typed row, whose
+    ``display_kind`` must then go."""
+    from agent.context_compressor import ContextCompressor
+
+    # A blank echo brings nothing, and a real handoff keeps being read as one.
+    if not _message_text(folded).strip() or ContextCompressor._is_context_summary_message(folded):
         return False
-    if _message_text(folded).strip() and is_late_lsp_note(survivor):
+    theirs = not _is_runtime_user_text(folded)
+    if theirs == _is_runtime_user_text(survivor):
         mark_holds_owner_text(survivor)
-    return is_typed_runtime_row(survivor)
+    return theirs and is_typed_runtime_row(survivor)
