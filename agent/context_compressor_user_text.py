@@ -6,6 +6,7 @@ from typing import Any, Optional
 
 from agent.compression_marker import ELISION_MARKER_MAX_LEN, elide
 from agent.conversation_compression_scaffolding import _is_real_user_message
+from agent.message_metadata import holds_owner_text
 
 # Newest-first budget, straddler truncated; lives inside the single summary message.
 _LEAN_USER_MESSAGES_BUDGET_CHARS = 24_000  # ~6K tokens
@@ -51,7 +52,8 @@ def _build_verbatim_user_section(turns: list[dict[str, Any]]) -> str:
         if not _is_real_user_message(msg):
             continue
         content = _typed_user_text(_content_text_for_contains(msg.get("content")))
-        if _synthetic_user_row(content):
+        # A joined row holds the person's words behind whatever runtime text it opens with.
+        if not content.strip() or (_synthetic_user_row(content) and not holds_owner_text(msg)):
             continue
         remaining = _LEAN_USER_MESSAGES_BUDGET_CHARS - used
         if remaining <= 0:

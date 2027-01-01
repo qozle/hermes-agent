@@ -38,7 +38,7 @@ from agent.conversation_compression import (
     _is_real_user_message,
 )
 from agent.conversation_compression_reply_anchor import _reply_insertion_index
-from agent.conversation_compression_scaffolding import is_user_role_scaffolding
+from agent.conversation_compression_scaffolding import has_scaffolding_flag, is_user_role_scaffolding
 from agent.conversation_loop import _should_skip_model_call_for_reference_handoff
 from agent.prompt_builder import steer_user_row
 from agent.turn_context import build_api_messages
@@ -49,7 +49,8 @@ from gateway.run import _build_gateway_agent_history
 from gateway.session_mutation_compress import prepare_compress
 from hermes_state import SessionDB
 from tests.agent import test_synthetic_turn_display_kind as _prologue
-from tools.todo_tool import TODO_INJECTION_HEADER
+from tools.process_registry_notifications import format_process_notification
+from tools.todo_tool import TODO_INJECTION_HEADER, TodoStore
 
 agent_db = _prologue.agent_db  # shared fixture
 
@@ -96,8 +97,26 @@ def _note_row() -> dict:
     return _user(_note())
 
 
+def _notice_text(kind: str, body: str) -> str:
+    """A notice as its producer words it, around a made-up payload."""
+    process = {"session_id": "proc_1", "command": "make ledger", "exit_code": 0, "output": body, "pattern": "ok"}
+    event = {
+        "process_complete": {"type": "completion", **process},
+        "watch_match": {"type": "watch_match", **process},
+        "async_delegation_complete": {"type": "async_delegation", "delegation_id": "deleg_1", "summary": body},
+        "internal_notification": {"type": "watch_disabled", "message": body},
+    }[kind]
+    return format_process_notification(event)
+
+
 def _notice(kind: str = "process_complete", body: str = OTHER) -> dict:
-    return _user(f"a helper reported:\n{body}", display_kind=kind)
+    return _user(_notice_text(kind, body), display_kind=kind)
+
+
+def _todo_row(item: str = OTHER) -> dict:
+    store = TodoStore()
+    store.write([{"id": "1", "content": item, "status": "pending"}])
+    return _user(store.format_for_injection(), _todo_snapshot_synthetic=True)
 
 
 _TYPED_NOTICES = {
@@ -109,7 +128,8 @@ _QUOTING_REPLIES = {
     "reply-quoting-mid-text": lambda: {"role": "assistant", "content": _QUOTE_MID},
     "reply-quoting-at-start": lambda: {"role": "assistant", "content": _QUOTE_START},
 }
-_RUNTIME_ROWS = {"lsp-note": _note_row, **_TYPED_NOTICES}
+# A single process notice is also known by its real opening words, so its control stands apart.
+_RUNTIME_ROWS = {"lsp-note": _note_row, **{k: v for k, v in _TYPED_NOTICES.items() if k != "process-notice"}}
 _THREE_FAULTS = {**_RUNTIME_ROWS, **_QUOTING_REPLIES}
 _UNTYPED_FAULTS = {"lsp-note": _note_row, **_QUOTING_REPLIES}
 _EACH_FAULT = pytest.mark.parametrize("row", _THREE_FAULTS.values(), ids=_THREE_FAULTS)
@@ -268,6 +288,12 @@ def test_fallback_verbatim_and_auto_focus_never_quote_a_runtime_row(row):
         assert REQUEST in quoted and OTHER not in quoted
 
 
+def test_a_process_notice_with_its_real_opening_is_still_passed_over():
+    # GATE: no-fail-at-base -- known by its opening words before this change too, and must stay so.
+    test_the_request_stays_the_users(_notice)
+    test_fallback_verbatim_and_auto_focus_never_quote_a_runtime_row(_notice)
+
+
 def _assert_restated_past(row) -> None:
     handoff = {"role": "assistant", "content": _HANDOFF, MARK: True}
 
@@ -289,7 +315,7 @@ def test_a_typed_notice_after_the_summary_does_not_stop_the_restatement(row):
 
 @pytest.mark.parametrize("row", [
     _user(f"heartbeat\n{_QUOTE_MID}", display_kind="hidden"),
-    _user(f"[IMPORTANT: Background process 1 finished]\n{_QUOTE_MID}"),
+    _user(_notice_text("process_complete", _QUOTE_MID)),
     _notice("async_delegation_complete", _QUOTE_MID),
 ], ids=["hidden-wake", "process-notice", "typed-notice"])
 def test_a_runtime_row_that_quotes_a_handoff_is_not_one(row):
@@ -361,9 +387,9 @@ _EACH_JOIN = pytest.mark.parametrize("join", _JOINS.values(), ids=_JOINS)
 @_EACH_JOIN
 @pytest.mark.parametrize("follower", [TODO, ""], ids=["todo-snapshot", "blank-echo"])
 def test_a_notice_joined_with_runtime_text_stays_typed(join, follower):
-    [joined] = join([_notice(), _user(follower)])
+    [joined] = join([_notice("async_delegation_complete"), _user(follower)])
 
-    assert joined["display_kind"] == "process_complete" and not _is_real_user_message(joined)
+    assert joined["display_kind"] == "async_delegation_complete" and not _is_real_user_message(joined)
 
 
 def _assert_joined_row_is_the_users(join) -> None:
@@ -377,7 +403,6 @@ def test_micro_compaction_drops_the_type_when_the_users_message_joins_a_notice()
 
 
 def test_alternation_repair_drops_the_type_when_the_users_message_joins_a_notice():
-    # GATE: no-fail-at-base -- this join already dropped the type; only micro compaction kept it.
     _assert_joined_row_is_the_users(_JOINS["alternation-repair"])
 
 
@@ -606,21 +631,27 @@ def _active(messages: list[dict]) -> str:
     return ContextCompressor._merged_inflight_replay_text(task) or _restated_request_text(task["content"])
 
 
+def _repaired(rows: list[dict], load: bool, tmp_path) -> list[dict]:
+    """*rows* through the alternation repair: on the live list, or as a saved session is loaded."""
+    if not load:
+        live = [{k: v for k, v in row.items() if k != "_db_persisted"} for row in rows]
+        repair_message_sequence(None, live)
+        return live
+    db = SessionDB(tmp_path / "state.db")
+    db.create_session("s", source="cli")
+    db.replace_messages("s", rows)
+    loaded = db.get_messages_as_conversation("s", repair_alternation=True)
+    db.close()
+    return loaded
+
+
 @pytest.mark.parametrize("load", [False, True], ids=["repaired-in-place", "repaired-on-load"])
 @pytest.mark.parametrize("row", [_notice, _note_row], ids=["notice", "lsp-note"])
 def test_the_alternation_repair_keeps_the_handoff_it_joins_behind_a_reply(row, load, tmp_path):
     compressor = _compressor_at(2, 2, 100)
     compressed = _compacted(_session_with_a_finished_request(row(), *_round(99)), compressor)
 
-    if load:
-        db = SessionDB(tmp_path / "state.db")
-        db.create_session("s", source="cli")
-        db.replace_messages("s", compressed)
-        repaired = db.get_messages_as_conversation("s", repair_alternation=True)
-        db.close()
-    else:
-        repaired = [{k: v for k, v in message.items() if k != "_db_persisted"} for message in compressed]
-        repair_message_sequence(None, repaired)
+    repaired = _repaired(compressed, load, tmp_path)
 
     [handoff] = [m for m in repaired if ContextCompressor._is_context_summary_message(m)]
     assert "Done." in handoff["content"]  # the repair did join the reply and the handoff
@@ -811,3 +842,103 @@ def test_the_alternation_repair_never_folds_a_marked_handoff_into_a_user_row(ahe
     joined = _merge_consecutive_users(rows)[0]
 
     assert len(joined) == 2 and ContextCompressor._is_context_summary_message(joined[-1])
+
+
+# --- a row that holds the person's words counts as theirs ------------------------------------
+
+# Runtime rows that got no reply, as they stand in front of the next message.
+_UNANSWERED = {
+    "completion-notice": lambda body: [_notice(body=body)],
+    "watch-match-untyped": lambda body: [_user(_notice_text("watch_match", body))],
+    "todo-snapshot": lambda body: [_todo_row(body)],
+    "todo-then-notice": lambda body: [_todo_row(), _notice(body=body)],
+}
+
+
+@pytest.mark.parametrize("load", [False, True], ids=["repaired-in-place", "repaired-on-load"])
+@pytest.mark.parametrize("body", [OTHER, _QUOTE_MID], ids=["plain", "quoting"])
+@pytest.mark.parametrize("ahead", _UNANSWERED.values(), ids=_UNANSWERED)
+def test_the_request_behind_an_unanswered_runtime_row_stays_active(ahead, body, load, tmp_path):
+    history = [
+        {"role": "system", "content": "sys"}, _user(OLD_REQUEST), {"role": "assistant", "content": "Done."},
+        *ahead(body), _user(REQUEST), *_long_run(),
+    ]
+    repaired = _repaired(history, load, tmp_path)
+    [joined] = [m for m in repaired if m["role"] == "user" and REQUEST in m["content"]]
+    assert joined["content"] != REQUEST  # the repair did join them
+    compressor = _compressor_at(1, 1, 2000)
+
+    first = _compacted(repaired, compressor)
+
+    assert _active(first).endswith(REQUEST)
+    assert _active(_compacted([*first, *_long_run(300)], compressor)).endswith(REQUEST)
+
+
+@_EACH_JOIN
+@pytest.mark.parametrize("ahead", _UNANSWERED.values(), ids=_UNANSWERED)
+def test_every_reader_takes_the_joined_row_as_the_users(join, ahead):
+    rows = [*ahead(OTHER), _user(REQUEST)]
+    while len(rows) > 1:
+        rows = join(rows)
+    [joined] = rows
+
+    assert not has_scaffolding_flag(joined) and not is_user_role_scaffolding(joined)
+    assert _is_real_user_message(joined) and not ContextCompressor._is_synthetic_compression_user_turn(joined)
+    for quoted in (_build_verbatim_user_section([joined]), ContextCompressor._latest_user_task_snapshot([joined])):
+        assert REQUEST in quoted
+    assert ContextCompressor._derive_auto_focus_topic([joined])  # it cuts a long row, so only that it is taken
+
+
+def _assert_a_blank_row_brings_no_words(join, runtime) -> None:
+    [joined] = join([_user("  "), runtime()])
+
+    assert not _is_real_user_message(joined)
+    assert not ContextCompressor._is_context_summary_message(joined)
+
+
+@_EACH_JOIN
+@pytest.mark.parametrize("runtime", [
+    _note_row, lambda: _notice("async_delegation_complete", _QUOTE_MID),
+], ids=["lsp-note", "quoting-delegation"])
+def test_runtime_text_joined_behind_a_blank_row_is_not_the_users(join, runtime):
+    _assert_a_blank_row_brings_no_words(join, runtime)
+
+
+@_EACH_JOIN
+@pytest.mark.parametrize("runtime", [
+    _notice, lambda: _user(_notice_text("watch_match", OTHER)), _todo_row,
+], ids=["completion-notice", "watch-match-untyped", "todo-snapshot"])
+def test_known_runtime_text_behind_a_blank_row_stays_runtime(join, runtime):
+    # GATE: no-fail-at-base -- known by its opening words or flag; a mark on the blank join would undo that.
+    _assert_a_blank_row_brings_no_words(join, runtime)
+
+
+@_EACH_JOIN
+@pytest.mark.parametrize("users_first", [True, False], ids=["users-first", "notice-first"])
+def test_an_earlier_join_folded_into_another_message_keeps_its_mark(join, users_first):
+    rows = [_user(REQUEST), _notice("async_delegation_complete", _QUOTE_MID)]
+    [earlier] = join(rows if users_first else rows[::-1])
+
+    [joined] = join([_user("and then the copper one"), earlier])
+
+    assert not ContextCompressor._is_context_summary_message(joined)
+    assert _is_real_user_message(joined)
+
+
+def test_a_flag_stamped_after_the_join_still_makes_the_row_runtime():
+    # GATE: no-fail-at-base -- the mark must not outrank a flag a later step puts on the row.
+    row = {**_todo_row(), "display_metadata": {"holds_owner_text": True}}
+
+    assert is_user_role_scaffolding(row) and ContextCompressor._is_synthetic_compression_user_turn(row)
+
+
+def test_the_todo_refresh_leaves_no_blank_row_behind_a_join():
+    # GATE: no-fail-at-base -- the join drops the snapshot's flag; the refresh must still remove the emptied row.
+    history = [_user(OLD_REQUEST), {"role": "assistant", "content": "Done."}, _todo_row(), _user(REQUEST), *_round(1)]
+    repair_message_sequence(None, history)
+    store = SimpleNamespace(format_for_injection=lambda: TODO, has_items=lambda: True)
+    agent = SimpleNamespace(_todo_store=store, _repair_message_sequence=lambda rows: repair_message_sequence(None, rows))
+
+    _fold_todo_snapshot(agent, history)
+
+    assert all(m["content"].strip() for m in history if m["role"] == "user")

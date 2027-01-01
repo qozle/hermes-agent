@@ -40,6 +40,7 @@ from agent.conversation_compression_telemetry import (
     _emit_compression_attempt_telemetry, _record_committed_attempt_effect, _snapshot_compression_effect_input,
 )
 from agent.memory_provider import PRE_COMPRESS_CHECKPOINT_API_VERSION
+from agent.message_metadata import holds_owner_text
 from agent.model_metadata import estimate_messages_tokens_rough, estimate_request_tokens_rough
 from agent.session_activity import ActivityProvenance, normalize_activity_provenance
 from agent.usage_anchor import set_usage_anchor
@@ -2966,8 +2967,9 @@ def _fold_todo_snapshot(agent: Any, compressed: list) -> None:
             _todo_stripped = _strip_stale_todo_snapshot(_todo_content)
             if _todo_stripped == _todo_content:
                 continue
-            if _todo_message.get("_todo_snapshot_synthetic") and _todo_snapshot_is_only_content(
-                _todo_content, _todo_stripped
+            # A join that led with the snapshot lost its flag; emptied, it goes too (no blank user row).
+            if (_todo_message.get("_todo_snapshot_synthetic") or holds_owner_text(_todo_message)) and (
+                _todo_snapshot_is_only_content(_todo_content, _todo_stripped)
             ):
                 compressed.pop(_todo_idx)
                 if _todo_idx < len(compressed):

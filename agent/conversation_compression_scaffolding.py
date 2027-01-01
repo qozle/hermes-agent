@@ -73,9 +73,9 @@ def is_late_lsp_note(message: Any) -> bool:
 
 def is_user_role_scaffolding(message: dict) -> bool:
     """A runtime row in the user role, by flag or opening text (nudges, task-list snapshots, the late
-    language-server note, single background-process completion and watch-match notices). A language-server
-    note the person's next message was merged behind is not one: it holds their words."""
-    if is_late_lsp_note(message) and holds_owner_text(message):
+    language-server note, single background-process completion and watch-match notices). A row that also holds
+    the person's words (``holds_owner_text``) is not one, whatever it opens with; only a flag makes it one."""
+    if holds_owner_text(message):
         return has_scaffolding_flag(message)
     return opens_as_scaffolding(message)
 
@@ -114,7 +114,8 @@ def is_runtime_turn_row(message: Any) -> bool:
 
 def note_folded_user_row(survivor: dict, folded: dict) -> bool:
     """Call when the ``folded`` user row is merged behind ``survivor``. A join of the person's words with
-    runtime text is marked as holding them. True when ``folded`` brings their words into a typed row, whose
+    runtime text is marked as holding them and loses the runtime's flags; a blank ``survivor`` takes the type of
+    runtime text folded into it. True when ``folded`` brings their words into a typed row, whose
     ``display_kind`` must then go."""
     from agent.context_compressor import ContextCompressor
 
@@ -122,6 +123,14 @@ def note_folded_user_row(survivor: dict, folded: dict) -> bool:
     if not _message_text(folded).strip() or ContextCompressor._is_context_summary_message(folded):
         return False
     theirs = not _is_runtime_user_text(folded)
-    if theirs == _is_runtime_user_text(survivor):
+    # A blank row brings no words either: marking it would pass the runtime text off as the person's.
+    if not theirs and not _message_text(survivor).strip():
+        if is_typed_runtime_row(folded):
+            survivor["display_kind"] = folded["display_kind"]
+        return False
+    # ``folded`` may be an earlier join: its words and its runtime text come along.
+    if holds_owner_text(folded) or theirs == _is_runtime_user_text(survivor):
         mark_holds_owner_text(survivor)
+        for flag in _SYNTHETIC_USER_FLAGS:
+            survivor.pop(flag, None)
     return theirs and is_typed_runtime_row(survivor)

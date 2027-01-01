@@ -48,7 +48,7 @@ from agent.context_compressor_telemetry import CompressionTelemetryMixin
 from agent.context_compressor_user_text import (
     _LEAN_USER_MESSAGES_HEADING, _build_verbatim_user_section, _content_text_for_contains, _part_text, _typed_user_text)
 from agent.conversation_compression_scaffolding import (
-    _is_real_user_message, is_typed_runtime_row, is_user_role_scaffolding, opens_as_scaffolding,
+    _is_real_user_message, has_scaffolding_flag, is_typed_runtime_row, is_user_role_scaffolding, opens_as_scaffolding,
     without_leading_timestamp)
 from agent.error_classifier import ClassifiedError, FailoverReason, classify_api_error
 from agent.message_metadata import hidden_before_summary_merge, holds_owner_text, mark_hidden_before_summary_merge
@@ -4092,6 +4092,8 @@ Write only the summary body. Do not include any preamble or prefix."""
             return False
         if cls._is_context_summary_message(message):
             return True
+        if holds_owner_text(message):
+            return has_scaffolding_flag(message)
         text = _content_text_for_contains(message.get("content")).strip()
         # Recovery nudges are scaffolding, not human turns; lazy import avoids an import cycle.
         from agent.conversation_loop import (
