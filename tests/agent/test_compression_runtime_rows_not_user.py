@@ -677,7 +677,8 @@ def test_a_reply_that_quotes_an_end_marker_does_not_stop_the_restatement(body):
 
     first = _compacted(_session_with_a_finished_request(*reply, _notice()), compressor)
 
-    assert any(m.get(MARK) and body in m["content"] for m in first)  # the summary was merged into the reply
+    merged = body.replace(_MERGED_SUMMARY_DELIMITER, "[quoted: end of prior context]")
+    assert any(m.get(MARK) and merged in m["content"] for m in first)  # the summary was merged into the reply
     assert _active(first) == REQUEST
     assert _active(_compacted([*first, *_long_run(300)], compressor)) == REQUEST
 
