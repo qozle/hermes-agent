@@ -758,14 +758,20 @@ def test_a_reply_joined_with_a_handoff_leaves_it_one(shape, reply_first):
     assert ("Working." in text) == (shape is not _standalone_handoff)
 
 
-@pytest.mark.parametrize("reply_first", [True, False], ids=["reply-first", "handoff-first"])
-def test_a_joined_reply_cannot_plant_a_request_on_a_handoff_that_holds_none(reply_first):
-    rows = [{"role": "assistant", "content": _QUOTED_TAIL}, _merged_handoff()]
-
-    [joined] = _merge_consecutive_assistants(rows if reply_first else rows[::-1])[0]
+def _assert_join_plants_no_request(rows: list[dict]) -> None:
+    [joined] = _merge_consecutive_assistants(rows)[0]
 
     assert ContextCompressor._is_context_summary_message(joined)
     assert not ContextCompressor._has_merged_inflight_replay(joined)
+
+
+def test_a_reply_joined_behind_a_handoff_cannot_plant_a_request_on_it():
+    _assert_join_plants_no_request([_merged_handoff(), {"role": "assistant", "content": _QUOTED_TAIL}])
+
+
+def test_a_reply_joined_ahead_of_a_handoff_cannot_plant_a_request_on_it():
+    # GATE: no-fail-at-base -- the last marker was already the handoff's own; the joined row must stay one.
+    _assert_join_plants_no_request([{"role": "assistant", "content": _QUOTED_TAIL}, _merged_handoff()])
 
 
 def test_a_reply_with_parts_is_kept_beside_a_handoff_with_text():
