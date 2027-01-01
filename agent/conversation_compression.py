@@ -34,7 +34,8 @@ from agent.context_engine import automatic_compaction_status_message, sanitize_m
 from agent.conversation_compression_codex import _compress_context_via_codex_app_server
 from agent.conversation_compression_deadline import resolve_context_compression_timeouts
 from agent.conversation_compression_scaffolding import (
-    _SYNTHETIC_USER_FLAGS, _is_real_user_message, _message_text, is_runtime_turn_row, is_user_role_scaffolding)
+    _SYNTHETIC_USER_FLAGS, _is_real_user_message, _message_text, _strip_stale_todo_snapshot, is_runtime_turn_row,
+    is_user_role_scaffolding)
 from agent.conversation_compression_telemetry import (
     _emit_aborted_attempt_telemetry, _emit_blocked_attempt_telemetry, _emit_bypassed_attempt_telemetry,
     _emit_compression_attempt_telemetry, _record_committed_attempt_effect, _snapshot_compression_effect_input,
@@ -2185,35 +2186,6 @@ def _extract_steer_text_from_message(message: Any) -> Optional[str]:
         if end == -1:
             return None
     return text[start:end].strip() or None
-
-
-def _strip_stale_todo_snapshot(content: Any) -> Any:
-    """Remove a previously merged todo-snapshot block from message content.
-    Snapshots are appended to the trailing user turn, so a surviving header is stale; stripping before
-    re-injection prevents accumulation across boundaries. A handoff's summary is not cut: it can quote the header."""
-    from agent.context_compressor_handoff_layout import cut_outside_summary
-    return cut_outside_summary(content, _cut_at_todo_header)
-
-
-def _cut_at_todo_header(content: Any) -> Any:
-    """``content``, a text or a part list, cut from the first todo-snapshot header on."""
-    from tools.todo_tool import TODO_INJECTION_HEADER
-    if isinstance(content, str):
-        idx = content.find(TODO_INJECTION_HEADER)
-        if idx == -1:
-            return content
-        return content[:idx].rstrip()
-    if isinstance(content, list):
-        cleaned = []
-        for part in content:
-            text = str(part.get("text") or "") if isinstance(part, dict) and part.get("type") == "text" else ""
-            idx = text.find(TODO_INJECTION_HEADER) if text else -1
-            if idx == -1:
-                cleaned.append(part)
-            elif stripped := text[:idx].rstrip():
-                cleaned.append({**part, "text": stripped})
-        return cleaned
-    return content
 
 
 def _todo_snapshot_is_only_content(content: Any, stripped: Any) -> bool:

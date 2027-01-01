@@ -134,3 +134,32 @@ def note_folded_user_row(survivor: dict, folded: dict) -> bool:
         for flag in _SYNTHETIC_USER_FLAGS:
             survivor.pop(flag, None)
     return theirs and is_typed_runtime_row(survivor)
+
+
+def _strip_stale_todo_snapshot(content: Any) -> Any:
+    """Remove a previously merged todo-snapshot block from message content.
+    Snapshots are appended to the trailing user turn, so a surviving header is stale; stripping before
+    re-injection prevents accumulation across boundaries. A handoff's summary is not cut: it can quote the header."""
+    from agent.context_compressor_handoff_layout import cut_outside_summary
+    return cut_outside_summary(content, _cut_at_todo_header)
+
+
+def _cut_at_todo_header(content: Any) -> Any:
+    """``content``, a text or a part list, cut from the first todo-snapshot header on."""
+    from tools.todo_tool import TODO_INJECTION_HEADER
+    if isinstance(content, str):
+        idx = content.find(TODO_INJECTION_HEADER)
+        if idx == -1:
+            return content
+        return content[:idx].rstrip()
+    if isinstance(content, list):
+        cleaned = []
+        for part in content:
+            text = str(part.get("text") or "") if isinstance(part, dict) and part.get("type") == "text" else ""
+            idx = text.find(TODO_INJECTION_HEADER) if text else -1
+            if idx == -1:
+                cleaned.append(part)
+            elif stripped := text[:idx].rstrip():
+                cleaned.append({**part, "text": stripped})
+        return cleaned
+    return content
