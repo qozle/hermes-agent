@@ -39,7 +39,8 @@ from agent.context_compressor_clarify import CLARIFY_SUMMARY_PREFIX, _sum_clarif
 from agent.context_compressor_retry import retryable_user_text, typed_prompt_content
 from agent.context_compressor_handoff_layout import (
     _INFLIGHT_TASK_REPLAY_HEADER, _MERGED_PRIOR_CONTEXT_HEADER, _MERGED_SUMMARY_DELIMITER, _SUMMARY_END_MARKER,
-    handoff_as_prior_context, kept_row_is_users, quote_delimiter, quote_request, split_at_handoff_end)
+    from_summary_on, handoff_as_prior_context, kept_row_is_users, leads_with_summary, quote_delimiter, quote_request,
+    split_at_handoff_end)
 from agent.context_compressor_tail import (
     demote_stale_tail_tools, lean_tail_budget, is_demoted_stub, tail_cut_pricer,
     elide_keeping_skill_safety_rule, with_skill_safety_rule, without_skill_safety_rule, tail_cut_progress_floor,
@@ -3393,7 +3394,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         # skills from the raw turn contents and re-inject deterministically, exactly like the LLM-summary
         # path.
         _own_names = skill_names_for_summary(turns_to_summarize, self._previous_summary)
-        summary = self._with_summary_prefix(_redact_compaction_text(body.strip()))
+        summary = self._with_summary_prefix(quote_request(_redact_compaction_text(body.strip())))
         summary = elide(summary, _FALLBACK_SUMMARY_MAX_CHARS)
         # Re-inject AFTER the size cap: markers live at the end, where truncation cuts.
         summary = _reinject_pruned_skill_markers(summary, _own_names[:_MAX_PRUNED_SKILL_MARKERS])
@@ -3416,7 +3417,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             (_LEAN_RECOVERY_HEADING, lambda: _build_recovery_footer(getattr(self, "_session_id", "") or "", len(turns_to_summarize))),
         ):
             if heading not in summary:
-                summary += build()
+                summary += quote_request(build())
         return summary
 
     @classmethod
@@ -3743,8 +3744,8 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             # Strip <think> blocks: they would be stored, injected, and compounded on every iterative update.
             from agent.agent_runtime_helpers import strip_think_blocks
             content = strip_think_blocks(None, content).strip() or content
-            # The summarizer may echo secrets verbatim; redact the output too.
-            summary = _redact_compaction_text(content.strip())
+            # The summarizer may echo secrets or copy a marker line: redact, then quote before anything splits at one.
+            summary = quote_request(_redact_compaction_text(content.strip()))
             # Restore any [SKILL_PRUNED] marker the summarizer paraphrased away.
             # See #32106.
             summary = _reinject_pruned_skill_markers(summary, _own_names[:_MAX_PRUNED_SKILL_MARKERS])
@@ -4008,10 +4009,8 @@ Write only the summary body. Do not include any preamble or prefix."""
     @staticmethod
     def _strip_summary_prefix(summary: str) -> str:
         """Return the summary body without the current, legacy, or any historical prefix."""
-        text = (summary or "").strip()
-        # Drop merged prior-tail content up to the delimiter so it never leaks into the next prompt.
-        if _MERGED_SUMMARY_DELIMITER in text:
-            text = text.split(_MERGED_SUMMARY_DELIMITER, 1)[1].strip()
+        # A merged handoff's prior context is dropped up to its own delimiter so it never leaks into the next prompt.
+        text = from_summary_on((summary or "").strip()).strip()
         for prefix in (SUMMARY_PREFIX, LEGACY_SUMMARY_PREFIX, *_HISTORICAL_SUMMARY_PREFIXES):
             if text.startswith(prefix):
                 text = text[len(prefix):].lstrip()
@@ -4040,11 +4039,10 @@ Write only the summary body. Do not include any preamble or prefix."""
         Returns ``"standalone"`` (whole message is a handoff), ``"merged"`` (preserved content +
         delimiter + summary body), or None."""
         text = _content_text_for_contains(content).lstrip()
+        if cls._starts_with_summary_prefix(text):
+            return "standalone"
         # Merged summaries carry the handoff prefix after the delimiter; detect it there too.
-        if _MERGED_SUMMARY_DELIMITER in text:
-            after = text.split(_MERGED_SUMMARY_DELIMITER, 1)[1].lstrip()
-            return "merged" if cls._starts_with_summary_prefix(after) else None
-        return "standalone" if cls._starts_with_summary_prefix(text) else None
+        return "merged" if cls._starts_with_summary_prefix(from_summary_on(text).lstrip()) else None
 
     @classmethod
     def _is_context_summary_content(cls, content: Any) -> bool:
@@ -4215,7 +4213,7 @@ Write only the summary body. Do not include any preamble or prefix."""
                 # Past the cap, drop a gateway reply quote first so elision cannot keep the quote
                 # and cut the request.
                 text = _redact_compaction_text(_authored_request_text(msg.get("content"))) or text
-            text = re.sub(r"\s+", " ", text)
+            text = quote_request(re.sub(r"\s+", " ", text))  # after it: the collapse can join a wrapped marker line
             # Elide AFTER repr: repr would escape the marker's "Hermes's" and hide a copy from the
             # guard. Authored text within the cap stays whole; a longer request split out of an
             # oversized turn is restated verbatim by _reappend_inflight_user_task, not by this snapshot.
@@ -4303,8 +4301,9 @@ Write only the summary body. Do not include any preamble or prefix."""
                 unwrapped.pop("display_kind")
             return unwrapped
 
+        leads = leads_with_summary(content)  # then a delimiter in it is a quote, not a boundary
         if isinstance(content, str):
-            if _MERGED_SUMMARY_DELIMITER in content:
+            if not leads and _MERGED_SUMMARY_DELIMITER in content:
                 prior = content.split(_MERGED_SUMMARY_DELIMITER, 1)[0].strip()
                 if prior.startswith(_MERGED_PRIOR_CONTEXT_HEADER):
                     prior = prior[len(_MERGED_PRIOR_CONTEXT_HEADER):].lstrip()
@@ -4318,7 +4317,7 @@ Write only the summary body. Do not include any preamble or prefix."""
             found_delimiter = False
             for item in content:
                 text = _part_text(item)
-                if isinstance(text, str) and _MERGED_SUMMARY_DELIMITER in text:
+                if not leads and isinstance(text, str) and _MERGED_SUMMARY_DELIMITER in text:
                     before = text.split(_MERGED_SUMMARY_DELIMITER, 1)[0]
                     if before.strip():
                         prior_blocks.append(_with_part_text(item, before))
@@ -5466,16 +5465,15 @@ def _handoff_only_content(content: Any) -> Any:
         return text[: marker_idx + len(_SUMMARY_END_MARKER)] if marker_idx >= 0 else text
 
     if isinstance(content, str):
-        if _MERGED_SUMMARY_DELIMITER in content:
-            content = content.split(_MERGED_SUMMARY_DELIMITER, 1)[1].lstrip()
-        return _through_end_marker(content)
+        return _through_end_marker(from_summary_on(content).lstrip())
     if not isinstance(content, list):
         return content
+    leads = leads_with_summary(content)  # then a delimiter in it is a quote, not a boundary
     # Ordinary merge: summary suffix starts in the delimiter part; later parts may carry live media
     # — never retain.
     for item in content:
         text = _part_text(item)
-        if not isinstance(text, str) or _MERGED_SUMMARY_DELIMITER not in text:
+        if leads or not isinstance(text, str) or _MERGED_SUMMARY_DELIMITER not in text:
             continue
         suffix = _through_end_marker(text.split(_MERGED_SUMMARY_DELIMITER, 1)[1].lstrip())
         return [_with_part_text(item, suffix)] if suffix else []

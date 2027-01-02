@@ -12,6 +12,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from agent.compaction_events import publish_micro
+from agent.context_compressor_handoff_layout import from_summary_on, quote_request
 from agent.context_compressor_skill_markers import (
     pruned_skill_marker_names, quote_foreign_skill_markers, skill_names_for_summary)
 from agent.context_compressor_telemetry import _safe_int
@@ -339,11 +340,11 @@ class MicroCompactionMixin:
         cc = _cc()
         if not isinstance(content, str) or not content.strip():
             return ""
+        # The summary only: a heading quoted in a row joined ahead of it or behind it is not read.
+        summary = from_summary_on(content.lstrip()).partition(cc._SUMMARY_END_MARKER)[0]
         # rfind: SUMMARY_PREFIX itself mentions the heading, so the first hit is in the preamble.
-        idx = content.rfind(cc.HISTORICAL_TASK_HEADING)
-        body = content[idx + len(cc.HISTORICAL_TASK_HEADING):] if idx != -1 else content
-        end = body.find(cc._SUMMARY_END_MARKER)
-        return (body[:end] if end != -1 else body).strip()
+        idx = summary.rfind(cc.HISTORICAL_TASK_HEADING)
+        return (summary[idx + len(cc.HISTORICAL_TASK_HEADING):] if idx != -1 else summary).strip()
 
     def _cursor_after_splice(self, result: list[dict[str, Any]], fallback: int) -> int:
         """Cursor position just past the summary marker in *result*. Must derive from the SPLICED
@@ -500,7 +501,8 @@ class MicroCompactionMixin:
     def _render_micro_marker_content(summary_text: str) -> str:
         """Assemble the marker content wrapper around *summary_text*."""
         cc = _cc()
-        return f"{cc.SUMMARY_PREFIX}\n\n{cc.HISTORICAL_TASK_HEADING}\n{summary_text.strip()}\n\n{cc._SUMMARY_END_MARKER}"
+        body = quote_request(summary_text.strip())  # the model may copy a marker line from the exchange
+        return f"{cc.SUMMARY_PREFIX}\n\n{cc.HISTORICAL_TASK_HEADING}\n{body}\n\n{cc._SUMMARY_END_MARKER}"
 
     def _merge_adjacent_user_turns(self, result: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Merge consecutive plain-text real user turns left by a supersede. Same ``\\n\\n`` join as
