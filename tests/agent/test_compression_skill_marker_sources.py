@@ -148,6 +148,7 @@ _OTHER_ROWS = {
     "typed-notice": lambda text: [{"role": "user", "content": f"helper finished: {text}", "display_kind": "hidden"}],
     "quoted-handoff": lambda text: [{"role": "user", "content": (
         f"look at this:\n{_MERGED_SUMMARY_DELIMITER}\n{LEGACY_SUMMARY_PREFIX}\n{text}")}],
+    "result-opening-as-a-handoff": lambda text: _call("read-1", "read_file", {}, f"{SUMMARY_PREFIX}\n{text}"),
 }
 
 
