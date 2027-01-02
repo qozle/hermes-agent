@@ -275,6 +275,21 @@ def test_the_fallback_summary_repeats_no_foreign_marker():
     assert f"skill_view(name='{REAL}')" in fallback and "skill_view(name='ledger-style')" in fallback
 
 
+def test_words_on_separate_lines_are_not_one_marker():
+    def _mentions(**_kwargs):
+        response = MagicMock()
+        response.choices[0].message.content = (
+            "## Goal\nThe page showed [SKILL_PRUNED: text.\nThe ledger is sorted by date.\n"
+            f"It said to reload with skill_view(name='{SHAPED}') later.")
+        return response
+
+    history, kept = _history()
+    summaries = _summaries(_compact(_compressor(), history, kept, _mentions))
+
+    assert "The ledger is sorted by date." in summaries
+    assert _pruned_skill_reload_notice([_handoff(f"[SKILL_PRUNED: gone\nreload with skill_view(name='{SHAPED}')")]) == ""
+
+
 def _micro(summarize) -> ContextCompressor:
     compressor = _compressor()
     compressor._micro_compact_enabled, compressor._micro_summarize_one = True, summarize

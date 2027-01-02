@@ -67,7 +67,7 @@ def handoff_summary_text(message: dict) -> str:
         # Prior context first. Its delimiters are quoted, so the first one is the handoff's own.
         before, delimiter, behind = text.partition(_MERGED_SUMMARY_DELIMITER)
         text = behind if delimiter else before
-    # A summary is written without its end marker inside it, so the first one ends it.
+    # A compaction summary is written with no end marker inside it, so the first one ends it.
     return text.partition(_SUMMARY_END_MARKER)[0]
 
 

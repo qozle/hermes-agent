@@ -852,7 +852,7 @@ _MAX_PRUNED_SKILL_MARKERS = 20
 def _skill_pruned_marker(skill_name: str) -> str:
     """Return the canonical prune marker for *skill_name* (shared by emit and check sites).
 
-    *skill_name* is untrusted: a FORGED marker anywhere can hand one back too. Neutralizing it
+    *skill_name* is untrusted: a model's tool argument, or a name read out of a marker. Neutralizing it
     here (the one function both sides call) stops a newline-laden name from forging a heading
     in the re-injected "## Pruned Skills" block (F1433, review round 1).
     """
@@ -863,9 +863,9 @@ def _skill_pruned_marker(skill_name: str) -> str:
     )
 
 
-# Anchored on the shared prefix; the capture excludes newlines too (defense in depth).
+# Anchored on the shared prefix. A marker is one line, so neither part of the match crosses a newline.
 _SKILL_PRUNED_MARKER_RE = re.compile(
-    re.escape(SKILL_PRUNED_MARKER_PREFIX) + r"[^\]]*?reload with skill_view\(name='([^'\n]+)'\)",
+    re.escape(SKILL_PRUNED_MARKER_PREFIX) + r"[^\]\n]*?reload with skill_view\(name='([^'\n]+)'\)",
 )
 
 
