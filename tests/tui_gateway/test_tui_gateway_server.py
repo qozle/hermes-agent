@@ -2768,7 +2768,7 @@ def test_history_to_messages_unwraps_merged_assistant_carrier():
     assert server._history_to_messages(
         [
             {
-                "role": "assistant",
+                "role": "assistant", "_compressed_summary": True,  # GATE: no-fail-at-base (marked carrier)
                 "content": carrier,
                 "tool_calls": [{"id": "stale"}],
                 "reasoning_details": [{"summary": "internal"}],

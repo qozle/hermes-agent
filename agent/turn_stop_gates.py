@@ -17,6 +17,7 @@ import os
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+from agent.conversation_compression_scaffolding import LSP_LATE_VERDICT_PREFIX
 from agent.message_metadata import append_message
 
 logger = logging.getLogger("agent.conversation_loop")
@@ -112,8 +113,8 @@ def _late_lsp_verdicts(agent) -> Optional[str]:
     if not notes:
         return None
     body = "\n\n".join(text for _path, text in notes)
-    return ("[System note: the language server reported problems in files you edited this turn, after "
-            "those tool results had returned. Fix them if they are real, then give your final answer.]\n\n"
+    return (LSP_LATE_VERDICT_PREFIX
+            + "those tool results had returned. Fix them if they are real, then give your final answer.]\n\n"
             + body)
 
 

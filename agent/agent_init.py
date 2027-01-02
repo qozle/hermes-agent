@@ -546,7 +546,7 @@ _STREAM_STATE: dict[str, Any] = {
     # Set once a strict endpoint 400/422s on ``stream_options``; later streams on that route omit it (#9705).
     "_stream_options_unsupported": False,
     # API-facing user message override when it differs from the persisted transcript (voice).
-    "_persist_user_message_idx": None,
+    "_persist_user_message_idx": None, "_persist_user_display_kind": None,  # the turn row's index and type
     "_persist_user_message_override": None,
     "_persist_user_message_timestamp": None,
     # Image-to-text fallbacks cached per payload/URL so one tool loop doesn't re-run vision.

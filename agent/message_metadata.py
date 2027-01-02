@@ -218,6 +218,35 @@ def mark_inflight_restatement(msg: MutableMapping[str, Any]) -> None:
     _set_display_metadata_key(msg, INFLIGHT_TASK_RESTATEMENT, True)
 
 
+# The person's words and runtime text joined into one row: neither the runtime text it may open with
+# nor a handoff that text quotes speaks for the row.
+HOLDS_OWNER_TEXT = "holds_owner_text"
+# A row already typed ``hidden`` when a summary was merged into it: unwrapping the summary keeps it hidden.
+HIDDEN_BEFORE_SUMMARY_MERGE = "hidden_before_summary_merge"
+_PROVENANCE_FLAGS = (HOLDS_OWNER_TEXT, HIDDEN_BEFORE_SUMMARY_MERGE)
+
+
+def _display_metadata_flag(msg: Mapping[str, Any], key: str) -> bool:
+    metadata = msg.get("display_metadata")
+    return isinstance(metadata, dict) and bool(metadata.get(key))
+
+
+def mark_holds_owner_text(msg: MutableMapping[str, Any]) -> None:
+    _set_display_metadata_key(msg, HOLDS_OWNER_TEXT, True)
+
+
+def holds_owner_text(msg: Mapping[str, Any]) -> bool:
+    return _display_metadata_flag(msg, HOLDS_OWNER_TEXT)
+
+
+def mark_hidden_before_summary_merge(msg: MutableMapping[str, Any]) -> None:
+    _set_display_metadata_key(msg, HIDDEN_BEFORE_SUMMARY_MERGE, True)
+
+
+def hidden_before_summary_merge(msg: Mapping[str, Any]) -> bool:
+    return _display_metadata_flag(msg, HIDDEN_BEFORE_SUMMARY_MERGE)
+
+
 def scaffolding_replay_fields(msg: Mapping[str, Any]) -> dict:
     """The compaction-provenance fields replay keeps (summary flag, restatement flag), else ``{}``. A proactive
     prune re-persists the replayed view, so a dropped flag would get the row stamped on the next replay."""
@@ -237,8 +266,14 @@ def typed_ask_fields(msg: Mapping[str, Any]) -> Optional[dict]:
 
 def replay_metadata_fields(msg: Mapping[str, Any]) -> dict:
     """``scaffolding_replay_fields`` plus the typed-ask stamp (``previous_message`` must not read a
-    multimodal turn's flattened injected context back)."""
+    multimodal turn's flattened injected context back) and what compaction reads: the provenance flags, and a
+    user row's ``display_kind``, so a notice is not taken for the person's request after a replay. Outgoing
+    copies drop the key."""
     fields = scaffolding_replay_fields(msg)
+    if msg.get("role") == "user" and msg.get("display_kind"):
+        fields["display_kind"] = msg["display_kind"]
+    if flags := {key: True for key in _PROVENANCE_FLAGS if _display_metadata_flag(msg, key)}:
+        fields["display_metadata"] = {**fields.get("display_metadata", {}), **flags}
     if (typed := typed_ask_text(msg)) is not None:
         fields["display_metadata"] = {**fields.get("display_metadata", {}), TYPED_ASK: typed}
     return fields

@@ -388,6 +388,7 @@ def _merge_assistant_into(prev: dict, msg: dict) -> bool:
     """Fold consecutive assistant *msg* into *prev* (union tool_calls, concat text). Returns whether *msg*'s
     text survives: multimodal (list) content is never joined."""
     from agent.context_compressor import _DB_PERSISTED_MARKER
+    from agent.context_compressor_handoff_layout import join_handoff_reply
 
     prev_calls = list(prev.get("tool_calls") or [])
     new_calls = list(msg.get("tool_calls") or [])
@@ -422,7 +423,9 @@ def _merge_assistant_into(prev: dict, msg: dict) -> bool:
     new_content = msg.get("content")
     content_rewritten = False
     text_kept = not new_content  # nothing to lose
-    if isinstance(prev_content, str) and isinstance(new_content, str):
+    if (joined := join_handoff_reply(prev, msg)) is not None:  # keeps a handoff readable as one
+        prev["content"], content_rewritten, text_kept = joined, joined != prev_content, True
+    elif isinstance(prev_content, str) and isinstance(new_content, str):
         text_kept = True
         joined = "\n".join(p for p in (prev_content.strip(), new_content.strip()) if p)
         prev["content"] = joined
@@ -662,8 +665,9 @@ def _prune_unanswered_tool_calls(messages: list[dict]) -> tuple[list[dict], int]
 
 def _merge_consecutive_users(messages: list[dict]) -> tuple[list[dict], int]:
     """Pass 3: merge consecutive plain-text user messages (no user input lost)."""
-    from agent.context_compressor import _DB_PERSISTED_MARKER, split_user_originated_turn
+    from agent.context_compressor import _DB_PERSISTED_MARKER, COMPRESSED_SUMMARY_METADATA_KEY, split_user_originated_turn
     from agent.conversation_compression_archive import MERGED_DURABLE_ROWS
+    from agent.conversation_compression_scaffolding import note_folded_user_row
     from hermes_state import SessionDB
 
     def _plain_text(content: Any) -> bool:
@@ -678,8 +682,8 @@ def _merge_consecutive_users(messages: list[dict]) -> tuple[list[dict], int]:
             prev is not None and prev.get("role") == "user"
             and isinstance(msg, dict) and msg.get("role") == "user"
             # A summary carrier followed by a new user row is a deliberate durable shape after
-            # retry/rewind; never mutate the persisted carrier (sanitizers merge copies later).
-            and split_user_originated_turn(prev)[0] is None
+            # retry/rewind; never mutate the persisted carrier. A marked handoff is not folded in either: its mark is lost.
+            and split_user_originated_turn(prev)[0] is None and not msg.get(COMPRESSED_SUMMARY_METADATA_KEY)
             # A /steer row that ended the previous run is already persisted; merging the next
             # prompt into it would rewrite it in place and re-break replay parity.
             and prev.get("display_kind") != STEER_DISPLAY_KIND
@@ -687,6 +691,7 @@ def _merge_consecutive_users(messages: list[dict]) -> tuple[list[dict], int]:
             and _plain_text(prev.get("content", "")) and _plain_text(msg.get("content", ""))
         ):
             prev_content, new_content = prev.get("content", ""), msg.get("content", "")
+            retype = note_folded_user_row(prev, msg)  # before the join: reads the two rows apart
             merged_content = (
                 (prev_content + "\n\n" + new_content) if prev_content and new_content else (prev_content or new_content)
             )
@@ -704,20 +709,15 @@ def _merge_consecutive_users(messages: list[dict]) -> tuple[list[dict], int]:
                 prev[MERGED_TURN_PREFIX] = prev_content
             # Merged content invalidates the api_content sidecar; drop it so replay cannot use stale bytes.
             drop_stale_api_content(prev)
-            # A display-marker row (e.g. a model-switch marker persisted as role=user on
-            # purpose, #48338) merging with a plain user row must not bury the plain row's
-            # addressable identity: keeping the marker's display_kind hides the merged pair
-            # from every user-turn index used for rewind/submit addressing (display rows are
-            # excluded), so the plain row's durable id becomes unresolvable and the client's
-            # next prompt.submit fails closed with the input silently dropped (#94486). Keep
-            # the pair addressable instead: drop the display classification and carry the
-            # plain row's id, retiring the marker's own id onto the absorbed list. display_kind
-            # never reaches providers (stripped from every outgoing copy), so the merged
-            # turn's wire payload is unchanged. Deliberate scope: when BOTH rows carry
-            # display_kind (two consecutive model-switch markers) the pair keeps the first
-            # marker's classification and id — no plain row is swallowed there, so no
-            # addressable turn is lost.
-            if prev.get("display_kind") and not msg.get("display_kind"):
+            # A display-marker row (a model-switch marker persisted as role=user, #48338) merging with a plain
+            # user row must not bury that row's addressable identity: display rows are excluded from every
+            # user-turn index used for rewind/submit addressing, so keeping the marker's display_kind makes the
+            # client's next prompt.submit fail closed and drop the input (#94486). So drop the classification
+            # and carry the plain row's id, retiring the marker's own onto the absorbed list (display_kind never
+            # reaches providers: the wire payload is unchanged). Only when the absorbed row holds the person's
+            # words: merging another typed row, a todo snapshot or a nudge keeps the first row's type and id,
+            # since dropping the type would turn runtime text into a request.
+            if retype:
                 marker_row_id = prev.get("_row_id")
                 prev.pop("display_kind", None)
                 if msg.get("_row_id") is not None:
