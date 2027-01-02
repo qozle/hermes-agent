@@ -39,7 +39,7 @@ from agent.context_compressor_clarify import CLARIFY_SUMMARY_PREFIX, _sum_clarif
 from agent.context_compressor_retry import retryable_user_text, typed_prompt_content
 from agent.context_compressor_handoff_layout import (
     _INFLIGHT_TASK_REPLAY_HEADER, _MERGED_PRIOR_CONTEXT_HEADER, _MERGED_SUMMARY_DELIMITER, _SUMMARY_END_MARKER,
-    handoff_as_prior_context, kept_row_is_users, quote_delimiter, split_at_handoff_end)
+    handoff_as_prior_context, kept_row_is_users, quote_delimiter, quote_request, split_at_handoff_end)
 from agent.context_compressor_tail import (
     demote_stale_tail_tools, lean_tail_budget, is_demoted_stub, skill_view_names_by_call_id, tail_cut_pricer,
     elide_keeping_skill_safety_rule, with_skill_safety_rule, without_skill_safety_rule, tail_cut_progress_floor,
@@ -4710,6 +4710,8 @@ Write only the summary body. Do not include any preamble or prefix."""
         # the question after its own answer (#121064). Dropping it lets the
         # store stamp compaction time (its monotonic now_ts orders it last).
         replay.pop("timestamp", None)
+        if not replay.get(COMPRESSED_SUMMARY_METADATA_KEY):  # a handoff restated whole is unwrapped at its markers
+            task_text = quote_request(task_text)
         if isinstance(replay.get("content"), str):
             # Plain text: rebuild from the header-stripped task text so a
             # task surviving several compactions never stacks headers.

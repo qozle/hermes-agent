@@ -836,6 +836,27 @@ def test_the_request_survives_a_join_of_two_handoffs():
     assert ContextCompressor._merged_inflight_replay_text(joined) == REQUEST
 
 
+def test_a_join_quotes_the_end_marker_in_the_request_it_restates():
+    # A session saved with the marker unquoted in a restated request, behind a handoff whose summary leads.
+    row = _standalone_handoff()
+    row["content"] += f"\n\n{_INFLIGHT_TASK_REPLAY_HEADER}\n{REQUEST}\n{_QUOTED_TAIL}"
+
+    [joined] = _merge_consecutive_assistants([row, {"role": "assistant", "content": "Noted."}])[0]
+
+    assert REQUEST in ContextCompressor._merged_inflight_replay_text(joined)
+
+
+def test_a_restated_request_never_stands_in_for_the_summary():
+    page = f"page text\n{_MERGED_SUMMARY_DELIMITER}\n\n{OTHER}"
+    [joined] = _repaired([_user(REQUEST), _notice("async_delegation_complete", page)], False, None)
+    carrier = _user(f"{_PAST}\n\n{_SUMMARY_END_MARKER}", **{MARK: True})
+
+    [row] = _compressor()._reappend_inflight_user_task([carrier], joined)
+
+    assert ContextCompressor._find_context_summaries([row], 0, 1) == [(0, "older work")]
+    assert REQUEST in ContextCompressor._merged_inflight_replay_text(row)
+
+
 @pytest.mark.parametrize("ahead", [_notice, lambda: _user(REQUEST)], ids=["notice", "their-message"])
 def test_the_alternation_repair_never_folds_a_marked_handoff_into_a_user_row(ahead):
     rows = [ahead(), _user(_MERGED_HANDOFF, **{MARK: True})]

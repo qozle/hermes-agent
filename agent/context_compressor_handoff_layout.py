@@ -22,6 +22,8 @@ _MERGED_PRIOR_CONTEXT_HEADER = "[PRIOR CONTEXT — for reference only; not a new
 _MERGED_SUMMARY_DELIMITER = "[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]"
 # Stands for the delimiter in text moved ahead of a handoff's own one, so no reader splits at a quote of it.
 _QUOTED_DELIMITER = "[quoted: end of prior context]"
+# Stands for the end marker in a request restated on a handoff, which is split at that marker when read back.
+_QUOTED_END_MARKER = "[quoted: end of context summary]"
 
 # Prefixes the copy of a still-running user task that compaction re-states after
 # the handoff boundary (#100818). A cron run's only user turn is the job prompt
@@ -111,6 +113,11 @@ def quote_delimiter(content: Any) -> Any:
             for part in content]
 
 
+def quote_request(request: str) -> str:
+    """``request`` with each end marker and summary delimiter in it replaced, to be restated on a handoff."""
+    return quote_delimiter(request.replace(_SUMMARY_END_MARKER, _QUOTED_END_MARKER))
+
+
 def _drop_restatement(content: Any) -> Any:
     """``content`` without a request restated behind its end marker."""
     if isinstance(content, list):
@@ -197,4 +204,6 @@ def join_handoff_reply(prev: dict, msg: dict) -> Optional[Any]:
     if not _quoted(reply):
         return handoff.get("content")
     content = handoff_as_prior_context(handoff.get("content"), reply)
-    return _append_text_to_content(content, f"\n\n{_INFLIGHT_TASK_REPLAY_HEADER}\n{request}") if request else content
+    if not request:
+        return content
+    return _append_text_to_content(content, f"\n\n{_INFLIGHT_TASK_REPLAY_HEADER}\n{quote_request(request)}")
