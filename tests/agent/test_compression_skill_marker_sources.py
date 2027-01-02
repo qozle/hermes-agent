@@ -14,6 +14,7 @@ import pytest
 
 from agent.agent_runtime_helpers import repair_message_sequence
 from agent.context_compressor import (
+    _MERGED_PRIOR_CONTEXT_HEADER,
     _MERGED_SUMMARY_DELIMITER,
     _SUMMARY_END_MARKER,
     COMPRESSED_SUMMARY_METADATA_KEY,
@@ -186,6 +187,7 @@ def test_a_later_call_that_reuses_the_id_is_not_a_skill_view():
 
 
 def test_a_row_the_runtime_marked_and_the_model_also_called_from_keeps_both():
+    # GATE: no-fail-at-base -- a handoff merged into a call row must still answer for its own summary and its call.
     own = f"{SUMMARY_PREFIX}\n{_marker(SHAPED)}\n\n{_SUMMARY_END_MARKER}"
     call, result = _call("c1", "skill_view", {"name": REAL}, _marker(REAL))
     notice = _pruned_skill_reload_notice([{**call, "content": own, MARK: True}, result])
@@ -236,6 +238,18 @@ def test_a_pruned_skill_is_still_named_after_two_compactions(name, reloaded, tmp
     assert f"skill_view(name='{name}')" in _summaries(second) and f"skill_view(name='{name}')" in _reminder(second)
 
 
+@pytest.mark.parametrize("marked", [True, False], ids=["marked", "unmarked"])
+def test_only_the_summary_of_a_merged_handoff_names_skills(marked):
+    merged = {"role": "user", "content": (
+        f"{_MERGED_PRIOR_CONTEXT_HEADER}\nsee {_marker(SHAPED)}\n\n{_MERGED_SUMMARY_DELIMITER}\n\n"
+        f"{SUMMARY_PREFIX}\n{_marker(REAL)}\n\n{_SUMMARY_END_MARKER}\n\n{_marker('ledger-style')}"), MARK: marked}
+
+    notice = _pruned_skill_reload_notice([merged])
+
+    assert f"skill_view(name='{REAL}')" in notice
+    assert SHAPED not in notice and "ledger-style" not in notice
+
+
 def test_a_delimiter_quoted_in_a_kept_message_does_not_replace_the_previous_summary():
     carrier = _handoff(f"## Pruned Skills\n{_marker(REAL)}")
     carrier["content"] += f"\n\nsee this: {_MERGED_SUMMARY_DELIMITER}\n{_marker(SHAPED)}"
@@ -243,8 +257,10 @@ def test_a_delimiter_quoted_in_a_kept_message_does_not_replace_the_previous_summ
                {"role": "assistant", "content": "Read. " + "r" * 400},
                {"role": "user", "content": "carry on"}, {"role": "assistant", "content": "ok"}]
 
+    [(_, previous)] = ContextCompressor._find_context_summaries(history, 0, len(history))
     compressed = _compact(_compressor(), history, 2, _silent)
 
+    assert _marker(REAL) in previous and SHAPED not in previous
     _assert_only_the_real_skill(compressed, SHAPED)
 
 
