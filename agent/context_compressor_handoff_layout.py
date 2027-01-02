@@ -52,6 +52,25 @@ def split_at_handoff_end(content: Any) -> tuple[str, str, str]:
     return text.partition("\n" + _SUMMARY_END_MARKER)
 
 
+def handoff_summary_text(message: dict) -> str:
+    """A handoff row's own summary, ``""`` for any other row. What was joined to it is left out: prior context
+    ahead of the delimiter, and a kept row or a restated request behind the end marker."""
+    from agent.context_compressor import ContextCompressor
+
+    if not ContextCompressor._is_context_summary_message(message):
+        return ""
+    text = _content_text_for_contains(message.get("content")).lstrip()
+    if not ContextCompressor._starts_with_summary_prefix(text):
+        if not (text.startswith(_MERGED_PRIOR_CONTEXT_HEADER)
+                or ContextCompressor._has_compressed_summary_metadata(message)):
+            return ""  # an unmarked row that only quotes a handoff further down
+        # Prior context first. Its delimiters are quoted, so the first one is the handoff's own.
+        before, delimiter, behind = text.partition(_MERGED_SUMMARY_DELIMITER)
+        text = behind if delimiter else before
+    # A compaction summary is written with no end marker inside it, so the first one ends it.
+    return text.partition(_SUMMARY_END_MARKER)[0]
+
+
 def cut_outside_summary(content: Any, cut: Callable[[Any], Any]) -> Any:
     """``content`` with ``cut`` run on what surrounds a handoff's summary, never on the summary itself.
 

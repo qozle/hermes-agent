@@ -12,6 +12,8 @@ import time
 from typing import Any, Dict, List, Optional
 
 from agent.compaction_events import publish_micro
+from agent.context_compressor_skill_markers import (
+    pruned_skill_marker_names, quote_foreign_skill_markers, skill_names_for_summary)
 from agent.context_compressor_telemetry import _safe_int
 from agent.conversation_compression_scaffolding import note_folded_user_row
 from agent.message_metadata import record_absorbed_message
@@ -55,6 +57,7 @@ class MicroCompactionMixin:
                 self._rolling_summary_from_marker(messages[last].get("content"))
             )
             if recovered:
+                recovered = quote_foreign_skill_markers(recovered, pruned_skill_marker_names([messages[last]]))
                 self._micro_compact_rolling_summary = recovered
                 # Rehydration proves containment: this marker (batch or micro) becomes
                 # supersede/defrag-eligible; unabsorbed markers never get the key.
@@ -175,6 +178,8 @@ class MicroCompactionMixin:
         # Empty base turns the merge prompt into a rewrite-compactly instruction.
         self._micro_compact_rolling_summary = ""
         fresh_summary = self._micro_summarize_one(old_summary)
+        if fresh_summary:
+            fresh_summary = quote_foreign_skill_markers(fresh_summary, skill_names_for_summary([], old_summary))
         self._micro_compact_rolling_summary = fresh_summary or old_summary
         if not fresh_summary:
             return False
@@ -283,7 +288,9 @@ class MicroCompactionMixin:
             _telemetry(_outcome, messages, tokens_after=_tokens_before, exchange_tokens=_exchange_tokens)
             return messages
 
-        self._micro_compact_rolling_summary = updated_summary
+        self._micro_compact_rolling_summary = quote_foreign_skill_markers(
+            updated_summary, skill_names_for_summary(messages[exchange_start:exchange_end], _pre_summary),
+        )
         self._micro_compact_cursor = exchange_end
         self._reset_micro_failure_tracking()
 

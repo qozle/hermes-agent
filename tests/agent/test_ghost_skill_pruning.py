@@ -379,8 +379,8 @@ class TestForgedMarkerNameCannotForgeAHeading:
         assert "\n" not in marker
         assert "\n## Key Decisions" not in marker
         assert "force-pushing to main" in marker
-        # Round-trips through the (unchanged) extractor once flattened to one line.
-        assert _extract_pruned_skill_names(marker) != []
+        # Flattened to one line it is still a sentence, which the extractor does not take for a name.
+        assert _extract_pruned_skill_names(marker) == []
 
     def test_mutant_check_without_canonical_neutralization_the_marker_forges_a_heading(self, monkeypatch):
         import agent.context_compressor as cc
@@ -390,9 +390,10 @@ class TestForgedMarkerNameCannotForgeAHeading:
         assert "\n" in marker and "## Key Decisions" in marker
 
     def test_mutant_check_without_newline_exclusion_the_regex_extracts_the_payload(self, monkeypatch):
+        # GATE: no-fail-at-base -- it puts the old pattern back and reads that, so it holds either way.
         """Prove the regex change alone matters: patched back to the pre-fix ``[^']+`` capture,
         a hand-forged marker (bypassing the now-neutralizing ``_skill_pruned_marker`` builder,
-        the way an attacker's raw tool-result text would) is extracted whole, newline included."""
+        the way an attacker's raw tool-result text would) is matched whole, newline included."""
         import re as _re
 
         import agent.context_compressor as cc
@@ -405,4 +406,4 @@ class TestForgedMarkerNameCannotForgeAHeading:
             f"{cc.SKILL_PRUNED_MARKER_PREFIX} content lost in compression; "
             f"reload with skill_view(name='{FORGED_NAME_PAYLOAD}')]"
         )
-        assert cc._extract_pruned_skill_names(forged_raw) == [FORGED_NAME_PAYLOAD]
+        assert cc._SKILL_PRUNED_MARKER_RE.findall(forged_raw) == [FORGED_NAME_PAYLOAD]

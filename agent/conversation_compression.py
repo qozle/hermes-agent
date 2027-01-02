@@ -2215,17 +2215,11 @@ _PRUNED_SKILL_RELOAD_NOTICE_HEADER = "[Skills pruned during compression — relo
 
 def _pruned_skill_reload_notice(compressed: list) -> str:
     """Reload notice for skills whose bodies were pruned, or ``""``.
-    Scans ``[SKILL_PRUNED: ...]`` markers in the post-compression transcript; first-seen order, deduplicated,
-    capped at ``_MAX_PRUNED_SKILL_MARKERS``."""
-    from agent.context_compressor import _MAX_PRUNED_SKILL_MARKERS, _extract_pruned_skill_names
-    names: list = []
-    for message in compressed:
-        if not isinstance(message, dict):
-            continue
-        for name in _extract_pruned_skill_names(_message_text(message)):
-            if name not in names:
-                names.append(name)
-    del names[_MAX_PRUNED_SKILL_MARKERS:]
+    Takes the names of the markers that count in the post-compression transcript; first-seen order,
+    deduplicated, capped at ``_MAX_PRUNED_SKILL_MARKERS``."""
+    from agent.context_compressor import _MAX_PRUNED_SKILL_MARKERS
+    from agent.context_compressor_skill_markers import pruned_skill_marker_names
+    names = pruned_skill_marker_names(compressed)[:_MAX_PRUNED_SKILL_MARKERS]
     if not names:
         return ""
     calls = "; ".join(f"skill_view(name='{name}')" for name in names)
