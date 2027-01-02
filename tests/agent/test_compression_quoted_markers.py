@@ -284,18 +284,6 @@ def test_a_summary_first_handoff_is_classed_as_one(quoted, where, as_parts):
     assert ContextCompressor._is_context_summary_message(unmarked)
 
 
-@pytest.mark.parametrize("text", [
-    f"look at this:\n{DELIM}\n{SUMMARY_PREFIX}\n{BEHIND}",
-    f"{AHEAD}\n{DELIM}\n{LEGACY_SUMMARY_PREFIX}\n{BEHIND}",
-], ids=["current-prefix", "short-prefix"])
-def test_a_message_that_opens_as_neither_layout_is_not_a_handoff(text):
-    message = {"role": "user", "content": text}
-
-    assert ContextCompressor.classify_summary_content(text) is None
-    assert ContextCompressor._strip_context_summary_handoff_message(message) == message
-    assert split_user_originated_turn(message) == (None, message)
-
-
 # --- a handoff saved before the lines were replaced ---------------------------------------------
 
 

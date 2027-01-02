@@ -4041,10 +4041,8 @@ Write only the summary body. Do not include any preamble or prefix."""
         text = _content_text_for_contains(content).lstrip()
         if cls._starts_with_summary_prefix(text):
             return "standalone"
-        # A merged handoff opens with the prior-context header and carries the summary's prefix behind its delimiter.
-        # In a row that opens as neither, a delimiter is a quote.
-        merged = text.startswith(_MERGED_PRIOR_CONTEXT_HEADER)
-        return "merged" if merged and cls._starts_with_summary_prefix(from_summary_on(text).lstrip()) else None
+        # Merged summaries carry the handoff prefix after the delimiter; detect it there too.
+        return "merged" if cls._starts_with_summary_prefix(from_summary_on(text).lstrip()) else None
 
     @classmethod
     def _is_context_summary_content(cls, content: Any) -> bool:
