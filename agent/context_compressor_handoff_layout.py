@@ -52,6 +52,22 @@ def split_at_handoff_end(content: Any) -> tuple[str, str, str]:
     return text.partition("\n" + _SUMMARY_END_MARKER)
 
 
+def leads_with_summary(content: Any) -> bool:
+    """True when a handoff opens with its summary. It has no delimiter then: one further down is a quote."""
+    from agent.context_compressor import ContextCompressor
+
+    return ContextCompressor._starts_with_summary_prefix(_content_text_for_contains(content).lstrip())
+
+
+def from_summary_on(text: str) -> str:
+    """A handoff's ``text`` from its summary on: all of it when it leads with the summary or has no delimiter,
+    else what follows the first delimiter, which is the handoff's own."""
+    if leads_with_summary(text):
+        return text
+    _, delimiter, behind = text.partition(_MERGED_SUMMARY_DELIMITER)
+    return behind if delimiter else text
+
+
 def handoff_summary_text(message: dict) -> str:
     """A handoff row's own summary, ``""`` for any other row. What was joined to it is left out: prior context
     ahead of the delimiter, and a kept row or a restated request behind the end marker."""
@@ -60,15 +76,11 @@ def handoff_summary_text(message: dict) -> str:
     if not ContextCompressor._is_context_summary_message(message):
         return ""
     text = _content_text_for_contains(message.get("content")).lstrip()
-    if not ContextCompressor._starts_with_summary_prefix(text):
-        if not (text.startswith(_MERGED_PRIOR_CONTEXT_HEADER)
-                or ContextCompressor._has_compressed_summary_metadata(message)):
-            return ""  # an unmarked row that only quotes a handoff further down
-        # Prior context first. Its delimiters are quoted, so the first one is the handoff's own.
-        before, delimiter, behind = text.partition(_MERGED_SUMMARY_DELIMITER)
-        text = behind if delimiter else before
+    if not (leads_with_summary(text) or text.startswith(_MERGED_PRIOR_CONTEXT_HEADER)
+            or ContextCompressor._has_compressed_summary_metadata(message)):
+        return ""  # an unmarked row that only quotes a handoff further down
     # A compaction summary is written with no end marker inside it, so the first one ends it.
-    return text.partition(_SUMMARY_END_MARKER)[0]
+    return from_summary_on(text).partition(_SUMMARY_END_MARKER)[0]
 
 
 def cut_outside_summary(content: Any, cut: Callable[[Any], Any]) -> Any:
@@ -133,7 +145,8 @@ def quote_delimiter(content: Any) -> Any:
 
 
 def quote_request(request: str) -> str:
-    """``request`` with each end marker and summary delimiter in it replaced, to be restated on a handoff."""
+    """``request`` with each end marker and summary delimiter in it replaced, for text that goes into a summary
+    or is restated behind one. Only the runtime writes the real lines."""
     return quote_delimiter(request.replace(_SUMMARY_END_MARKER, _QUOTED_END_MARKER))
 
 
