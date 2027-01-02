@@ -25,6 +25,7 @@ from agent.context_compressor import (
     _content_text_for_contains,
 )
 from agent.conversation_compression import _fold_todo_snapshot, _pruned_skill_reload_notice
+from agent.prepared_compaction import PreparedCompaction, maybe_prepare
 from hermes_state import SessionDB
 from tools.todo_tool import TODO_INJECTION_HEADER
 
@@ -236,6 +237,103 @@ def test_a_pruned_skill_is_still_named_after_two_compactions(name, reloaded, tmp
     second = _compact(compressor, history, 2, _silent)
 
     assert f"skill_view(name='{name}')" in _summaries(second) and f"skill_view(name='{name}')" in _reminder(second)
+
+
+_PRUNED = f"[skill_view] name={REAL} (5,000 chars) {_marker(REAL)}"
+
+
+def _down(**_kwargs):
+    raise RuntimeError("summary model down")
+
+
+def _called_from_the_summary_row(tool: str = "skill_view", result: str = _PRUNED) -> list[dict]:
+    """A transcript in which a compaction put its summary on a call row that had no text of its own."""
+    call, answer = _call("load-1", tool, {"name": REAL}, result)
+    _compressor()._merge_summary_into_tail_row(call, f"{SUMMARY_PREFIX}\n## Goal\nSort.", "assistant", False)
+    return [
+        {"role": "system", "content": "System prompt"}, {"role": "user", "content": REQUEST}, call, answer,
+        {"role": "assistant", "content": "Working on it. " + "w" * 400},
+        {"role": "user", "content": "carry on"}, {"role": "assistant", "content": "ok"},
+    ]
+
+
+def _assert_named(compressed, name: str = REAL) -> None:
+    assert f"skill_view(name='{name}')" in _summaries(compressed)
+    assert f"skill_view(name='{name}')" in _reminder(compressed)
+
+
+@pytest.mark.parametrize("reloaded", [False, True], ids=["straight", "saved-and-loaded"])
+@pytest.mark.parametrize("summarizer", [_silent, _down], ids=["model-summary", "fallback-summary"])
+def test_a_skill_called_from_the_summary_row_is_still_named(summarizer, reloaded, tmp_path):
+    # GATE: no-fail-at-base -- dev takes markers from any text; the source rule must not lose this one.
+    history = _called_from_the_summary_row()
+    if reloaded:
+        db = SessionDB(tmp_path / "state.db")
+        db.create_session("s", source="cli")
+        db.replace_messages("s", history)
+        history = db.get_messages_as_conversation("s")
+        db.close()
+    assert ContextCompressor._is_context_summary_message(history[2]) and history[2]["tool_calls"]
+
+    _assert_named(_compact(_compressor(), history, 2, summarizer))
+
+
+def test_the_window_keeps_the_calls_and_no_handoff_row():
+    history = _called_from_the_summary_row()
+
+    window = _compressor()._scan_window_handoffs(history, 1, len(history) - 2, history[1:-2]).turns_to_summarize
+
+    assert [(row["content"], row["tool_calls"][0]["id"]) for row in window if row.get("tool_calls")] == [("", "load-1")]
+    assert not any(map(ContextCompressor._is_context_summary_message, window))
+
+
+def test_a_skill_body_called_from_the_summary_row_is_named():
+    history = _called_from_the_summary_row(result=f"# {REAL}\n" + "sort by date. " * 100)
+
+    _assert_named(_compact(_compressor(), history, 2, _silent))
+
+
+def test_the_prepared_pass_names_a_skill_called_from_the_summary_row():
+    # GATE: no-fail-at-base -- dev takes markers from any text; the source rule must not lose this one.
+    history, compressor, calls = _called_from_the_summary_row(), _compressor(), []
+    compressor.threshold_tokens, compressor.last_prompt_tokens = 20_000, 19_500
+    compressor.prepared_compaction = PreparedCompaction()
+    agent = SimpleNamespace(context_compressor=compressor, compression_enabled=True, api_mode="chat_completions")
+    with (
+        patch.object(compressor, "_find_tail_cut_by_tokens", return_value=len(history) - 2),
+        patch("agent.context_compressor.call_llm", side_effect=lambda **_: calls.append(1) or _silent()),
+    ):
+        maybe_prepare(agent, history, origin="tool-batch").join(30)
+        compressed = compressor.compress([dict(row) for row in history], current_tokens=19_500)
+
+    assert calls == [1], "the compaction did not use the prepared summary"
+    _assert_named(compressed)
+
+
+def test_another_tool_called_from_the_summary_row_names_no_skill():
+    # GATE: no-fail-at-base -- control: a call that stays in the window must not make a quoted marker count.
+    compressed = _compact(_compressor(), _called_from_the_summary_row("web_extract", _marker(SHAPED)), 2)
+
+    assert f"skill_view(name='{SHAPED}')" not in _reminder(compressed)
+    assert f"skill_view(name='{SHAPED}')" not in _summaries(compressed)
+
+
+def test_a_tool_result_with_no_known_call_names_no_skill():
+    row = {"role": "tool", "tool_call_id": "gone", "content": f"[skill_view] name={SHAPED} {_marker(SHAPED)}"}
+
+    assert _collect_ghosted_skill_names([row]) == []
+    assert _pruned_skill_reload_notice([row]) == ""
+
+
+def test_a_summary_row_behind_the_window_stays_out_of_it():
+    # GATE: no-fail-at-base -- control: with only an old handoff ahead of the tail there is nothing to compact.
+    history = _called_from_the_summary_row()
+    history[1] = _handoff("## Goal\nSort the ledger.")
+    calls = []
+
+    compressed = _compact(_compressor(), history, len(history) - 2, lambda **_: calls.append(1) or _silent())
+
+    assert compressed == history and not calls
 
 
 @pytest.mark.parametrize("marked", [True, False], ids=["marked", "unmarked"])

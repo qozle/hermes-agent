@@ -4973,9 +4973,9 @@ Write only the summary body. Do not include any preamble or prefix."""
         turns_to_summarize: list[dict[str, Any]],
     ) -> _HandoffScan:
         """Rehydrate ``_previous_summary`` / user-turn provenance from in-transcript handoffs.
-        Handoff rows are removed from the summarizer window (merged handoffs unwrap to their prior-tail
-        content) and ``tail_start`` advances past a handoff beyond the window. The pre-scan state is
-        captured so an aborted attempt can roll the mutation back (#57835)."""
+        Handoff summaries are removed from the summarizer window (merged handoffs unwrap to their prior-tail
+        content and their calls) and ``tail_start`` advances past a handoff beyond the window. The pre-scan
+        state is captured so an aborted attempt can roll the mutation back (#57835)."""
         scan = _HandoffScan(
             turns_to_summarize=turns_to_summarize, summary_indices=set(), tail_start=compress_end,
             # Snapshot so an aborted attempt can roll back the self-heal mutation (#57835).
@@ -5015,7 +5015,14 @@ Write only the summary body. Do not include any preamble or prefix."""
         def _window_row(idx: int, msg: dict[str, Any]):
             if idx not in scan.summary_indices:
                 return msg
-            return self._strip_context_summary_handoff_message(_fresh_compaction_message_copy(msg))
+            row = _fresh_compaction_message_copy(msg)
+            unwrapped = self._strip_context_summary_handoff_message(row)
+            if unwrapped is None and row.get("tool_calls") and idx < compress_end:
+                # A call row with no text but the summary: its calls stay. Their results are in the window,
+                # and a skill_view result is only known by its call.
+                row.pop(COMPRESSED_SUMMARY_METADATA_KEY, None)  # no summary is left on it
+                return {**row, "content": ""}
+            return unwrapped
 
         window = [_window_row(idx, msg) for idx, msg in enumerate(messages[compress_start:summary_idx], start=compress_start)]
         window.append(_window_row(summary_idx, messages[summary_idx]))
