@@ -86,6 +86,7 @@ class TestPrunedSkillReloadNotice:
     """Unit contract of the notice builder."""
 
     def test_names_every_pruned_skill_with_reload_call(self):
+        # GATE: no-fail-at-base -- its marker now sits in a handoff row; what it asserts is unchanged.
         summary = (
             "[CONTEXT SUMMARY]: summary\n\n## Pruned Skills\n"
             + _skill_pruned_marker("hodle-design-system")
@@ -100,6 +101,7 @@ class TestPrunedSkillReloadNotice:
         assert "skill_view(name='frontend-design')" in notice
 
     def test_collects_markers_from_pruned_tool_rows_in_tail(self):
+        # GATE: no-fail-at-base -- the stub now follows its skill_view call; what it asserts is unchanged.
         # A pruned skill_view row that survived inside the protected tail
         # carries the marker in tool-role content.
         rows = [
@@ -116,6 +118,7 @@ class TestPrunedSkillReloadNotice:
         assert "skill_view(name='big-skill')" in notice
 
     def test_deduplicates_and_preserves_first_seen_order(self):
+        # GATE: no-fail-at-base -- its marker now sits in a handoff row; what it asserts is unchanged.
         marker_a = _skill_pruned_marker("alpha")
         marker_b = _skill_pruned_marker("beta")
         rows = [
@@ -127,6 +130,7 @@ class TestPrunedSkillReloadNotice:
         assert notice.index("alpha") < notice.index("beta")
 
     def test_empty_when_nothing_pruned(self):
+        # GATE: no-fail-at-base -- a handoff with no marker gives no notice, before and after.
         rows = [
             {"role": "user", "content": "[CONTEXT SUMMARY]: summary"},
             {"role": "user", "content": "tail"},
@@ -134,6 +138,7 @@ class TestPrunedSkillReloadNotice:
         assert _pruned_skill_reload_notice(rows) == ""
 
     def test_bounded_by_shared_marker_cap(self):
+        # GATE: no-fail-at-base -- its marker now sits in a handoff row; what it asserts is unchanged.
         text = "\n".join(
             _skill_pruned_marker(f"skill-{i}")
             for i in range(_MAX_PRUNED_SKILL_MARKERS + 15)
@@ -143,6 +148,7 @@ class TestPrunedSkillReloadNotice:
 
 
     def test_notice_does_not_feed_the_marker_extractor(self):
+        # GATE: no-fail-at-base -- its marker now sits in a handoff row; what it asserts is unchanged.
         """The notice must never re-trigger marker extraction on the next
         boundary — it references skills WITHOUT the canonical prefix."""
         from agent.context_compressor import _extract_pruned_skill_names
@@ -181,6 +187,7 @@ class TestSkillGuidanceSurvivesWithTodos:
         return compressed
 
     def test_reload_instruction_travels_with_todo_snapshot(self, tmp_path):
+        # GATE: no-fail-at-base -- its marker now sits in a handoff row; what it asserts is unchanged.
         summary = (
             "[CONTEXT SUMMARY]: summary\n\n## Pruned Skills\n"
             + _skill_pruned_marker("hodle-design-system")
@@ -201,6 +208,7 @@ class TestSkillGuidanceSurvivesWithTodos:
 
 
     def test_synthetic_row_classification_unbroken(self, tmp_path):
+        # GATE: no-fail-at-base -- its marker now sits in a handoff row; what it asserts is unchanged.
         """A snapshot+notice appended as its own row must still classify as
         compression scaffolding, never as a real user turn."""
         from agent.context_compressor import ContextCompressor
@@ -275,6 +283,7 @@ class TestNoticeStripLifecycle:
         assert stripped[1] == {"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}
 
     def test_repeated_boundaries_keep_single_notice(self, tmp_path):
+        # GATE: no-fail-at-base -- its marker now sits in a handoff row; what it asserts is unchanged.
         """Second compaction with a tail already carrying snapshot+notice
         refreshes in place instead of stacking duplicates (#26981 parity)."""
         summary = (

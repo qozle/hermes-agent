@@ -390,6 +390,7 @@ class TestForgedMarkerNameCannotForgeAHeading:
         assert "\n" in marker and "## Key Decisions" in marker
 
     def test_mutant_check_without_newline_exclusion_the_regex_extracts_the_payload(self, monkeypatch):
+        # GATE: no-fail-at-base -- it puts the old pattern back and reads that, so it holds either way.
         """Prove the regex change alone matters: patched back to the pre-fix ``[^']+`` capture,
         a hand-forged marker (bypassing the now-neutralizing ``_skill_pruned_marker`` builder,
         the way an attacker's raw tool-result text would) is matched whole, newline included."""
