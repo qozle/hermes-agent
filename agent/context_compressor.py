@@ -41,9 +41,12 @@ from agent.context_compressor_handoff_layout import (
     _INFLIGHT_TASK_REPLAY_HEADER, _MERGED_PRIOR_CONTEXT_HEADER, _MERGED_SUMMARY_DELIMITER, _SUMMARY_END_MARKER,
     handoff_as_prior_context, kept_row_is_users, quote_delimiter, quote_request, split_at_handoff_end)
 from agent.context_compressor_tail import (
-    demote_stale_tail_tools, lean_tail_budget, is_demoted_stub, skill_view_names_by_call_id, tail_cut_pricer,
+    demote_stale_tail_tools, lean_tail_budget, is_demoted_stub, tail_cut_pricer,
     elide_keeping_skill_safety_rule, with_skill_safety_rule, without_skill_safety_rule, tail_cut_progress_floor,
 )
+from agent.context_compressor_skill_markers import (
+    _collect_ghosted_skill_names, _reinject_pruned_skill_markers, pruned_skill_marker_names,
+    quote_foreign_skill_markers, skill_names_for_summary)
 from agent.context_compressor_telemetry import CompressionTelemetryMixin
 from agent.context_compressor_user_text import (
     _LEAN_USER_MESSAGES_HEADING, _build_verbatim_user_section, _content_text_for_contains, _part_text, _typed_user_text)
@@ -866,9 +869,14 @@ _SKILL_PRUNED_MARKER_RE = re.compile(
 )
 
 
+# What a skill name looks like. A marker can be quoted by any outside text, and a sentence is not a name.
+_SKILL_NAME_SHAPE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
+
+
 def _extract_pruned_skill_names(text: str) -> list[str]:
     """Return skill names referenced by prune markers in *text*, in order."""
-    return list(dict.fromkeys(m.group(1) for m in _SKILL_PRUNED_MARKER_RE.finditer(text or "")))
+    names = (m.group(1) for m in _SKILL_PRUNED_MARKER_RE.finditer(text or ""))
+    return list(dict.fromkeys(name for name in names if _SKILL_NAME_SHAPE_RE.fullmatch(name)))
 
 
 def _skill_view_failed(content: Any) -> bool:
@@ -879,35 +887,7 @@ def _skill_view_failed(content: Any) -> bool:
         content.startswith("[skill_view] ") and " FAILED" in content.split(" (", 1)[0])
 
 
-def _collect_ghosted_skill_names(turns: list[dict[str, Any]]) -> list[str]:
-    """Skills about to be lost in compaction, whatever their size: marked or plain ``skill_view`` stubs, raw
-    ``skill_view`` bodies, and skills a ``/skill``, bundle or auto-load turn carried inline."""
-    from agent.skill_commands import skills_loaded_by_scaffold
-    call_id_to_skill = skill_view_names_by_call_id(turns)
-    names: list[str] = []
-    for msg in turns:
-        content = msg.get("content")
-        text = _content_text_for_contains(content)
-        names += _extract_pruned_skill_names(text)
-        if msg.get("role") == "user":
-            names += skills_loaded_by_scaffold(text)
-        elif msg.get("role") == "tool" and not _skill_view_failed(content) and not is_demoted_stub(text):
-            names.append(call_id_to_skill.get(str(msg.get("tool_call_id") or ""), ""))
-    return [name for name in dict.fromkeys(names) if name]
-
-
 _PRUNED_SKILLS_SECTION_HEADING = "## Pruned Skills"
-
-
-def _reinject_pruned_skill_markers(summary: str, skill_names: list[str]) -> str:
-    """Deterministically restore prune markers the summarizer dropped.
-    Presence is checked against the canonical marker string; the appended block is plain body text (no
-    handoff prefix/scaffolding) and is redacted like all others."""
-    missing = [_skill_pruned_marker(name) for name in skill_names if _skill_pruned_marker(name) not in summary]
-    if not missing:
-        return summary
-    # How to react to the markers is the handoff's Skill Safety Rule (``with_skill_safety_rule``), not repeated here.
-    return summary + _redact_compaction_text("\n\n" + _PRUNED_SKILLS_SECTION_HEADING + "\n" + "\n".join(missing))
 
 
 # Lean tail mode: small recency window; continuity via verbatim user messages in
@@ -3412,13 +3392,12 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         # routinely cuts [SKILL_PRUNED: ...] markers out of the compacted turns. Re-derive the ghosted
         # skills from the raw turn contents and re-inject deterministically, exactly like the LLM-summary
         # path.
-        _pruned_names = _collect_ghosted_skill_names(turns_to_summarize)
-        del _pruned_names[_MAX_PRUNED_SKILL_MARKERS:]
+        _own_names = skill_names_for_summary(turns_to_summarize, self._previous_summary)
         summary = self._with_summary_prefix(_redact_compaction_text(body.strip()))
         summary = elide(summary, _FALLBACK_SUMMARY_MAX_CHARS)
         # Re-inject AFTER the size cap: markers live at the end, where truncation cuts.
-        summary = _reinject_pruned_skill_markers(summary, _pruned_names)
-        return self._augment_summary_lean(summary, turns_to_summarize)
+        summary = _reinject_pruned_skill_markers(summary, _own_names[:_MAX_PRUNED_SKILL_MARKERS])
+        return quote_foreign_skill_markers(self._augment_summary_lean(summary, turns_to_summarize), _own_names)
 
     def _demote_stale_tail_tools(self, messages: list[dict[str, Any]], tail_start: int) -> list[dict[str, Any]]:
         """Lean mode: demote stale tail tool results to recovery stubs (``demote_stale_tail_tools``)."""
@@ -3747,9 +3726,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         summary_budget = self._compute_summary_budget(turns_to_summarize)
         # Ghost-skill defense: LLMs paraphrase [SKILL_PRUNED] markers away; collect the names
         # deterministically BEFORE the call (from the turn LIST, not the bounded text), re-inject after.
-        _pruned_skill_names = list(dict.fromkeys(
-            _collect_ghosted_skill_names(turns_to_summarize) + _extract_pruned_skill_names(self._previous_summary or "")
-        ))[:_MAX_PRUNED_SKILL_MARKERS]
+        _own_names = skill_names_for_summary(turns_to_summarize, self._previous_summary)
         # Lean mode even-samples oversized input (one bounded request, never a second).
         if getattr(self, "tail_mode", "lean") == "lean":
             records = self._serialize_records_for_summary(turns_to_summarize)
@@ -3770,9 +3747,10 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             summary = _redact_compaction_text(content.strip())
             # Restore any [SKILL_PRUNED] marker the summarizer paraphrased away.
             # See #32106.
-            summary = _reinject_pruned_skill_markers(summary, _pruned_skill_names)
+            summary = _reinject_pruned_skill_markers(summary, _own_names[:_MAX_PRUNED_SKILL_MARKERS])
             summary = self._ground_historical_task_snapshot(summary, turns_to_summarize)
-            summary = self._augment_summary_lean(summary, turns_to_summarize)
+            # Quoted last: the sections added above repeat messages, and a message can hold a marker.
+            summary = quote_foreign_skill_markers(self._augment_summary_lean(summary, turns_to_summarize), _own_names)
             self._validate_summary_user_provenance(summary, has_user_turn)
             # A detached stale attempt must not publish its late summary onto shared compressor state:
             # the fallback already advanced _previous_summary and owns the cooldown/error fields. The
@@ -4284,9 +4262,18 @@ Write only the summary body. Do not include any preamble or prefix."""
         start = max(0, min(start, n))
         end = max(start, min(end, n))
         return [
-            (idx, cls._strip_summary_prefix(_content_text_for_contains(messages[idx].get("content"))))
+            (idx, cls._carried_summary_body(messages[idx]))
             for idx in range(start, end) if cls._is_context_summary_message(messages[idx])
         ]
+
+    @classmethod
+    def _carried_summary_body(cls, message: dict[str, Any]) -> str:
+        """The summary a handoff row hands on to the next one, with only the markers that count in that row."""
+        text = _content_text_for_contains(message.get("content")).lstrip()
+        if cls._starts_with_summary_prefix(text):
+            # The summary leads: a delimiter quoted behind its end marker is not the handoff's own.
+            text = text.partition(_SUMMARY_END_MARKER)[0]
+        return quote_foreign_skill_markers(cls._strip_summary_prefix(text), pruned_skill_marker_names([message]))
 
     @classmethod
     def _find_latest_context_summary(
